@@ -151,6 +151,21 @@ if (mode === "sim") {
     });
   // What an earlier build left is not taken for this one's.
   rmSync(built, { recursive: true, force: true });
+  // For an iPhone, Xcode asks for an Apple account and a profile unless the
+  // project itself says that nothing is signed: its signing settings are
+  // taken out, and "not signed" is put into every set of build settings.
+  const xcodeproj = readdirSync(genApple).find((name) => name.endsWith(".xcodeproj"));
+  if (!xcodeproj) fail([`No .xcodeproj found inside ${genApple}.`]);
+  const pbxproj = join(genApple, xcodeproj, "project.pbxproj");
+  const signing =
+    /^[ \t]*"?(CODE_SIGNING_ALLOWED|CODE_SIGNING_REQUIRED|CODE_SIGN_IDENTITY|CODE_SIGN_ENTITLEMENTS|CODE_SIGN_STYLE|DEVELOPMENT_TEAM|PROVISIONING_PROFILE_SPECIFIER)(\[[^\]]*\])?"? = .*;\n/gm;
+  const notSigned =
+    '\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGN_IDENTITY = "";\n';
+  const project = readFileSync(pbxproj, "utf8")
+    .replace(signing, "")
+    .replace(/buildSettings = \{\n/g, (line) => line + notSigned);
+  if (!project.includes(notSigned)) fail([`No build settings found in ${pbxproj}.`]);
+  writeFileSync(pbxproj, project, "utf8");
   // Tauri builds the app, archives it, and then asks Xcode to export a
   // signed .ipa, which cannot work without a signature. So its last step
   // may fail: what counts is the app in the archive it made before that.
