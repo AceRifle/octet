@@ -153,6 +153,8 @@ mod sys {
     impl Listener {
         /// Fails with `AddrInUse` when another process already listens here.
         pub fn bind(addr: &str) -> io::Result<Self> {
+            let addr = reachable(addr)?;
+            let addr: &str = &addr;
             if std::os::unix::net::UnixStream::connect(addr).is_ok() {
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, "another engine is already running"));
             }
@@ -171,7 +173,60 @@ mod sys {
     }
 
     pub async fn connect(addr: &str) -> io::Result<Conn> {
-        Ok(Conn::new(UnixStream::connect(addr).await?))
+        Ok(Conn::new(UnixStream::connect(&*reachable(addr)?).await?))
+    }
+
+    /// The longest path the system takes for a unix socket (`sun_path`,
+    /// less the byte that ends it): 103 on macOS, 107 on Linux.
+    const LONGEST: usize = if cfg!(target_vendor = "apple") { 103 } else { 107 };
+
+    /// A path the system takes for the socket at `addr`. A path that is too
+    /// long (a home folder deep inside another, or macOS's long folder for
+    /// temporary files) is reached through a short link to its folder:
+    /// `/tmp/octet-<user id>/<hash of the folder>`. Both sides work out the
+    /// same link, and the socket itself stays where it was. The folder of
+    /// links is the user's own and closed to everyone else.
+    fn reachable(addr: &str) -> io::Result<std::borrow::Cow<'_, str>> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::path::Path;
+
+        if addr.len() <= LONGEST {
+            return Ok(addr.into());
+        }
+        let path = Path::new(addr);
+        let (Some(folder), Some(name)) = (path.parent().filter(|dir| dir.is_absolute()), path.file_name())
+        else {
+            return Ok(addr.into());
+        };
+        // SAFETY: a plain system call that cannot fail.
+        let user = unsafe { libc::geteuid() };
+        let links = Path::new("/tmp").join(format!("octet-{user}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&links) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = std::fs::symlink_metadata(&links)?;
+        if !meta.is_dir() || meta.uid() != user || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is not a folder only you can use", links.display()),
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let short: String = hash.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        let link = links.join(short);
+        if std::fs::read_link(&link).ok().as_deref() != Some(folder) {
+            let _ = std::fs::remove_file(&link);
+            match std::os::unix::fs::symlink(folder, &link) {
+                Ok(()) => {}
+                // Another process made the same link just now.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(link.join(name).to_string_lossy().into_owned().into())
     }
 }
 

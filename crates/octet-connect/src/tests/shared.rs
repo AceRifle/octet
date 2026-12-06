@@ -1704,7 +1704,10 @@ async fn the_hub_takes_only_what_it_may_and_keeps_it_in_its_own_folder() {
                 "a file outside the shared set's folder: {inside}"
             );
             let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains(SECRET) && !text.contains("odd"), "{inside} holds a content");
+            // (The contents as they would be written, whole: three letters
+            // alone also turn up in a random key now and then.)
+            let odd = text.contains("\"odd\"") || text.contains("another odd one");
+            assert!(!text.contains(SECRET) && !odd, "{inside} holds a content");
         }
     }
     assert_eq!(items, 8, "the review, the one that fits, six odd names");

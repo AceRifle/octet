@@ -518,7 +518,8 @@ mod tests {
             format!("\"{}\" uninstall --from-system", launcher.display())
         );
         // With the app installed, the app asks in a window.
-        std::fs::create_dir_all(paths.app_dir()).unwrap();
+        // (On macOS the program is inside the app's bundle.)
+        std::fs::create_dir_all(paths.app_exe().parent().unwrap()).unwrap();
         std::fs::write(paths.app_exe(), "").unwrap();
         let env = register_env(&paths, "1.1.0");
         assert_eq!(value(&env, "OCTET_UNINSTALL"), format!("\"{}\" __uninstall", paths.app_exe().display()));

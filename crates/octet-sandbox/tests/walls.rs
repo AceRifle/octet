@@ -187,7 +187,10 @@ fn main() {
         "$file = Join-Path ([IO.Path]::GetTempPath()) 'temp.txt'; Set-Content $file 1; Write-Output $file"
             .to_string()
     } else {
-        "file=\"$(mktemp)\" && echo 1 > \"$file\" && echo \"$file\" && echo x > /dev/null".to_string()
+        // (Named with the folder: macOS's `mktemp` without a name does not
+        // go by `TMPDIR`.)
+        "file=\"$(mktemp \"$TMPDIR/tmp.XXXXXX\")\" && echo 1 > \"$file\" && echo \"$file\" && echo x > /dev/null"
+            .to_string()
     };
     let ran = run(&walls, &project, &script);
     let scratch_real = scratch.canonicalize().unwrap();

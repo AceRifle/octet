@@ -301,8 +301,9 @@ mod private {
             let kept = base.join("octet-b-cccccccc");
             std::fs::rename(holder.path(), &kept).unwrap();
             set_old(&kept);
-            // Another name: kept.
-            let other = base.join("octet-b-AAAAAAAA");
+            // Another name: kept. (Other letters than above: macOS takes
+            // names that differ only in case for the same one.)
+            let other = base.join("octet-b-ZZZZZZZZ");
             std::fs::create_dir(&other).unwrap();
             set_old(&other);
             // A link of the right name: neither followed nor removed.

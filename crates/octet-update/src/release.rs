@@ -203,13 +203,10 @@ impl Source {
             )?;
             if let Some(dir) = &unpack_dir {
                 std::fs::create_dir_all(dir)?;
-                let status = std::process::Command::new("tar")
-                    .args(["-xzf"])
-                    .arg(&staging)
-                    .arg("-C")
-                    .arg(dir)
-                    .status()
-                    .context("could not unpack macOS app update")?;
+                let mut tar = std::process::Command::new("tar");
+                tar.args(["-xzf"]).arg(&staging).arg("-C").arg(dir);
+                octet_core::proc::own_group(&mut tar);
+                let status = tar.status().context("could not unpack macOS app update")?;
                 if !status.success() {
                     bail!("could not unpack macOS app update ({status})");
                 }

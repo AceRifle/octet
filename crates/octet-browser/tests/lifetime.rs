@@ -218,17 +218,10 @@ fn only_the_pipe_is_handed_to_the_browser(found: Found) {
     unsafe { libc::fcntl(canary.as_raw_fd(), libc::F_SETFD, 0) };
     let runtime = runtime();
     let browser = runtime.block_on(common::start(found, &profile));
-    let mut descriptors = Vec::new();
-    for entry in
-        std::fs::read_dir(format!("/proc/{}/fd", browser.pid())).expect("the browser's descriptors").flatten()
-    {
-        let target = std::fs::read_link(entry.path()).map(|t| t.display().to_string()).unwrap_or_default();
-        descriptors.push((entry.file_name().to_string_lossy().to_string(), target));
-    }
-    assert!(
-        !descriptors.iter().any(|(_, target)| target == &canary_path.display().to_string()),
-        "{descriptors:?}"
-    );
+    let descriptors = descriptors_of(browser.pid());
+    // (By its name: macOS says the folder of temporary files in another way.)
+    let canary_name = canary_path.file_name().unwrap().to_string_lossy().to_string();
+    assert!(!descriptors.iter().any(|(_, target)| target.ends_with(&canary_name)), "{descriptors:?}");
     for fd in ["3", "4"] {
         let target =
             &descriptors.iter().find(|(name, _)| name == fd).expect("descriptor 3 or 4 is missing").1;
@@ -243,6 +236,45 @@ fn only_the_pipe_is_handed_to_the_browser(found: Found) {
     let _ = std::fs::remove_file(&canary_path);
 }
 
+/// The descriptors a process holds: (its number, what it is; a pipe begins
+/// with `pipe:`).
+#[cfg(target_os = "linux")]
+fn descriptors_of(pid: u32) -> Vec<(String, String)> {
+    let mut descriptors = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd")).expect("the browser's descriptors").flatten() {
+        let target = std::fs::read_link(entry.path()).map(|t| t.display().to_string()).unwrap_or_default();
+        descriptors.push((entry.file_name().to_string_lossy().to_string(), target));
+    }
+    descriptors
+}
+
+/// The same where there is no `/proc` (macOS), as `lsof` lists them: each
+/// file on three lines, `f<number>`, `t<type>` and `n<name>`.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn descriptors_of(pid: u32) -> Vec<(String, String)> {
+    let output = Command::new("lsof")
+        .args(["-p", &pid.to_string(), "-F", "ftn"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("the browser's descriptors");
+    let mut descriptors: Vec<(String, String)> = Vec::new();
+    let mut pipe = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(number) = line.strip_prefix('f') {
+            // (The folder it works in and its program are listed too.)
+            let number = number.trim_end_matches(|c: char| !c.is_ascii_digit());
+            descriptors.push((number.to_string(), String::new()));
+            pipe = false;
+        } else if let Some(kind) = line.strip_prefix('t') {
+            pipe = kind == "PIPE";
+        } else if let (Some(name), Some(last)) = (line.strip_prefix('n'), descriptors.last_mut()) {
+            last.1 = if pipe { format!("pipe:{name}") } else { name.to_string() };
+        }
+    }
+    descriptors.retain(|(number, _)| !number.is_empty());
+    assert!(!descriptors.is_empty(), "lsof listed nothing for the browser");
+    descriptors
+}
 fn a_browser_killed_from_outside_ends_every_waiting_call(found: Found) {
     let server = common::Server::start(|path| match path {
         "/hang" => common::Reply::Hang,
@@ -535,9 +567,10 @@ fn a_tab_of_the_browsers_own_compartment_that_nobody_opened_is_closed(found: Fou
         };
         click(20.0, 0).await;
         opened(3).await;
-        // Ctrl (2) and Shift (8) held: the browser says no opener, but the
-        // page's tab asked for it (`Page.frameRequestedNavigation`): A's.
-        click(60.0, 2).await;
+        // Ctrl (2; on macOS Command, 4) and Shift (8) held: the browser says
+        // no opener, but the page's tab asked for it
+        // (`Page.frameRequestedNavigation`): A's.
+        click(60.0, if cfg!(target_os = "macos") { 4 } else { 2 }).await;
         opened(4).await;
         click(60.0, 8).await;
         opened(5).await;

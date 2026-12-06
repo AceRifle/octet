@@ -25,6 +25,12 @@ async fn a_server_started_in_a_threads_terminal_is_listed_for_that_thread_only()
     // On Linux the server is started by a shell that ends at once.
     let command = if cfg!(windows) {
         format!("$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{port});$l.Start()\r")
+    } else if cfg!(target_os = "macos") {
+        // (macOS has no `timeout`: perl sets the alarm that ends it.)
+        format!(
+            "sh -c 'perl -e \"alarm 60; exec @ARGV\" python3 -m http.server {port} --bind 127.0.0.1 \
+             >/dev/null 2>&1 &'\r"
+        )
     } else {
         format!("sh -c 'timeout 60 python3 -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1 &'\r")
     };

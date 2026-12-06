@@ -743,7 +743,8 @@ pub mod testing {
     }
 }
 
-#[cfg(test)]
+// (Not on macOS: Octet downloads no browser there, it uses the one installed.)
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::testing::{nowhere, serve, Serves};
     use super::*;

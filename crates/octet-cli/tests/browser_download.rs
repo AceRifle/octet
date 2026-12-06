@@ -9,6 +9,9 @@
 //! browser from a download, when `OCTET_BROWSER_TEST_ZIP` names an archive
 //! of Google's browser for testing for this computer (as Octet pins it);
 //! it says in one line that it passes without running otherwise.
+//!
+//! Not on macOS: Octet downloads no browser there, it uses the one installed.
+#![cfg(not(target_os = "macos"))]
 
 mod common;
 

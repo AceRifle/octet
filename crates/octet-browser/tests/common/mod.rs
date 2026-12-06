@@ -589,7 +589,7 @@ pub fn alive(pid: u32) -> bool {
             running
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => {
@@ -597,6 +597,18 @@ pub fn alive(pid: u32) -> bool {
             }
             Err(_) => false,
         }
+    }
+    // (macOS has no `/proc`: `ps` says the state, `Z` for one that has ended
+    // and is not yet collected.)
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        !state.is_empty() && !state.starts_with('Z')
     }
 }
 

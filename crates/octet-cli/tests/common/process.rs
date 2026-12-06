@@ -21,8 +21,12 @@ const SLACK: Duration = Duration::from_millis(250);
 /// Linux keeps a start in ticks since the computer started, which is turned
 /// into a time of day here (ticks of 10 ms, and a clock that may have been
 /// put right since). Numbers are handed on in turn there, not soon again.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 const SLACK: Duration = Duration::from_secs(1);
+/// macOS is asked through `ps`, which says how long a process has run in
+/// whole seconds.
+#[cfg(not(any(windows, target_os = "linux")))]
+const SLACK: Duration = Duration::from_secs(2);
 
 /// A process known by its number and a moment it was known to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +51,7 @@ impl Seen {
     /// Whether the process seen still runs: one runs under its number that
     /// started no later than it was seen.
     pub fn runs(&self) -> bool {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            started(self.pid).is_some_and(|start| start <= self.at + SLACK)
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            // No start time read here (the tests run on Windows and Linux).
-            octet_core::proc::is_alive(self.pid)
-        }
+        started(self.pid).is_some_and(|start| start <= self.at + SLACK)
     }
 }
 
@@ -131,4 +127,33 @@ pub fn started(pid: u32) -> Option<SystemTime> {
     let per_second = if per_second > 0 { per_second as f64 } else { 100.0 };
     let ago = (uptime - ticks as f64 / per_second).max(0.0);
     now.checked_sub(Duration::from_secs_f64(ago))
+}
+
+/// When the process that runs under this number started (to the second, as
+/// `ps` says how long it has run); `None` when none runs under it, or one
+/// that has ended and is not yet collected.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn started(pid: u32) -> Option<SystemTime> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=,etime=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let now = SystemTime::now();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.split_whitespace();
+    let (state, ran) = (fields.next()?, fields.next()?);
+    if state.starts_with('Z') {
+        return None;
+    }
+    // `[[days-]hours:]minutes:seconds`.
+    let (days, clock) = match ran.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, ran),
+    };
+    let mut seconds = 0u64;
+    for part in clock.split(':') {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+    }
+    now.checked_sub(Duration::from_secs(days * 86_400 + seconds))
 }

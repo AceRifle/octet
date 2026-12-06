@@ -154,7 +154,8 @@ fn said(events: &[Event]) -> Vec<(bool, String)> {
 
 /// The alerts every test of this file raised so far, as (title, text).
 fn alerts_shown() -> Vec<(String, String)> {
-    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("alerts-{}.jsonl", std::process::id()));
+    // (The file `common::setup` told every Octet process to write them to.)
+    let file = std::env::var_os("OCTET_NOTIFY_FILE").expect("the tests' alerts file is not set");
     std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
@@ -583,14 +584,23 @@ async fn starting_with_the_computer_writes_and_removes_the_start_up_entry() {
     let entry = std::fs::read_to_string(&written[0]).unwrap();
     // It starts the engine of this home, with nothing on screen.
     let home = h.paths.root().to_string_lossy().into_owned();
-    assert!(entry.contains(" engine start --home ") && entry.contains(&home), "{entry}");
-    if cfg!(windows) {
+    assert!(entry.contains(&home), "{entry}");
+    if cfg!(target_os = "macos") {
+        // A LaunchAgent: its name, then one word of the command on each line.
+        let words: Vec<&str> = entry
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("<string>")?.strip_suffix("</string>"))
+            .collect();
+        assert_eq!(words[2..], ["engine", "start", "--home", home.as_str()], "{entry}");
+        assert!(entry.contains("<key>RunAtLoad</key>"), "{entry}");
+    } else if cfg!(windows) {
+        assert!(entry.contains(" engine start --home "), "{entry}");
         assert!(entry.contains(r"\System32\conhost.exe --headless "), "{entry}");
         assert!(!entry.contains('\n'), "one command line: {entry}");
     } else {
+        assert!(entry.contains(" engine start --home "), "{entry}");
         assert!(entry.starts_with("[Desktop Entry]") && entry.contains("\nTerminal=false\n"), "{entry}");
     }
-
     // Other settings leave it alone; switching it off removes it.
     settings.failover = true;
     h.client.set_settings(settings.clone()).await.unwrap();

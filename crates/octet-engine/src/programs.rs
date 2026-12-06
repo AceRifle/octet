@@ -69,8 +69,8 @@ pub struct Mark {
 
 impl Mark {
     /// A session a program this process started leads (a terminal's shell):
-    /// what runs in it is the thread's too. Linux only; on Windows the job
-    /// holds it already.
+    /// what runs in it is the thread's too. Linux and macOS (which knows it
+    /// by its terminal); on Windows the job holds it already.
     pub fn add_session(&mut self, pid: u32) {
         #[cfg(target_os = "linux")]
         {
@@ -79,7 +79,12 @@ impl Mark {
                 let _ = write(&self.file, &self.marked);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.marked.sessions.push((pid, 0));
+            let _ = write(&self.file, &self.marked);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = pid;
     }
 }
@@ -346,9 +351,18 @@ fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<U
         return Vec::new();
     }
     let mut members: HashSet<u32> = HashSet::new();
+    // The terminals of the shells the marked programs started: what runs in
+    // one of them is the thread's too, also when the shell that started it
+    // has ended.
+    let mut terminals: HashSet<&str> = HashSet::new();
     for (file, marked) in &marks {
         if stats.contains_key(&marked.pid) {
             members.insert(marked.pid);
+            for (leader, _) in &marked.sessions {
+                if let Some(tty) = stats.get(leader).and_then(|info| info.tty.as_deref()) {
+                    terminals.insert(tty);
+                }
+            }
         } else {
             let _ = std::fs::remove_file(file);
         }
@@ -363,16 +377,21 @@ fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<U
     let mut started = |_pid: u32| -> Option<u64> { None };
     let mut found: HashSet<u32> = HashSet::new();
     for (&pid, info) in &stats {
-        if members.contains(&info.pgid) || belongs(pid, &members, &table, &mut started) {
+        if members.contains(&info.pgid)
+            || info.tty.as_deref().is_some_and(|tty| terminals.contains(tty))
+            || belongs(pid, &members, &table, &mut started)
+        {
             found.insert(pid);
         }
     }
     let listening = macos::listening_ports();
+    let now = Utc::now();
     let mut out = Vec::new();
     for (pid, port) in listening {
         if found.contains(&pid) {
             let name = table.get(&pid).map(|p| program_name(&p.name)).unwrap_or_default();
-            out.push((port, pid, name, None));
+            let since = stats.get(&pid).and_then(|info| info.ran).map(|ran| now - ran);
+            out.push((port, pid, name, since));
         }
     }
     out
@@ -392,12 +411,18 @@ mod macos {
     pub(super) struct PsInfo {
         pub parent: u32,
         pub pgid: u32,
+        /// Its terminal (`ttys003`), when it has one.
+        pub tty: Option<String>,
+        /// How long it has run.
+        pub ran: Option<chrono::Duration>,
         pub name: String,
     }
 
     pub(super) fn all_processes() -> HashMap<u32, PsInfo> {
-        let Ok(output) =
-            Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,comm="]).stdin(Stdio::null()).output()
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="])
+            .stdin(Stdio::null())
+            .output()
         else {
             return HashMap::new();
         };
@@ -411,16 +436,32 @@ mod macos {
         let mut out = HashMap::new();
         for line in text.lines() {
             let mut parts = line.split_whitespace();
-            let (Some(pid), Some(ppid), Some(pgid)) = (parts.next(), parts.next(), parts.next()) else {
+            let (Some(pid), Some(ppid), Some(pgid), Some(tty), Some(etime)) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
             let (Ok(pid), Ok(parent), Ok(pgid)) = (pid.parse(), ppid.parse(), pgid.parse()) else {
                 continue;
             };
+            let tty = (!tty.starts_with('?')).then(|| tty.to_string());
             let name = parts.collect::<Vec<_>>().join(" ");
-            out.insert(pid, PsInfo { parent, pgid, name });
+            out.insert(pid, PsInfo { parent, pgid, tty, ran: parse_etime(etime), name });
         }
         out
+    }
+
+    /// `ps`'s time since the start: `[[days-]hours:]minutes:seconds`.
+    pub(super) fn parse_etime(text: &str) -> Option<chrono::Duration> {
+        let (days, clock) = match text.split_once('-') {
+            Some((days, clock)) => (days.parse::<i64>().ok()?, clock),
+            None => (0, text),
+        };
+        let mut seconds = 0i64;
+        for part in clock.split(':') {
+            seconds = seconds * 60 + part.parse::<i64>().ok()?;
+        }
+        Some(chrono::Duration::seconds(days * 86_400 + seconds))
     }
 
     pub(super) fn listening_ports() -> Vec<(u32, u16)> {
@@ -464,10 +505,15 @@ mod macos {
     mod tests {
         #[test]
         fn parses_macos_ps_and_lsof_output() {
-            let ps = super::parse_ps("  101    1  101 /usr/local/bin/node\n  102  101  101 vite server\n");
+            let ps = super::parse_ps(
+                "  101    1  101 ??       1-02:03:04 /usr/local/bin/node\n  102  101  101 ttys003    05:06 vite server\n",
+            );
             assert_eq!(ps[&101].parent, 1);
             assert_eq!(ps[&102].parent, 101);
             assert_eq!(ps[&102].name, "vite server");
+            assert_eq!((ps[&101].tty.as_deref(), ps[&102].tty.as_deref()), (None, Some("ttys003")));
+            assert_eq!(ps[&101].ran.map(|ran| ran.num_seconds()), Some(86_400 + 2 * 3600 + 3 * 60 + 4));
+            assert_eq!(ps[&102].ran.map(|ran| ran.num_seconds()), Some(5 * 60 + 6));
 
             let ports =
                 super::parse_lsof("p101\nn127.0.0.1:5173\nn192.168.1.2:8080\nn*:3000\np102\nn[::1]:4000\n");
