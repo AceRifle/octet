@@ -29,8 +29,10 @@ use octet_core::paths::Paths;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use octet_core::proc;
 
-/// One service of the user's own, as the system knows it.
+/// One service of the user's own, as the system knows it. (Each system
+/// reads only its own fields.)
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[allow(dead_code)]
 struct Service {
     /// The name of the service, and of its file (Linux systemd).
     unit: &'static str,
@@ -286,7 +288,7 @@ fn own_home(paths: &Paths) -> Option<&Path> {
 }
 
 /// A folder to write into instead of the real system service location (tests).
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test))]
 fn test_folder(paths: &Paths) -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(dir) = set("OCTET_AUTOSTART_DIR") {

@@ -9,7 +9,6 @@
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
-use zeroize::Zeroize;
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
@@ -49,6 +48,7 @@ mod keychain {
     use core_foundation::data::{CFData, CFDataRef};
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::string::{CFString, CFStringRef};
+    use zeroize::Zeroize;
 
     use super::*;
     use crate::phone::Seal;

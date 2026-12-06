@@ -8,9 +8,8 @@
 //    yet, using Tauri CLI (`tauri ios init --skip-targets-install --ci`).
 // 3. Ensures iOS camera and microphone usage descriptions are present in
 //    Info.plist so QR pairing and voice dictation work cleanly.
-// 4. Invokes `xcodebuild` directly for `generic/platform=iOS Simulator` with
-//    code signing disabled (bypassing `tauri ios build`'s Development Team
-//    requirement while still running Tauri's Rust build phase).
+// 4. Runs `tauri ios build` for the simulator with code signing switched
+//    off (no Development Team needed).
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -110,46 +109,25 @@ function patchInfoPlist(dir) {
 }
 if (existsSync(genApple)) patchInfoPlist(genApple);
 
-// 4. Locate the generated .xcodeproj and its iOS scheme.
-const projectEntry = readdirSync(genApple).find((name) => name.endsWith(".xcodeproj"));
-if (!projectEntry) fail([`No .xcodeproj found inside ${genApple}.`]);
-const projectPath = join(genApple, projectEntry);
-
-const listOut = spawnSync("xcodebuild", ["-list", "-json", "-project", projectPath], {
-  cwd: genApple,
-  encoding: "utf8",
-});
-if (listOut.status !== 0) fail([`xcodebuild -list failed:\n${listOut.stderr}`]);
-const schemes = JSON.parse(listOut.stdout)?.project?.schemes ?? [];
-const scheme = schemes.find((name) => /_iOS$/i.test(name)) ?? schemes[0];
-if (!scheme) fail([`No Xcode scheme found in ${projectPath}.`]);
-
-// 5. Build the unsigned iOS Simulator .app bundle for the host simulator arch.
+// 4. Build the unsigned iOS Simulator .app bundle for the host simulator arch.
+// Xcode's Rust build phase talks to the Tauri CLI while it runs, so the build
+// must go through `tauri ios build` (calling `xcodebuild` directly fails).
+// Code signing is switched off through an xcconfig file that `xcodebuild`
+// reads from XCODE_XCCONFIG_FILE: a simulator app needs no signature.
 const derivedData = join(genApple, "build");
-const simArch = process.arch === "arm64" ? "arm64" : "x86_64";
+const simTarget = process.arch === "arm64" ? "aarch64-sim" : "x86_64";
+const unsigned = join(genApple, "unsigned.xcconfig");
+writeFileSync(
+  unsigned,
+  ["CODE_SIGNING_ALLOWED = NO", "CODE_SIGNING_REQUIRED = NO", "CODE_SIGN_IDENTITY =", ""].join("\n"),
+  "utf8",
+);
 run(
-  `Octet ${version} for iOS Simulator (${scheme}, ${simArch})`,
-  "xcodebuild",
-  [
-    "build",
-    "-project",
-    projectPath,
-    "-scheme",
-    scheme,
-    "-destination",
-    "generic/platform=iOS Simulator",
-    "-configuration",
-    "Debug",
-    "-derivedDataPath",
-    derivedData,
-    `ARCHS=${simArch}`,
-    "ONLY_ACTIVE_ARCH=YES",
-    "CODE_SIGNING_ALLOWED=NO",
-    "CODE_SIGNING_REQUIRED=NO",
-    "CODE_SIGN_IDENTITY=",
-    "DEVELOPMENT_TEAM=",
-  ],
-  genApple,
+  `Octet ${version} for iOS Simulator (${simTarget})`,
+  process.execPath,
+  [tauri, "ios", "build", "--debug", "--target", simTarget, "--ci", "--config", JSON.stringify({ version })],
+  mobile,
+  { ...process.env, XCODE_XCCONFIG_FILE: unsigned },
 );
 
 console.log(`\nOctet ${version} iOS simulator build finished in ${derivedData}.`);
