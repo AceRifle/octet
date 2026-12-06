@@ -1,0 +1,29 @@
+[package]
+name = "octet-sandbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Holding a command the AI runs to the folders it may change"
+
+# Nothing of Octet's own is needed here, so that this crate can be built and
+# tried for another system than the one at hand.
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+libc = "0.2"
+
+[[test]]
+name = "walls"
+harness = false

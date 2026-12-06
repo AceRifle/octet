@@ -1,0 +1,399 @@
+import { describe, expect, it } from "vitest";
+
+import { duration, keepsItsPlace, opensByItself, timeline, workLine, workSteps, workSummary, type Entry } from "./timeline";
+import { applyEvents, EMPTY, type Transcript } from "./transcript";
+import type { EventKind, OctetEvent } from "./types";
+
+const OPUS = { provider: "claude", model: "opus", effort: "high" };
+
+/** Stored events at the given times (seconds after the start), numbered from 0. */
+function at(...events: [number, EventKind][]): OctetEvent[] {
+  return events.map(([seconds, kind], seq) => ({ seq, ts: new Date(Date.UTC(2026, 0, 1) + seconds * 1000).toISOString(), kind }));
+}
+
+const IDLE = { busy: false, pending: [] as string[] };
+
+function work(entries: Entry[]): Extract<Entry, { kind: "work" }>[] {
+  return entries.filter((entry): entry is Extract<Entry, { kind: "work" }> => entry.kind === "work");
+}
+
+/** What is drawn, in short: the items' types, and each turn's work as `work(…)`. */
+function shape(entries: Entry[]): string[] {
+  return entries.map((entry) =>
+    entry.kind === "item" ? entry.item.type : `work(${entry.items.map((inside) => inside.item.type).join(",")})`,
+  );
+}
+
+/** A finished turn: a question, two tools, a thought, a word between, the answer. Took 2m 14s. */
+function oneTurn(): Transcript {
+  return applyEvents(
+    EMPTY,
+    at(
+      [0, { type: "user_message", text: "fix it" }],
+      [0, { type: "turn_started", target: OPUS }],
+      [3, { type: "reasoning", text: "Look first." }],
+      [5, { type: "tool_call", id: "c1", name: "Read", input: { file_path: "a.ts" } }],
+      [6, { type: "tool_result", id: "c1", output: "…", is_error: false }],
+      [7, { type: "assistant_message", text: "Now the fix." }],
+      [9, { type: "tool_call", id: "c2", name: "Edit", input: { file_path: "a.ts" } }],
+      [10, { type: "tool_result", id: "c2", output: "ok", is_error: false }],
+      [130, { type: "assistant_message", text: "Done: it rounds now." }],
+      [134, { type: "turn_completed", stop: "completed" }],
+    ),
+  );
+}
+
+describe("a turn's start and end", () => {
+  it("are kept from its events, by where the turn begins", () => {
+    const transcript = oneTurn();
+    expect(transcript.times).toEqual([
+      { at: 1, started: "2026-01-01T00:00:00.000Z", ended: "2026-01-01T00:02:14.000Z" },
+    ]);
+  });
+
+  it("stay open while the turn runs", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at([0, { type: "user_message", text: "go" }], [0, { type: "turn_started", target: OPUS }]),
+    );
+    expect(transcript.times).toEqual([{ at: 1, started: "2026-01-01T00:00:00.000Z", ended: null }]);
+  });
+
+  it("go with the messages that were gone back over", () => {
+    let transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "one" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [2, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [4, { type: "turn_completed", stop: "completed" }],
+        [10, { type: "user_message", text: "two" }],
+        [10, { type: "turn_started", target: OPUS }],
+        [12, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    expect(transcript.times).toHaveLength(2);
+    transcript = applyEvents(transcript, [{ seq: 7, ts: "2026-01-01T00:01:00Z", kind: { type: "rewound", to_seq: 4 } }]);
+    expect(transcript.times).toEqual([
+      { at: 1, started: "2026-01-01T00:00:00.000Z", ended: "2026-01-01T00:00:04.000Z" },
+    ]);
+  });
+});
+
+describe("a turn's work", () => {
+  it("is folded under one line, from its first tool or thought to its last", () => {
+    const transcript = oneTurn();
+    const entries = timeline(transcript.items, transcript.times, IDLE);
+    // The question, the work (with the word said between), then the answer on its own.
+    expect(shape(entries)).toEqual(["user", "work(thinking,tool,assistant,tool)", "assistant"]);
+    const [group] = work(entries);
+    expect(group).toMatchObject({ steps: 3, took: 134_000, live: false, asks: false, failed: false });
+    expect(group!.key).toBe(transcript.items[1]!.key);
+    expect(workLine(group!)).toBe("Worked for 2m 14s");
+    expect(opensByItself(group!)).toBe(false);
+  });
+
+  it("is one group per turn", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "one" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [2, { type: "assistant_message", text: "first" }],
+        [45, { type: "turn_completed", stop: "completed" }],
+        [50, { type: "user_message", text: "two" }],
+        [50, { type: "turn_started", target: OPUS }],
+        [51, { type: "assistant_message", text: "second, without tools" }],
+        [52, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const entries = timeline(transcript.items, transcript.times, IDLE);
+    expect(shape(entries)).toEqual(["user", "work(tool)", "assistant", "user", "assistant"]);
+    expect(workLine(work(entries)[0]!)).toBe("Worked for 45s");
+  });
+
+  it("says only that it worked when how long it took is not known (its steps go in the tooltip)", () => {
+    // All written at the same moment (an older log, the pretend engine): no time worth saying.
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "go" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [0, { type: "tool_call", id: "c2", name: "Bash", input: { command: "pwd" } }],
+        [0, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [group] = work(timeline(transcript.items, transcript.times, IDLE));
+    expect(workLine(group!)).toBe("Worked");
+    expect(workSteps(group!)).toBe("2 steps");
+    // Without any turn events at all.
+    const bare = applyEvents(EMPTY, at([0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }]));
+    const [alone] = work(timeline(bare.items, bare.times, IDLE));
+    expect(alone!.took).toBeNull();
+    expect(workLine(alone!)).toBe("Worked");
+    expect(workSteps(alone!)).toBe("1 step");
+  });
+
+  it("is open while the turn runs, and says so", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "go" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [5, { type: "tool_call", id: "c1", name: "Bash", input: { command: "npm test" } }],
+      ),
+    );
+    const [group] = work(timeline(transcript.items, transcript.times, { busy: true, pending: [] }));
+    expect(group).toMatchObject({ live: true, took: null });
+    expect(opensByItself(group!)).toBe(true);
+    expect(workLine(group!)).toBe("Working…");
+    expect(workSteps(group!)).toBe("1 step");
+    // Only the newest turn is the one running.
+    const done = oneTurn();
+    const both = applyEvents(done, [
+      { seq: 10, ts: "2026-01-01T00:05:00Z", kind: { type: "user_message", text: "again" } },
+      { seq: 11, ts: "2026-01-01T00:05:00Z", kind: { type: "turn_started", target: OPUS } },
+      { seq: 12, ts: "2026-01-01T00:05:01Z", kind: { type: "tool_call", id: "c9", name: "Bash", input: { command: "ls" } } },
+    ]);
+    const groups = work(timeline(both.items, both.times, { busy: true, pending: [] }));
+    expect(groups.map((entry) => entry.live)).toEqual([false, true]);
+    expect(workLine(groups[0]!)).toBe("Worked for 2m 14s");
+  });
+
+  it("is open when it asks for an OK, and the request stays in view when folded", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "deploy" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [2, { type: "approval_request", id: "a1", tool: "Bash", summary: "rm -rf build" }],
+      ),
+    );
+    const [group] = work(timeline(transcript.items, transcript.times, { busy: true, pending: ["a1"] }));
+    // (The request comes after the last tool: it stands on its own, under the work.)
+    expect(shape(timeline(transcript.items, transcript.times, { busy: true, pending: ["a1"] }))).toEqual([
+      "user",
+      "work(tool)",
+      "approval",
+    ]);
+    expect(group!.asks).toBe(true);
+    expect(opensByItself(group!)).toBe(true);
+    // A request between two tools is inside the group, and keeps its place there when it is folded.
+    const between = applyEvents(transcript, [
+      { seq: 4, ts: "2026-01-01T00:00:03Z", kind: { type: "approval_resolved", id: "a1", decision: "allow" } },
+      { seq: 5, ts: "2026-01-01T00:00:04Z", kind: { type: "tool_call", id: "c2", name: "Bash", input: { command: "pwd" } } },
+      { seq: 6, ts: "2026-01-01T00:00:09Z", kind: { type: "turn_completed", stop: "completed" } },
+    ]);
+    const [after] = work(timeline(between.items, between.times, IDLE));
+    expect(after!.items.map((inside) => inside.item.type)).toEqual(["tool", "approval", "tool"]);
+    expect(after!.asks).toBe(false);
+    expect(after!.items.filter((inside) => keepsItsPlace(inside.item)).map((inside) => inside.item.type)).toEqual(["approval"]);
+  });
+
+  it("is open when something in it failed", () => {
+    const failedTool = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "test" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        [9, { type: "tool_result", id: "c1", output: "1 failed", is_error: true }],
+        [10, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [one] = work(timeline(failedTool.items, failedTool.times, IDLE));
+    expect(one!.failed).toBe(true);
+    expect(opensByItself(one!)).toBe(true);
+
+    const failedTurn = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "test" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [2, { type: "tool_result", id: "c1", output: "ok", is_error: false }],
+        [3, { type: "error", message: "The connection was lost." }],
+        [3, { type: "turn_completed", stop: "failed" }],
+      ),
+    );
+    const entries = timeline(failedTurn.items, failedTurn.times, IDLE);
+    // The error is never folded away: it stands after the work, where it happened.
+    expect(shape(entries)).toEqual(["user", "work(tool)", "error"]);
+    expect(work(entries)[0]!.failed).toBe(true);
+  });
+
+  it("leaves a conversation without tools as it is", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "hello" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [2, { type: "assistant_message", text: "Hello." }],
+        [2, { type: "turn_completed", stop: "completed" }],
+        [3, { type: "info", text: "Octet note" }],
+      ),
+    );
+    expect(shape(timeline(transcript.items, transcript.times, IDLE))).toEqual(["user", "assistant", "info"]);
+  });
+
+  it("starts a new turn at a divider and after going back", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [1, { type: "cleared" }],
+        [2, { type: "tool_call", id: "c2", name: "Bash", input: { command: "pwd" } }],
+      ),
+    );
+    expect(shape(timeline(transcript.items, transcript.times, IDLE))).toEqual(["work(tool)", "cleared", "work(tool)"]);
+
+    const compacted = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [1, { type: "compacted", summary: "Short summary." }],
+        [2, { type: "tool_call", id: "c2", name: "Bash", input: { command: "pwd" } }],
+      ),
+    );
+    expect(shape(timeline(compacted.items, compacted.times, IDLE))).toEqual(["work(tool)", "compacted", "work(tool)"]);
+  });
+});
+
+describe("the lines that keep their place", () => {
+  it("are the requests for an OK, errors, notes, switches and stops", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "x" }],
+        [0, { type: "approval_request", id: "a1", tool: "Bash", summary: "ls" }],
+        [0, { type: "error", message: "No." }],
+        [0, { type: "info", text: "A note" }],
+        [0, { type: "target_changed", target: OPUS }],
+        [0, { type: "turn_completed", stop: "interrupted" }],
+        [0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [0, { type: "assistant_message", text: "y" }],
+      ),
+    );
+    const kept = Object.fromEntries(transcript.items.map((item) => [item.type, keepsItsPlace(item)]));
+    expect(kept).toMatchObject({ user: true, approval: true, error: true, info: true, stopped: true, tool: false, assistant: false });
+  });
+});
+
+describe("how long, in words", () => {
+  it("is seconds, minutes and seconds, or hours and minutes", () => {
+    expect(duration(45_000)).toBe("45s");
+    expect(duration(59_400)).toBe("59s");
+    expect(duration(134_000)).toBe("2m 14s");
+    expect(duration(3_900_000)).toBe("1h 5m");
+  });
+});
+
+describe("workSummary and startedAt", () => {
+  it("populates startedAt from the turn's first TurnTime.started on live and completed entries, and null without turn times", () => {
+    const completed = oneTurn();
+    const [doneGroup] = work(timeline(completed.items, completed.times, IDLE));
+    expect(doneGroup!.live).toBe(false);
+    expect(doneGroup!.startedAt).toBe("2026-01-01T00:00:00.000Z");
+
+    const liveTranscript = applyEvents(
+      EMPTY,
+      at(
+        [10, { type: "user_message", text: "run" }],
+        [12, { type: "turn_started", target: OPUS }],
+        [15, { type: "tool_call", id: "c1", name: "Bash", input: { command: "npm test" } }],
+      ),
+    );
+    const [liveGroup] = work(timeline(liveTranscript.items, liveTranscript.times, { busy: true, pending: [] }));
+    expect(liveGroup!.live).toBe(true);
+    expect(liveGroup!.startedAt).toBe("2026-01-01T00:00:12.000Z");
+
+    const multiTurnTimes = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "go" }],
+        [5, { type: "turn_started", target: OPUS }],
+        [6, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+        [10, { type: "turn_completed", stop: "completed" }],
+        [20, { type: "turn_started", target: OPUS }],
+        [22, { type: "tool_call", id: "c2", name: "Read", input: { file_path: "a.ts" } }],
+        [25, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [multiGroup] = work(timeline(multiTurnTimes.items, multiTurnTimes.times, IDLE));
+    expect(multiGroup!.startedAt).toBe("2026-01-01T00:00:05.000Z");
+
+    const bare = applyEvents(EMPTY, at([0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }]));
+    const [noTimeGroup] = work(timeline(bare.items, bare.times, IDLE));
+    expect(noTimeGroup!.startedAt).toBeNull();
+  });
+
+  it("returns Working… for live entries", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "go" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [2, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+      ),
+    );
+    const [group] = work(timeline(transcript.items, transcript.times, { busy: true, pending: [] }));
+    expect(workSummary(group!)).toBe("Working…");
+  });
+
+  it("summarizes mixed tool counts with duration when took >= 1000", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "fix" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        [2, { type: "tool_call", id: "c2", name: "shell", input: { command: "git status" } }],
+        [3, { type: "tool_call", id: "c3", name: "Read", input: { file_path: "a.ts" } }],
+        [4, { type: "tool_call", id: "c4", name: "Edit", input: { file_path: "a.ts" } }],
+        [134, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [group] = work(timeline(transcript.items, transcript.times, IDLE));
+    expect(group!.took).toBe(134_000);
+    expect(workSummary(group!)).toBe("Ran 2 commands, read a file, edited a file · 2m 14s");
+  });
+
+  it("omits duration when took is null or under 1000ms", () => {
+    const bare = applyEvents(EMPTY, at([0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }]));
+    const [nullTook] = work(timeline(bare.items, bare.times, IDLE));
+    expect(nullTook!.took).toBeNull();
+    expect(workSummary(nullTook!)).toBe("Ran a command");
+
+    const fast = applyEvents(EMPTY, [
+      { seq: 0, ts: "2026-01-01T00:00:00.000Z", kind: { type: "user_message", text: "ls" } },
+      { seq: 1, ts: "2026-01-01T00:00:00.000Z", kind: { type: "turn_started", target: OPUS } },
+      { seq: 2, ts: "2026-01-01T00:00:00.100Z", kind: { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } } },
+      { seq: 3, ts: "2026-01-01T00:00:00.800Z", kind: { type: "turn_completed", stop: "completed" } },
+    ]);
+    const [subSecond] = work(timeline(fast.items, fast.times, IDLE));
+    expect(subSecond!.took).toBe(800);
+    expect(workSummary(subSecond!)).toBe("Ran a command");
+  });
+
+  it("summarizes thinking-only turns with or without duration", () => {
+    const withTime = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "think" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [5, { type: "reasoning", text: "Considering options." }],
+        [12, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [timedGroup] = work(timeline(withTime.items, withTime.times, IDLE));
+    expect(workSummary(timedGroup!)).toBe("Thought for 12s");
+
+    const withoutTime = applyEvents(EMPTY, at([0, { type: "reasoning", text: "Quick thought." }]));
+    const [untimedGroup] = work(timeline(withoutTime.items, withoutTime.times, IDLE));
+    expect(untimedGroup!.took).toBeNull();
+    expect(workSummary(untimedGroup!)).toBe("Thought");
+  });
+});

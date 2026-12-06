@@ -1,0 +1,42 @@
+[package]
+name = "octet-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Octet's local background coordinator, its storage, and the client used by windows"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+octet-accounts.workspace = true
+chrono.workspace = true
+octet-backend.workspace = true
+octet-browser.workspace = true
+octet-core.workspace = true
+octet-routing.workspace = true
+octet-speech.workspace = true
+octet-update.workspace = true
+octet-workspace.workspace = true
+rusqlite.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+ssh-key.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+# A server's key and its passphrase are wiped from memory once used (`ssh`).
+zeroize = "1"
+
+# The servers a thread's own programs run: its programs' job, the process
+# list and the listening TCP ports (see `programs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

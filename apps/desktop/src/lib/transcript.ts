@@ -1,0 +1,946 @@
+// A thread's conversation, turned from the engine's events into the things
+// shown on screen. The same rules as the terminal window
+// (`crates/octet-cli/src/tui/transcript.rs`), so both show the same chat.
+
+import { attachmentsOf } from "./attachments";
+import { answersOf, isAskTool, questionsOf } from "./questions";
+import { secretUse, type SecretUse } from "./secrets";
+import { serverUse, type ServerUse } from "./servers";
+import {
+  CLEARED_TEXT,
+  COMPACTED_TEXT,
+  type ApprovalDecision,
+  type AskedQuestion,
+  type Attachment,
+  type ErrorKind,
+  type OctetEvent,
+  type QuestionAnswer,
+  type Target,
+} from "./types";
+
+interface Placed {
+  key: number;
+  /** The stored event that put it here (`null`: one that was shown live only). */
+  seq: number | null;
+}
+
+export type Item = Placed &
+  (
+    | {
+        type: "user";
+        text: string;
+        steer: boolean;
+        /** The files were recorded before this message, so they can be put back. */
+        checkpoint: boolean;
+        /** The files that went with the message. */
+        attachments: readonly Attachment[];
+        /** Octet's own message, carrying on by itself (not the person's). Missing: the person's. */
+        byOctet?: true;
+      }
+    | { type: "assistant"; text: string }
+    | { type: "thinking"; text: string }
+    | {
+        type: "tool";
+        id: string;
+        name: string;
+        summary: string;
+        result: { isError: boolean; output: string } | null;
+        /** Human-readable description extracted from the call's input, when available. */
+        label?: string;
+        /** Full, untruncated command string extracted from the call's input (preserving internal newlines). */
+        command?: string;
+        /** Full, untruncated primary input text for non-command tools when multi-line or longer than `summary`. */
+        inputText?: string;
+        /** A use of one of the project's servers (Octet's server tools): which, where, and its line. Missing: another tool. */
+        server?: ServerUse;
+        /** A use of this computer's secrets (Octet's secret tools): which, the secrets its command names, and its line. Missing: another tool. */
+        secret?: SecretUse;
+      }
+    | {
+        type: "approval";
+        id: string;
+        summary: string;
+        decision: ApprovalDecision | null;
+        /** The tool that asks, and what it is about in full (an address, a script), as the event says. */
+        tool?: string;
+        detail?: unknown;
+      }
+    /**
+     * The AI's questions with choices (capability `questions`). While open it
+     * is drawn as the panel above the message box, not here; once closed, as
+     * one row with the answers (`resolved`; `null` when it went without an
+     * answer being recorded: the turn ended, the thread went back).
+     */
+    | {
+        type: "question";
+        id: string;
+        questions: readonly AskedQuestion[];
+        resolved: { answers: readonly QuestionAnswer[]; dismissed: boolean } | null;
+      }
+    | { type: "error"; message: string; kind: ErrorKind }
+    | { type: "info"; text: string }
+    | { type: "switch"; target: Target; account: string | null }
+    | { type: "stopped" }
+    /**
+     * The thread went back to before a message; what came after it is no
+     * longer shown. `message` is the start of that message, `files` whether
+     * the files were put back too.
+     */
+    | { type: "rewound"; message: string; files: boolean }
+    /** A new conversation starts here (`/clear`): drawn as a divider. */
+    | { type: "cleared" }
+    /** The conversation was compacted (`/compact`): drawn as a divider, with an optional expandable summary. */
+    | { type: "compacted"; summary: string }
+  );
+
+/** The divider where a new conversation starts in a thread (`CLEARED_DIVIDER` in event.rs). */
+export const CLEARED_DIVIDER = "New conversation from here";
+/** The divider where a conversation was compacted (`COMPACTED_DIVIDER` in event.rs). */
+export const COMPACTED_DIVIDER = "Conversation compacted";
+
+/** `Item` without its place; a helper because `Omit` does not spread over a union. */
+type NewItem = Item extends infer I ? (I extends Item ? Omit<I, keyof Placed> : never) : never;
+
+type Turn = { target: Target; account: string | null };
+
+export interface Transcript {
+  readonly items: readonly Item[];
+  /** The answer being written right now. */
+  readonly streaming: string;
+  readonly thinking: string;
+  readonly lastSeq: number | null;
+  readonly lastTurn: Turn | null;
+  /**
+   * Every model and account the thread was on, with the event that put it
+   * there, so that going back also goes back to who was working then.
+   */
+  readonly workers: readonly { seq: number; turn: Turn }[];
+  /** Ids of the questions the AI is waiting on. */
+  readonly pending: readonly string[];
+  /**
+   * The AI's questions with choices that wait for an answer, oldest first
+   * (`question_request` without its `question_resolved`): the panel above the
+   * message box shows the first.
+   */
+  readonly asking: readonly OpenQuestion[];
+  /** The key the next item gets. Keys are never used twice, also after going back. */
+  readonly nextKey: number;
+  /**
+   * Standing facts about how the thread runs here (`note` events, and the
+   * same texts stored as `info` by older engines), oldest first: shown
+   * aside, never as rows of the conversation. Read them with `threadNotes`.
+   */
+  readonly notes: readonly string[];
+  /**
+   * When each turn of the AI started and ended (`turn_started` and
+   * `turn_completed`), oldest first, for the line "Worked for 2m 14s" over a
+   * turn's work (lib/timeline.ts). The page's own: the terminal does not draw it.
+   */
+  readonly times: readonly TurnTime[];
+}
+
+/** A request of the AI's questions that waits for an answer: its id, and its questions as the page reads them. */
+export interface OpenQuestion {
+  id: string;
+  questions: readonly AskedQuestion[];
+}
+
+/** One turn of the AI: where it began among the items, and when it started and ended. */
+export interface TurnTime {
+  /** How many items there were when it started: its items are this index and after. */
+  at: number;
+  started: string;
+  /** `null` while it runs (or when its end was never stored). */
+  ended: string | null;
+}
+
+export const EMPTY: Transcript = {
+  items: [],
+  streaming: "",
+  thinking: "",
+  lastSeq: null,
+  lastTurn: null,
+  workers: [],
+  pending: [],
+  asking: [],
+  nextKey: 1,
+  notes: [],
+  times: [],
+};
+
+/** The question the panel above a thread's message box shows: the oldest that waits; `null` when none does. */
+export function openQuestion(transcript: Transcript | undefined): OpenQuestion | null {
+  return transcript?.asking[0] ?? null;
+}
+
+/** The position after the newest stored event seen, for catching up. */
+export function nextSeq(transcript: Transcript): number {
+  return transcript.lastSeq === null ? 0 : transcript.lastSeq + 1;
+}
+
+/** Apply events in order. The transcript passed in is left untouched. */
+export function applyEvents(before: Transcript, events: readonly OctetEvent[]): Transcript {
+  if (events.length === 0) return before;
+  let items = before.items;
+  let itemsCopied = false;
+  let workers = before.workers;
+  let workersCopied = false;
+  let pending = before.pending;
+  let pendingCopied = false;
+  let changed = false;
+
+  const mutItems = (): Item[] => {
+    if (!itemsCopied) {
+      items = items.slice();
+      itemsCopied = true;
+    }
+    return items as Item[];
+  };
+  const mutWorkers = (): { seq: number; turn: Turn }[] => {
+    if (!workersCopied) {
+      workers = workers.slice();
+      workersCopied = true;
+    }
+    return workers as { seq: number; turn: Turn }[];
+  };
+  const mutPending = (): string[] => {
+    if (!pendingCopied) {
+      pending = pending.slice();
+      pendingCopied = true;
+    }
+    return pending as string[];
+  };
+  const clearPending = (): void => {
+    if (pending.length > 0) {
+      pending = EMPTY.pending;
+      pendingCopied = false;
+    }
+  };
+
+  let streaming = before.streaming;
+  let thinking = before.thinking;
+  let lastSeq = before.lastSeq;
+  let lastTurn = before.lastTurn;
+  // (Copied only when it changes: the panel watching it is not drawn again for nothing.)
+  let asking = before.asking;
+  let nextKey = before.nextKey;
+  let notes = before.notes;
+  let times = before.times;
+
+  /** Change the newest turn's time that has not ended yet (copied, never changed in place). */
+  const endTurn = (ts: string) => {
+    for (let at = times.length - 1; at >= 0; at--) {
+      if (times[at]!.ended !== null) continue;
+      times = times.map((time, index) => (index === at ? { ...time, ended: ts } : time));
+      return;
+    }
+  };
+  /** The number of the event being taken in (`null`: one that is not stored). */
+  let applying: number | null = null;
+  const push = (item: NewItem) => {
+    mutItems().push({ ...item, key: nextKey++, seq: applying } as Item);
+  };
+  const noteWorker = () => {
+    if (applying !== null && lastTurn !== null) mutWorkers().push({ seq: applying, turn: lastTurn });
+  };
+  const flush = () => {
+    if (streaming.trim() !== "") push({ type: "assistant", text: streaming });
+    streaming = "";
+  };
+  /** Replace the newest item that matches, keeping its place and key. */
+  const replaceLast = (matches: (item: Item) => boolean, change: (item: Item) => Item) => {
+    for (let at = items.length - 1; at >= 0; at--) {
+      const item = items[at]!;
+      if (matches(item)) {
+        mutItems()[at] = change(item);
+        return;
+      }
+    }
+  };
+
+  for (const event of events) {
+    if (event.seq !== undefined && event.seq !== null) {
+      // Around a (re)subscription the same event can arrive twice.
+      if (lastSeq !== null && event.seq <= lastSeq) continue;
+      lastSeq = event.seq;
+      changed = true;
+    }
+    applying = event.seq ?? null;
+    const kind = event.kind;
+    switch (kind.type) {
+      case "user_message":
+        changed = true;
+        push({
+          type: "user",
+          text: kind.text,
+          steer: kind.steer ?? false,
+          checkpoint: false,
+          attachments: attachmentsOf(kind.attachments),
+          ...(kind.by_octet === true ? { byOctet: true as const } : {}),
+        });
+        break;
+      case "assistant_delta":
+        if (kind.text !== "") {
+          streaming += kind.text;
+          changed = true;
+        }
+        break;
+      case "assistant_message":
+        changed = true;
+        streaming = "";
+        push({ type: "assistant", text: kind.text });
+        break;
+      case "reasoning_delta":
+        if (kind.text !== "") {
+          thinking += kind.text;
+          changed = true;
+        }
+        break;
+      case "reasoning":
+        changed = true;
+        thinking = "";
+        if (kind.text.trim() !== "") push({ type: "thinking", text: kind.text });
+        break;
+      case "tool_call": {
+        changed = true;
+        flush();
+        // Octet's own question: its row is the question's (question_request), not a tool's too.
+        if (isAskTool(kind.name)) break;
+        // (The page's own: a server's use says the server and the command whole; the terminal says the tool.
+        // A secret's use likewise says the secrets and the command whole.)
+        const server = serverUse(kind.name, kind.input);
+        const secret = server === null ? secretUse(kind.name, kind.input) : null;
+        const said = server !== null ? server.summary : secret !== null ? secret.command : "";
+        const summary = said !== "" ? said : toolSummary(kind.name, kind.input);
+        const label = toolLabel(kind.name, kind.input);
+        const command = server === null && secret === null ? toolCommand(kind.input) : undefined;
+        const inputText =
+          server === null && secret === null && command === undefined ? toolInputText(kind.input, summary) : undefined;
+        push({
+          type: "tool",
+          id: kind.id,
+          name: kind.name,
+          summary,
+          result: null,
+          ...(label !== undefined ? { label } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(inputText !== undefined ? { inputText } : {}),
+          ...(server !== null ? { server } : {}),
+          ...(secret !== null ? { secret } : {}),
+        });
+        break;
+      }
+      case "tool_result":
+        changed = true;
+        replaceLast(
+          (item) => item.type === "tool" && item.id === kind.id && item.result === null,
+          (item) => ({ ...item, result: { isError: kind.is_error ?? false, output: kind.output ?? "" } }) as Item,
+        );
+        break;
+      case "approval_request":
+        changed = true;
+        flush();
+        mutPending().push(kind.id);
+        push({ type: "approval", id: kind.id, summary: kind.summary, decision: null, tool: kind.tool, detail: kind.detail });
+        break;
+      case "approval_resolved":
+        changed = true;
+        if (pending.includes(kind.id)) {
+          pending = pending.filter((id) => id !== kind.id);
+          pendingCopied = true;
+        }
+        replaceLast(
+          (item) => item.type === "approval" && item.id === kind.id,
+          (item) => ({ ...item, decision: kind.decision }) as Item,
+        );
+        break;
+      case "question_request": {
+        // (Only what the contract names is read: a field from a newer engine is left out.)
+        const questions = questionsOf(kind.questions);
+        if (typeof kind.id !== "string" || kind.id === "" || questions.length === 0) break;
+        if (asking.some((open) => open.id === kind.id)) break;
+        changed = true;
+        flush();
+        asking = [...asking, { id: kind.id, questions }];
+        push({ type: "question", id: kind.id, questions, resolved: null });
+        break;
+      }
+      case "question_resolved": {
+        changed = true;
+        if (asking.some((open) => open.id === kind.id)) asking = asking.filter((open) => open.id !== kind.id);
+        const dismissed = kind.dismissed === true;
+        const resolved = { answers: dismissed ? [] : answersOf(kind.answers), dismissed };
+        replaceLast(
+          (item) => item.type === "question" && item.id === kind.id,
+          (item) => ({ ...item, resolved }) as Item,
+        );
+        break;
+      }
+      case "turn_started": {
+        changed = true;
+        streaming = "";
+        thinking = "";
+        const now = { target: kind.target, account: kind.account ?? null };
+        if (lastTurn !== null && !sameTurn(lastTurn, now)) {
+          push({ type: "switch", target: now.target, account: now.account });
+        }
+        lastTurn = now;
+        noteWorker();
+        times = [...times, { at: items.length, started: event.ts, ended: null }];
+        break;
+      }
+      case "turn_completed":
+        changed = true;
+        // Text that was streamed but never arrived as a finished block (the
+        // AI was cut off) stays on screen.
+        flush();
+        endTurn(event.ts);
+        thinking = "";
+        clearPending();
+        if (asking.length > 0) asking = EMPTY.asking;
+        if (kind.stop === "interrupted") push({ type: "stopped" });
+        break;
+      case "error":
+        changed = true;
+        flush();
+        push({ type: "error", message: kind.message, kind: kind.kind ?? "other" });
+        break;
+      case "info": {
+        // The lines written for windows that do not draw dividers.
+        if (kind.text === CLEARED_TEXT || kind.text === COMPACTED_TEXT) break;
+        const last = items[items.length - 1];
+        if (
+          last?.type === "compacted" &&
+          (kind.text === "Claude Code summarised the earlier conversation to make room." ||
+            kind.text === "The conversation was compacted to free up memory.")
+        ) {
+          break;
+        }
+        changed = true;
+        // (An older engine stored a standing fact as an ordinary line.)
+        if (isNoteText(kind.text)) notes = withNote(notes, kind.text);
+        else push({ type: "info", text: kind.text });
+        break;
+      }
+      case "note":
+        changed = true;
+        notes = withNote(notes, kind.text);
+        break;
+      case "cleared":
+        changed = true;
+        flush();
+        push({ type: "cleared" });
+        break;
+      case "compacted":
+        changed = true;
+        flush();
+        push({ type: "compacted", summary: (kind.summary ?? "").trim() });
+        break;
+      // Another model or account took over in the middle of the work (the
+      // line saying so comes as its own event). Questions the earlier one
+      // asked went away with it.
+      case "target_changed":
+        changed = true;
+        clearPending();
+        if (asking.length > 0) asking = EMPTY.asking;
+        if (lastTurn) lastTurn = { ...lastTurn, target: kind.target };
+        noteWorker();
+        break;
+      case "account_changed":
+        changed = true;
+        clearPending();
+        if (asking.length > 0) asking = EMPTY.asking;
+        if (lastTurn) lastTurn = { ...lastTurn, account: kind.account ?? null };
+        noteWorker();
+        break;
+      // The files were recorded for a message: it can be gone back to with
+      // its files. (A message that was undone meanwhile is simply not found.)
+      case "checkpoint":
+        changed = true;
+        replaceLast(
+          (item) => item.type === "user" && item.seq === kind.message_seq,
+          (item) => ({ ...item, checkpoint: true }) as Item,
+        );
+        break;
+      // The thread went back to before the event `to_seq`: drop what that
+      // undid and leave one quiet line in its place.
+      case "rewound": {
+        changed = true;
+        streaming = "";
+        thinking = "";
+        clearPending();
+        if (asking.length > 0) asking = EMPTY.asking;
+        workers = workers.filter((worker) => worker.seq < kind.to_seq);
+        workersCopied = true;
+        lastTurn = workers[workers.length - 1]?.turn ?? null;
+        // Everything from the first undone item on goes, also what was only
+        // shown live in between.
+        const first = items.findIndex((item) => item.seq !== null && item.seq >= kind.to_seq);
+        let message = "";
+        if (first !== -1) {
+          const said = items.slice(first).find((item) => item.type === "user");
+          if (said?.type === "user") message = said.text;
+          mutItems().length = first;
+          times = times.filter((time) => time.at < first);
+        }
+        push({ type: "rewound", message: startOf(message), files: kind.files ?? false });
+        break;
+      }
+      default:
+        // Rate limits, vendor session ids, and anything from a newer engine.
+        break;
+    }
+  }
+  if (!changed) return before;
+  return {
+    items,
+    streaming,
+    thinking,
+    lastSeq,
+    lastTurn,
+    workers,
+    pending,
+    asking,
+    nextKey,
+    notes,
+    times,
+  };
+}
+
+/**
+ * The beginnings of the two standing facts Antigravity's old way states
+ * (`antigravity.rs`: `old_way`, `NO_QUESTIONS`). Engines before the `note`
+ * event stored them as ordinary `info` lines, so older threads have them
+ * that way; this lets the pages keep them out of the conversation all the
+ * same. Nothing else is taken for a note.
+ */
+const OLD_NOTES = ["Antigravity runs the old way here:", "Antigravity cannot ask for your OK through Octet."];
+
+/** Whether an `info` line is one of the standing facts older engines stored as `info` (see `OLD_NOTES`). */
+export function isNoteText(text: string): boolean {
+  return OLD_NOTES.some((start) => text.startsWith(start));
+}
+
+/** The notes with `text` as the newest; the same fact said again is listed once. */
+function withNote(notes: readonly string[], text: string): readonly string[] {
+  return [...notes.filter((known) => known !== text), text];
+}
+
+/** A thread's notes, oldest first (newest last): what "About this thread" shows. Empty: no mark. */
+export function threadNotes(transcript: Transcript | undefined): readonly string[] {
+  // (The same list every time there is none: a page that watches it is not drawn again for nothing.)
+  return transcript?.notes ?? EMPTY.notes;
+}
+
+/** The first line of a message, cut to about sixty characters. */
+function startOf(message: string): string {
+  const line = (message.split("\n").find((entry) => entry.trim() !== "") ?? "").trim();
+  const chars = Array.from(line);
+  return chars.length > 60 ? chars.slice(0, 59).join("").trimEnd() + "…" : line;
+}
+
+/** The line shown where a thread went back. */
+export function rewoundText(item: { message: string; files: boolean }): string {
+  const what = item.message === "" ? "Went back to an earlier message" : `Went back to before “${item.message}”`;
+  return `${what} ${item.files ? "(files were put back too)" : "(files left as they are)"}`;
+}
+
+function sameTurn(a: Turn, b: Turn): boolean {
+  return a.account === b.account && sameTarget(a.target, b.target);
+}
+
+export function sameTarget(a: Target, b: Target): boolean {
+  return (
+    a.provider === b.provider &&
+    a.model === b.model &&
+    (a.effort ?? null) === (b.effort ?? null) &&
+    canonical(a.options ?? {}) === canonical(b.options ?? {})
+  );
+}
+
+function canonical(options: Record<string, unknown>): string {
+  return JSON.stringify(Object.keys(options).sort().map((key) => [key, options[key]]));
+}
+
+const BROWSER_TOOLS = [
+  "browser_open",
+  "browser_snapshot",
+  "browser_act",
+  "browser_wait_for",
+  "browser_evaluate",
+  "browser_console",
+  "browser_set",
+  "browser_tabs",
+  "browser_close",
+];
+
+const THREAD_TOOLS = [
+  "thread_list",
+  "thread_read",
+  "thread_diff",
+  "thread_create",
+  "thread_send",
+  "thread_stop",
+];
+
+function bareOctetTool(name: string): string {
+  let bare = name.trim();
+  if (bare.endsWith("(octet MCP Server)")) bare = bare.slice(0, -"(octet MCP Server)".length).trimEnd();
+  if (bare.startsWith("Run mcp_octet_")) {
+    bare = bare.slice("Run mcp_octet_".length);
+    if (bare.endsWith("?")) bare = bare.slice(0, -1);
+    return bare;
+  }
+  for (const prefix of ["mcp__octet__", "octet__", "octet.", "octet/", "octet_"]) {
+    if (bare.startsWith(prefix)) {
+      bare = bare.slice(prefix.length);
+      break;
+    }
+  }
+  return bare;
+}
+
+/** The browser tool a tool's name is, by any of the AI programs' namings (`browser_tool_name` in event.rs). */
+export function browserToolName(name: string): string | null {
+  const bare = bareOctetTool(name);
+  return BROWSER_TOOLS.includes(bare) ? bare : null;
+}
+
+/** The cross-thread tool a tool's name is, by any of the AI programs' namings. */
+export function threadToolName(name: string): string | null {
+  const bare = bareOctetTool(name);
+  return THREAD_TOOLS.includes(bare) ? bare : null;
+}
+
+function shortThreadId(raw: string): string {
+  let id = raw.trim();
+  for (const prefix of ["t3-context://v1/thread/", "octet://thread/", "thread:", "mcp:"]) {
+    if (id.toLowerCase().startsWith(prefix)) id = id.slice(prefix.length).trim();
+  }
+  if (id.toLowerCase().startsWith("thread_")) id = id.slice("thread_".length).trim();
+  const clean = id.replace(CONTROL, "").replace(/\s+/g, "");
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
+    return clean.slice(0, 8);
+  }
+  return clipText(clean, 16);
+}
+
+/** The folded line of a cross-thread tool's call. */
+function threadSummary(tool: string, fields: Record<string, unknown>): string {
+  const text = (name: string): string | null => {
+    const value = fields[name];
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+  };
+  const target = text("thread");
+  const short = target !== null ? shortThreadId(target) : "";
+  switch (tool) {
+    case "thread_list": {
+      const query = text("query");
+      return query !== null ? `Searched threads for “${clipText(query.replace(/\s+/g, " "), 60)}”` : "Listed threads";
+    }
+    case "thread_read":
+      return short !== "" ? `Read thread ${short}` : "Read a thread";
+    case "thread_diff":
+      return short !== "" ? `Checked diff of thread ${short}` : "Checked a thread's diff";
+    case "thread_create": {
+      const title = text("title");
+      if (title !== null) return `Created thread “${clipText(title.replace(/\s+/g, " "), 60)}”`;
+      return text("prompt") !== null ? "Started a thread" : "Created a thread";
+    }
+    case "thread_send":
+      return short !== "" ? `Messaged thread ${short}` : "Messaged another thread";
+    case "thread_stop":
+      return short !== "" ? `Stopped thread ${short}` : "Stopped a thread";
+    default:
+      return tool;
+  }
+}
+
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** The host (and port) of an address: never a path or a query string. */
+function hostOf(address: string): string {
+  const trimmed = address.trim();
+  if (trimmed === "" || trimmed.toLowerCase() === "about:blank") return "";
+  const scheme = trimmed.indexOf("://");
+  const rest = scheme >= 0 ? trimmed.slice(scheme + 3) : trimmed;
+  let host = rest.split(/[/?#]/)[0] ?? "";
+  const at = host.lastIndexOf("@");
+  if (at >= 0) host = host.slice(at + 1);
+  if (host.startsWith("www.")) host = host.slice(4);
+  return Array.from(host.replace(CONTROL, "").replace(/\s/g, "")).slice(0, 80).join("");
+}
+
+/** The folded line of a browser tool's call (`browser_summary` in event.rs). */
+function browserSummary(tool: string, fields: Record<string, unknown>): string {
+  const text = (name: string): string | null => {
+    const value = fields[name];
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+  };
+  const named = text("element");
+  let element: string | null = null;
+  if (named !== null) {
+    let short = named.replace(CONTROL, "").split(/\s+/).filter(Boolean).join(" ");
+    const chars = Array.from(short);
+    if (chars.length > 60) short = chars.slice(0, 59).join("") + "…";
+    element = `“${short}”`;
+  }
+  const on = (verb: string, thing: string) => `${verb} ${element ?? thing}`;
+  switch (tool) {
+    case "browser_open": {
+      const url = text("url");
+      const port = fields.port;
+      const host =
+        url !== null ? hostOf(url) : typeof port === "number" && Number.isInteger(port) && port >= 0 ? `localhost:${port}` : "";
+      return host === "" ? "Opened a page" : `Opened ${host}`;
+    }
+    case "browser_snapshot":
+      return fields.screenshot === true ? "Read the page and took a picture of it" : "Read the page";
+    case "browser_act":
+      switch (text("action")?.toLowerCase()) {
+        case "click":
+        case "double_click":
+          return on("Clicked", "on the page");
+        case "type":
+        case "fill":
+          return on("Typed into", "the page");
+        case "press": {
+          const key = text("key");
+          return key !== null && key.length <= 30 && !/\s/.test(key) ? `Pressed ${key}` : "Pressed a key";
+        }
+        case "choose":
+        case "select":
+          return on("Chose an option in", "the page");
+        case "check":
+          return on("Checked", "a box");
+        case "uncheck":
+          return on("Unchecked", "a box");
+        case "hover":
+          return on("Pointed at", "the page");
+        case "scroll":
+          return "Scrolled the page";
+        case "dialog":
+          return "Answered the page's dialog";
+        default:
+          return "Acted on the page";
+      }
+    case "browser_wait_for":
+      return "Waited for the page";
+    case "browser_evaluate":
+      return "Ran script in the page";
+    case "browser_console":
+      return "Read the page's console";
+    case "browser_set": {
+      const parts: string[] = [];
+      const size = fields.size;
+      if (typeof size === "string" && ["phone", "tablet", "desktop"].includes(size)) parts.push(`${size} size`);
+      else if (size !== null && typeof size === "object" && !Array.isArray(size)) {
+        const { width, height } = size as Record<string, unknown>;
+        const whole = (n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 0;
+        parts.push(whole(width) && whole(height) ? `${width} × ${height}` : "another size");
+      }
+      const scheme = text("scheme");
+      if (scheme === "dark" || scheme === "light") parts.push(`${scheme} mode`);
+      return parts.length === 0 ? "Changed the browser's settings" : `Set the browser to ${parts.join(", ")}`;
+    }
+    case "browser_tabs":
+      return "Listed the browser's tabs";
+    case "browser_close": {
+      if (fields.all === true) return "Closed all tabs";
+      const tab = text("tab");
+      return tab !== null && tab.length <= 8 && /^[A-Za-z0-9]+$/.test(tab) ? `Closed tab ${tab}` : "Closed the current tab";
+    }
+    default:
+      return "Used the browser";
+  }
+}
+
+/** What a tool call is about, in one line (`tool_summary` in event.rs). */
+export function toolSummary(tool: string, input: unknown): string {
+  const fields = input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+  // The browser tools by any naming (an ACP program may name it only in the call's title:
+  // then only for a call that is no command nor anything else of a known sort, since a
+  // command's title can read like anything, and the line must show the command).
+  const title = fields.title;
+  const untyped = tool === "tool" && !("command" in fields) && !("cmd" in fields);
+  const browser = browserToolName(tool) ?? (untyped && typeof title === "string" ? browserToolName(title) : null);
+  if (browser !== null) return browserSummary(browser, fields);
+  const threadTool = threadToolName(tool) ?? (untyped && typeof title === "string" ? threadToolName(title) : null);
+  if (threadTool !== null) return threadSummary(threadTool, fields);
+  const field = (names: string[]): string | null => {
+    for (const name of names) {
+      const value = fields[name];
+      if (typeof value === "string") return value;
+      if (Array.isArray(value)) return value.filter((part) => typeof part === "string").join(" ");
+    }
+    return null;
+  };
+  const summary =
+    field(["command", "cmd"]) ??
+    field(["file_path", "path", "notebook_path"]) ??
+    field(["pattern", "query", "url", "description", "prompt"]) ??
+    (input === null || input === undefined || (typeof input === "object" && Object.keys(input).length === 0)
+      ? ""
+      : JSON.stringify(input));
+  const lines = summary.split("\n");
+  let line = (lines[0] ?? "").trim();
+  if (lines.length > 1) line += " …";
+  const chars = Array.from(line);
+  if (chars.length > 200) line = chars.slice(0, 199).join("") + "…";
+  return line === "" ? tool : line;
+}
+
+const GENERIC_LABELS = new Set(["shell", "bash", "execute", "tool", "run_command", "command"]);
+
+const COMMAND_TOOLS = new Set(["shell", "bash", "run_command", "powershell", "exec", "terminal", "command"]);
+const READ_TOOLS = new Set(["read", "read_file", "view_file", "list_files", "list_dir", "glob", "ls", "notebookread"]);
+const EDIT_TOOLS = new Set([
+  "edit",
+  "edit_file",
+  "write",
+  "write_file",
+  "multiedit",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "notebookedit",
+  "delete",
+  "move",
+  "apply_patch",
+]);
+const SEARCH_TOOLS = new Set([
+  "search",
+  "grep",
+  "grep_search",
+  "find_by_name",
+  "ripgrep",
+  "websearch",
+  "search_web",
+  "fetch",
+  "webfetch",
+]);
+const AGENT_TOOLS = new Set(["delegate", "agent", "task", "invoke_subagent"]);
+
+function asFields(input: unknown): Record<string, unknown> {
+  return input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+}
+
+function clipText(text: string, limit: number): string {
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0, limit - 1).join("").trimEnd() + "…" : text;
+}
+
+/** Human-readable description from a tool call's input (`toolSummary`, `description`, `title`), skipping generic names. */
+function toolLabel(tool: string, input: unknown): string | undefined {
+  if (threadToolName(tool) !== null) return undefined;
+  const fields = asFields(input);
+  const toolLower = tool.trim().toLowerCase();
+  for (const key of ["toolSummary", "description", "title"]) {
+    const value = fields[key];
+    if (typeof value !== "string") continue;
+    const clean = value.trim().replace(/\s+/g, " ");
+    if (clean === "") continue;
+    const lower = clean.toLowerCase();
+    if (lower === toolLower || GENERIC_LABELS.has(lower) || browserToolName(clean) !== null || threadToolName(clean) !== null) {
+      continue;
+    }
+    return clipText(clean, 160);
+  }
+  return undefined;
+}
+
+/** Full, untruncated command string from a tool call's input, trimming only outer edges so internal newlines remain. */
+function toolCommand(input: unknown): string | undefined {
+  const fields = asFields(input);
+  for (const key of ["command", "cmd", "CommandLine"]) {
+    const value = fields[key];
+    let raw: string | null = null;
+    if (typeof value === "string") raw = value;
+    else if (Array.isArray(value)) raw = value.filter((part): part is string => typeof part === "string").join(" ");
+    if (raw === null) continue;
+    const trimmed = raw.trim();
+    if (trimmed !== "") return trimmed;
+  }
+  return undefined;
+}
+
+/** Full, untruncated primary text for non-command tools when multi-line or longer than `summary`. */
+function toolInputText(input: unknown, summary: string): string | undefined {
+  const fields = asFields(input);
+  const field = (names: string[]): string | null => {
+    for (const name of names) {
+      const value = fields[name];
+      if (typeof value === "string") return value;
+      if (Array.isArray(value)) return value.filter((part): part is string => typeof part === "string").join(" ");
+    }
+    return null;
+  };
+  const raw =
+    field(["file_path", "path", "notebook_path"]) ??
+    field(["pattern", "query", "url", "prompt"]) ??
+    (input === null || input === undefined || (typeof input === "object" && Object.keys(input).length === 0)
+      ? ""
+      : JSON.stringify(input));
+  const text = raw.trim();
+  if (text === "") return undefined;
+  if (text.includes("\n") || text.length > summary.length) return text;
+  return undefined;
+}
+
+export type ToolCategory = "command" | "read" | "edit" | "search" | "browser" | "agent" | "other";
+
+/** Broad category of a tool call, used for headlines and work-group summaries. */
+export function toolCategory(item: Pick<Extract<Item, { type: "tool" }>, "name" | "command" | "server" | "secret">): ToolCategory {
+  const lower = item.name.trim().toLowerCase();
+  if (item.command !== undefined || item.server?.kind === "run" || item.secret?.kind === "run" || COMMAND_TOOLS.has(lower)) {
+    return "command";
+  }
+  if (READ_TOOLS.has(lower)) return "read";
+  if (EDIT_TOOLS.has(lower)) return "edit";
+  if (SEARCH_TOOLS.has(lower)) return "search";
+  if (browserToolName(item.name) !== null) return "browser";
+  const threadTool = threadToolName(item.name);
+  if (threadTool === "thread_list") return "search";
+  if (threadTool === "thread_read" || threadTool === "thread_diff") return "read";
+  if (threadTool !== null) return "agent";
+  if (AGENT_TOOLS.has(lower) || lower.endsWith("__delegate")) return "agent";
+  return "other";
+}
+
+/** Human-readable headline (primary label + optional secondary detail) for a tool row. */
+export function toolHeadline(
+  item: Extract<Item, { type: "tool" }>,
+  running = false,
+): { primary: string; secondary: string | null } {
+  if (item.server !== undefined || item.secret !== undefined) {
+    return { primary: item.name, secondary: null };
+  }
+  if (item.label !== undefined && item.label.trim() !== "") {
+    return { primary: item.label.trim(), secondary: null };
+  }
+  if (browserToolName(item.name) !== null || threadToolName(item.name) !== null) {
+    return { primary: item.summary, secondary: null };
+  }
+  if (item.command !== undefined) {
+    const collapsed = clipText(item.command.trim().replace(/\s+/g, " "), 120);
+    return { primary: running ? "Running" : "Ran", secondary: collapsed === "" ? null : collapsed };
+  }
+  const category = toolCategory(item);
+  const detail = item.summary !== item.name ? item.summary : null;
+  if (category === "read" && detail !== null) {
+    return { primary: running ? "Reading" : "Read", secondary: detail };
+  }
+  if (category === "edit" && detail !== null) {
+    return { primary: running ? "Editing" : "Edited", secondary: detail };
+  }
+  if (category === "search" && detail !== null) {
+    return { primary: running ? "Searching" : "Searched", secondary: detail };
+  }
+  if (category === "agent") {
+    return { primary: running ? "Running sub-agent" : "Ran sub-agent", secondary: detail };
+  }
+  return { primary: item.name, secondary: detail };
+}

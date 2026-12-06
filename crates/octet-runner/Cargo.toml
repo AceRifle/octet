@@ -1,0 +1,17 @@
+[package]
+name = "octet-runner"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Octet's per-thread runner: owns one thread's vendor CLI and writes its event log"
+
+[dependencies]
+anyhow.workspace = true
+octet-accounts.workspace = true
+octet-backend.workspace = true
+octet-core.workspace = true
+octet-routing.workspace = true
+octet-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "fake-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Stand-in for the vendor CLIs, used by Octet's automated tests"
+
+[[bin]]
+name = "octet-fake-agent"
+path = "src/main.rs"
+
+[dependencies]
+# Whether a process still runs (the update stand-in's `alone=1`).
+octet-core.workspace = true
+# The speech helper's loop, which the stand-in runs with a pretend engine.
+octet-speech.workspace = true
+serde_json.workspace = true
+# For reading Codex's `-c hooks=...` and the hash it trusts a hook by.
+sha2 = "0.10"
+toml = "1"

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "What the main window may ask the program for",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

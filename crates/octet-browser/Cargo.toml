@@ -1,0 +1,60 @@
+[package]
+name = "octet-browser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "A browser the AI can use: finding one, starting it over a private pipe, and the small part of its remote-control language Octet needs"
+
+# Nothing of Octet's own is needed here: this crate knows no engine, no
+# runner and no protocol. Whoever owns the browser (the helper, later) builds
+# on it.
+
+[dependencies]
+base64 = "0.22"
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+# Downloading Google's browser when the computer has none (`download`): the
+# same HTTP client and checksum the rest of Octet uses, and the deflate and
+# CRC-32 of the zip format (already in the build through other crates; a zip
+# reader of Octet's own is built on them, `zip.rs`).
+crc32fast = "1"
+flate2 = "1"
+sha2 = "0.10"
+ureq = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[test]]
+name = "browser"
+harness = false
+
+[[test]]
+name = "lifetime"
+harness = false
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

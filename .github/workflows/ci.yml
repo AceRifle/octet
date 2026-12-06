@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux is terminal-only, so it excludes the desktop app.
+          - os: ubuntu-latest
+            scope: --workspace --exclude octet-desktop
+            cmake_args: -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          - os: windows-latest
+            scope: --workspace
+            cmake_args: -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          - os: macos-latest
+            scope: --workspace
+            cmake_args: -DGGML_METAL=OFF
+    runs-on: ${{ matrix.os }}
+    # Windows takes longest: about 15 minutes before the tests, 15 to build
+    # them and over 20 to run them (seen on 2026-11-24).
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      # The desktop app's screens are built first: the program embeds them.
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Desktop screens (check, test, build)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Desktop screens (build for macOS)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+      # The speech engine (transcribe.cpp) is C++: building it needs cmake and
+      # a C++ compiler. Windows and macOS runners have them already (install
+      # cmake on macOS only if missing).
+      - name: What the speech engine needs to build
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake
+      - name: Ensure cmake is installed on macOS
+        if: runner.os == 'macOS'
+        run: command -v cmake >/dev/null 2>&1 || brew install cmake
+      # All three are run with the speech engine built in, so that it is compiled
+      # and checked on every OS. (The tests need no speech model.)
+      - name: Lint
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
+        run: cargo clippy ${{ matrix.scope }} --features octet-cli/speech --all-targets --keep-going --locked -- -D warnings
+      - name: Test
+        id: test
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
+          # The runners have Google Chrome installed: the tests that drive a
+          # real browser fail instead of passing over it when none is found.
+          OCTET_BROWSER_REQUIRED: 1
+        run: cargo test ${{ matrix.scope }} --features octet-cli/speech --locked --no-fail-fast
+      # The `octet` the tests built (with the speech engine in it) must need
+      # no library a plain computer lacks: what the release checks before it
+      # signs, seen here on every push. (Also when a test failed.)
+      - name: Check octet needs no library a plain computer lacks
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        shell: bash
+        run: bash .github/check-libraries.sh "target/debug/octet${{ runner.os == 'Windows' && '.exe' || '' }}"
+
+  # The Octet app for iOS, linted for device + simulator targets and built as
+  # an unsigned iOS Simulator app on every push (no Apple Developer account
+  # required).
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - name: Ensure xcodegen is installed
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-sim
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build desktop frontend (required by Tauri iOS build)
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Lint octet-mobile for iOS targets
+        run: |
+          cargo clippy -p octet-mobile --target aarch64-apple-ios --locked -- -D warnings
+          cargo clippy -p octet-mobile --target aarch64-apple-ios-sim --locked -- -D warnings
+      - name: Build unsigned iOS Simulator app
+        working-directory: apps/mobile
+        run: |
+          npm ci
+          npm run build:ios:sim
+      - name: Package simulator app artifact
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          app_path="$(find apps/mobile/src-tauri/gen/apple/build -name '*.app' -type d | head -n 1)"
+          if [ -n "$app_path" ]; then
+            tar -czf "$GITHUB_WORKSPACE/dist/Octet-iOS-Simulator.app.tar.gz" -C "$(dirname "$app_path")" "$(basename "$app_path")"
+          else
+            echo "::warning title=No iOS Simulator .app found::xcodebuild succeeded without locating an .app bundle."
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Octet-iOS-Simulator.app.tar.gz
+          path: dist/Octet-iOS-Simulator.app.tar.gz
+          if-no-files-found: error
+
+  # The Octet app for Android, built as the debug file for the emulator
+  # (x86_64) on every push: a change that breaks the Android build is seen
+  # here. No secrets: a debug file is signed with a key the build makes.
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The Android pieces, pinned to the ones the app is built with here.
+      ANDROID_PLATFORM: platforms;android-37.0
+      ANDROID_BUILD_TOOLS: 37.0.0
+      ANDROID_NDK: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      # (sdkmanager on the PATH, and the SDK's licences accepted.)
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: The Android SDK pieces the build needs
+        run: |
+          sdkmanager --install "$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-debug
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the debug file
+        run: |
+          (cd apps/desktop && npm ci)
+          cd apps/mobile
+          npm ci
+          npm run build:debug
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk "$GITHUB_WORKSPACE/dist/Octet-debug.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Octet-debug.apk
+          path: dist/Octet-debug.apk
+          if-no-files-found: error
+
+  # The smoke test of that file in an Android emulator on the runner: it is
+  # installed and started, and the page must show the pairing screen
+  # (apps/mobile/scripts/smoke.mjs).
+  #
+  # It was written in the emulator of the computer it was made on (Android
+  # 17, API 37), and it has run and passed here on every push since
+  # 2026-11-24. It still does not block anything (`continue-on-error`).
+  # The runner's emulator is an older Android (API 35,
+  # the newest system image the emulator action is known to offer); the
+  # app needs Android 7 (API 24) or newer.
+  android-smoke:
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Octet-debug.apk
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Let the emulator use the processor's virtualisation (KVM)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start the emulator and run the smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
+          disable-animations: true
+          script: node apps/mobile/scripts/smoke.mjs dist/Octet-debug.apk --fresh --seconds 180

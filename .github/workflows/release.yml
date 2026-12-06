@@ -1,0 +1,298 @@
+name: Release
+
+# Pushing a tag like v0.1.0 builds, signs and publishes that version.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: octet.exe
+            asset: octet-x86_64-pc-windows-msvc.exe
+            cmake_args: -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin: octet
+            asset: octet-x86_64-unknown-linux-gnu
+            cmake_args: -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: octet
+            asset: octet-aarch64-apple-darwin
+            cmake_args: -DGGML_METAL=OFF
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Check the tag matches the version in Cargo.toml
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      # The speech engine (transcribe.cpp) is C++: building it needs cmake and
+      # a C++ compiler. Windows and macOS runners have them already.
+      - name: What the speech engine needs to build
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake
+      - name: Ensure cmake is installed on macOS
+        if: runner.os == 'macOS'
+        run: command -v cmake >/dev/null 2>&1 || brew install cmake
+      - name: Build
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
+        run: cargo build --release --locked -p octet-cli --features speech
+      # The file must run on a plain Ubuntu server, Mac, or Windows: nothing it
+      # needs may come from what happens to be installed on this machine
+      # (the first build of 1.2.0, never published, made a Linux file that
+      # needed libblas.so.3 and did not start without it).
+      - name: Check it needs no library a plain computer lacks
+        shell: bash
+        run: bash .github/check-libraries.sh "target/release/${{ matrix.bin }}"
+      - name: Sign
+        shell: bash
+        env:
+          OCTET_SIGNING_KEY: ${{ secrets.OCTET_SIGNING_KEY }}
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          "target/release/${{ matrix.bin }}" __sign "dist/${{ matrix.asset }}" --version "$GITHUB_REF_NAME" --target "${{ matrix.target }}"
+          "target/release/${{ matrix.bin }}" __verify "dist/${{ matrix.asset }}" --version "$GITHUB_REF_NAME" --target "${{ matrix.target }}"
+
+      # The desktop app (Windows and macOS): carries the matching `octet`
+      # program built above inside it, so the two are always the same version.
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Build the desktop app's screens
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Build the Windows desktop app
+        if: runner.os == 'Windows'
+        env:
+          OCTET_EMBED_CLI: ${{ github.workspace }}\target\release\octet.exe
+        run: cargo build --release --locked -p octet-desktop
+      - name: Sign the Windows desktop app
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          OCTET_SIGNING_KEY: ${{ secrets.OCTET_SIGNING_KEY }}
+        run: |
+          cp target/release/octet-desktop.exe dist/Octet-Setup.exe
+          target/release/octet.exe __sign dist/Octet-Setup.exe --version "$GITHUB_REF_NAME" --target desktop-x86_64-pc-windows-msvc
+          target/release/octet.exe __verify dist/Octet-Setup.exe --version "$GITHUB_REF_NAME" --target desktop-x86_64-pc-windows-msvc
+      - name: Build the macOS desktop app (.app and .dmg)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          OCTET_EMBED_CLI: ${{ github.workspace }}/target/release/octet
+        run: |
+          npx --yes @tauri-apps/cli@2.12.4 build --bundles app,dmg --config '{"bundle":{"active":true,"targets":["app","dmg"]}}' -- --locked
+      - name: Package and sign the macOS desktop app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          OCTET_SIGNING_KEY: ${{ secrets.OCTET_SIGNING_KEY }}
+        run: |
+          bundle_dir="target/release/bundle"
+          tar -czf "dist/Octet-${{ matrix.target }}.tar.gz" -C "$bundle_dir/macos" Octet.app
+          target/release/octet __sign "dist/Octet-${{ matrix.target }}.tar.gz" --version "$GITHUB_REF_NAME" --target "desktop-${{ matrix.target }}"
+          target/release/octet __verify "dist/Octet-${{ matrix.target }}.tar.gz" --version "$GITHUB_REF_NAME" --target "desktop-${{ matrix.target }}"
+          dmg="$(find "$bundle_dir/dmg" -name '*.dmg' | head -n 1)"
+          if [ -n "$dmg" ]; then
+            cp "$dmg" "dist/Octet-${{ matrix.target }}.dmg"
+            target/release/octet __sign "dist/Octet-${{ matrix.target }}.dmg" --version "$GITHUB_REF_NAME" --target "desktop-${{ matrix.target }}-dmg"
+            target/release/octet __verify "dist/Octet-${{ matrix.target }}.dmg" --version "$GITHUB_REF_NAME" --target "desktop-${{ matrix.target }}-dmg"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The Octet app for Android (Octet.apk), for 64-bit ARM phones, signed with
+  # the app's key. The phones get it from their Connect, which fetches it from
+  # the release (with Octet's own signature, made in `publish` below).
+  # Without the app's key in the repository's secrets this job says so in one
+  # notice and does nothing else: the release goes ahead without a phone app.
+  # (Ran once, with the app's key, in a build of 1.2.0 that was not
+  # published: it built and signed Octet.apk.)
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # The Android pieces, pinned to the ones the app is built with here.
+      ANDROID_PLATFORM: platforms;android-37.0
+      ANDROID_BUILD_TOOLS: 37.0.0
+      ANDROID_NDK: 29.0.14206865
+    steps:
+      - name: Is the app's signing key there?
+        id: key
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No phone app in this release::The Android app's signing key is not in the repository's secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD), so this release has no Octet.apk. The Windows and Linux files are published as always."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.ready == 'true'
+      - name: Check the tag matches the version in Cargo.toml
+        if: steps.key.outputs.ready == 'true'
+        shell: bash
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.key.outputs.ready == 'true'
+        with:
+          distribution: temurin
+          java-version: 21
+      # (sdkmanager on the PATH, and the SDK's licences accepted.)
+      - uses: android-actions/setup-android@v3
+        if: steps.key.outputs.ready == 'true'
+        with:
+          packages: platform-tools
+      - name: The Android SDK pieces the build needs
+        if: steps.key.outputs.ready == 'true'
+        shell: bash
+        run: |
+          sdkmanager --install "$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK" "platform-tools" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.key.outputs.ready == 'true'
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        if: steps.key.outputs.ready == 'true'
+        with:
+          key: android
+      - uses: actions/setup-node@v4
+        if: steps.key.outputs.ready == 'true'
+        with:
+          node-version: 22
+      - name: The page (install, test)
+        if: steps.key.outputs.ready == 'true'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm test
+      - name: Build the app for phones (unsigned)
+        if: steps.key.outputs.ready == 'true'
+        working-directory: apps/mobile
+        run: |
+          npm ci
+          npm run build:release
+      - name: Sign it with the app's key, and check the signature
+        if: steps.key.outputs.ready == 'true'
+        shell: bash
+        working-directory: apps/mobile
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # The keystore lives only for this step, outside the checkout.
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/octet-app.keystore"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$ANDROID_KEYSTORE"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          node scripts/sign.mjs "" "$GITHUB_WORKSPACE/dist/Octet.apk" || { rm -f "$ANDROID_KEYSTORE"; exit 1; }
+          rm -f "$ANDROID_KEYSTORE"
+      - name: Remove the keystore (also when something failed)
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/octet-app.keystore"
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.ready == 'true'
+        with:
+          name: Octet.apk
+          path: dist/Octet.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [build, android]
+    # The phone app does not hold the release back: when its job did not
+    # work, the Windows and Linux files are published without it (said).
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # This machine is another Ubuntu than the one that built the Linux
+      # file (deliberately: it shows the file starts elsewhere too), and the
+      # phone app is signed with that file below. Checked and started here
+      # in every release, also one without a phone app.
+      - name: The Linux file starts on another machine
+        shell: bash
+        run: |
+          octet=dist/octet-x86_64-unknown-linux-gnu
+          bash .github/check-libraries.sh "$octet"
+          chmod +x "$octet"
+          "$octet" --version
+      - name: Sign the phone app with Octet's release key
+        shell: bash
+        env:
+          OCTET_SIGNING_KEY: ${{ secrets.OCTET_SIGNING_KEY }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+        run: |
+          if [ ! -f dist/Octet.apk ]; then
+            if [ "$ANDROID_RESULT" != "success" ]; then
+              echo "::warning title=No phone app in this release::The android job did not work ($ANDROID_RESULT), so this release has no Octet.apk."
+            fi
+            exit 0
+          fi
+          # With the `octet` this release built for Linux (the build job's file).
+          octet=dist/octet-x86_64-unknown-linux-gnu
+          chmod +x "$octet"
+          "$octet" __sign dist/Octet.apk --version "$GITHUB_REF_NAME" --target android-aarch64
+          "$octet" __verify dist/Octet.apk --version "$GITHUB_REF_NAME" --target android-aarch64
+          ls -l dist/Octet.apk dist/Octet.apk.sig
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Octet $GITHUB_REF_NAME" \
+            --generate-notes

@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "tests/fake-agent", "apps/desktop/src-tauri", "apps/mobile/src-tauri"]
+# The desktop app is built on purpose (it needs its web page built first, and
+# only exists for Windows); so is the Android app (built by the Tauri command
+# in `apps/mobile`); everything else builds by default.
+default-members = ["crates/*", "tests/fake-agent"]
+
+[workspace.package]
+version = "1.7.3"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "5"
+futures = "0.3"
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }
+# A project's servers (see `octet-engine`'s `ssh`): the engine's own SSH client.
+# `ring` (already built for rustls), never aws-lc; `ssh-key` is pinned to the
+# exact version `russh` uses so the key types are one and the same. No `rsa`
+# feature on either: Ed25519 and ECDSA only, so the `rsa` crate (with its open
+# timing advisory, RUSTSEC-2023-0071) is not built.
+russh = { version = "0.65.4", default-features = false, features = ["ring"] }
+russh-sftp = "4.0.0"
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ed25519", "p256", "p384", "p521", "encryption", "rand_core", "getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+octet-core = { path = "crates/octet-core" }
+octet-accounts = { path = "crates/octet-accounts" }
+octet-backend = { path = "crates/octet-backend" }
+octet-browser = { path = "crates/octet-browser" }
+octet-connect = { path = "crates/octet-connect" }
+octet-engine = { path = "crates/octet-engine" }
+octet-routing = { path = "crates/octet-routing" }
+octet-runner = { path = "crates/octet-runner" }
+octet-sandbox = { path = "crates/octet-sandbox" }
+octet-speech = { path = "crates/octet-speech" }
+octet-update = { path = "crates/octet-update" }
+octet-window = { path = "crates/octet-window" }
+octet-workspace = { path = "crates/octet-workspace" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+# The secrets' passphrase is stretched with Argon2 (64 MiB, three passes):
+# unoptimized, one unlock takes many seconds in a debug build and the tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

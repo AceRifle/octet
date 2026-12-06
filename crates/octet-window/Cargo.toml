@@ -1,0 +1,33 @@
+[package]
+name = "octet-window"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "A window in Octet Connect: the session, one kept connection per machine, what the page is told, files and pictures of a thread on another machine"
+
+# Used by every window that is a part of a Connect: the Windows app, and the
+# phone. It is also built for Android, so it knows neither the engine, the
+# accounts and the key store, nor a window toolkit: this computer's engine
+# (`Local`) and where the window's place in the Connect is kept
+# (`Membership`) are handed in. A test (`the_crate_names_none_it_must_not`)
+# holds the list of what it must not depend on.
+
+[features]
+# The scratch Connect the tests run against (a hub, pretend machines, a
+# window), for the windows' own tests of their glue.
+testing = []
+
+[dependencies]
+base64 = "0.22"
+chrono.workspace = true
+octet-connect.workspace = true
+octet-core.workspace = true
+serde.workspace = true
+# (`raw_value`: what the pretend machines of `testing` send Connect's copy.)
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+
+[dev-dependencies]
+# The tests join and leave through the real code of the command line and
+# the Windows app, with keys in files under scratch homes.
+octet-accounts = { workspace = true, features = ["connect"] }

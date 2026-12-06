@@ -1,0 +1,323 @@
+// The words of Settings, one table per section: each setting's title and the
+// sentence under it, and the section's sub-headings. The sections draw their
+// rows from these tables and the search of Settings (`settingssearch.ts`) is
+// built from the same tables, so what can be found is what is on the page.
+//
+// A new setting: add it to its section's table here, and draw it with
+// `<Row text={TABLE.id}>` (or `RowText`) in its section. Nothing else is needed
+// for the search to find it, and to open the section at it and mark it.
+
+import type { IconName } from "../components/ui";
+import { CARRY_ON, LONGEST_ABOUT, LONGEST_TITLE, WAIT_ABOUT, WAIT_TITLE } from "./carryon";
+import { CODEX_SHARED, CODEX_SHARED_ABOUT, CODEX_SHARED_TITLE } from "./codexshared";
+import { GUARD_ABOUT, GUARD_TITLE } from "./guard";
+import { KEEPS_ABOUT, KEEPS_MEMORY, KEEPS_TITLE } from "./keepsmemory";
+import { LIBRARY_EDIT } from "./libraryedit";
+import { STAY_CONNECTED, STAY_CONNECTED_ABOUT } from "./phone";
+import { PROVIDER_UPDATES, PROVIDER_UPDATES_ABOUT, PROVIDER_UPDATES_TITLE } from "./providerupdates";
+import { ENTER_STEERS_ABOUT, ENTER_STEERS_TITLE } from "./queue";
+import { ADD_SECRET, SECRETS, SECTION_ABOUT as SECRETS_ABOUT, SECTION_TITLE as SECRETS_TITLE } from "./secrets";
+import type { SettingsTab } from "./store";
+import { WRITTEN_ABOUT, WRITTEN_TEXTS, WRITTEN_TITLE } from "./written";
+
+/** The sections of Settings, in their order (the command palette lists them too). */
+export const SECTIONS: { id: SettingsTab; label: string; icon: IconName }[] = [
+  { id: "general", label: "General", icon: "settings" },
+  { id: "voice", label: "Voice", icon: "mic" },
+  { id: "accounts", label: "Accounts", icon: "user" },
+  { id: "usage", label: "Usage", icon: "chart" },
+  { id: "profiles", label: "Model Profiles", icon: "layers" },
+  { id: "skills", label: "Skills and rules", icon: "book" },
+  { id: "tools", label: "Tool servers", icon: "plug" },
+  { id: "secrets", label: SECRETS_TITLE, icon: "key-round" },
+  { id: "agents", label: "Agents", icon: "agent" },
+  { id: "connect", label: "Connect", icon: "link" },
+  { id: "updates", label: "Updates", icon: "download" },
+];
+
+/** A section's name. */
+export function sectionLabel(tab: SettingsTab): string {
+  return SECTIONS.find((entry) => entry.id === tab)?.label ?? "Settings";
+}
+
+/** One row of a section, or one of its sub-headings. */
+export interface SettingText {
+  /** The section it is in. */
+  tab: SettingsTab;
+  /** Its name in the table; with the section, where it is on the page (`settingTarget`). */
+  id: string;
+  title: string;
+  /** The sentence under the title (a sub-heading's note under it, or ""). */
+  about: string;
+  /** A sub-heading rather than a setting. */
+  heading?: true;
+  /** What a phone says instead; on a phone every text goes through `say` (it names the computer that stands in). */
+  phone?: { title?: string; about?: string };
+  /** Drawn only by an engine that has this capability. */
+  needs?: string;
+  /** Drawn only at the computer itself, or only on a phone. */
+  only?: "computer" | "phone";
+  /** Further words it is found by. */
+  words?: string;
+}
+
+type Entry = Omit<SettingText, "tab" | "id">;
+
+/** A section's table: each entry learns its section and its name. */
+function table<const T extends Record<string, Entry>>(tab: SettingsTab, entries: T): { [K in keyof T]: SettingText } {
+  return Object.fromEntries(Object.entries(entries).map(([id, entry]) => [id, { ...entry, tab, id }])) as {
+    [K in keyof T]: SettingText;
+  };
+}
+
+export const GENERAL = table("general", {
+  failover: {
+    title: "Carry on with the next account",
+    about:
+      "When the account in use runs out of usage, a thread continues on your next account of the same provider instead of stopping.",
+  },
+  wait: { title: WAIT_TITLE, about: WAIT_ABOUT, needs: CARRY_ON },
+  longest: { title: LONGEST_TITLE, about: LONGEST_ABOUT, needs: CARRY_ON },
+  notifications: {
+    title: "Notifications",
+    about: "Tell me when a thread finishes, needs an answer, or has run out of usage.",
+  },
+  awake: {
+    title: "Keep the computer awake",
+    about: "The computer does not go to sleep while threads are working.",
+    phone: {
+      title: "Keep this computer awake",
+      about: "This computer does not go to sleep while threads are working.",
+    },
+    words: "sleep",
+  },
+  subAgents: {
+    title: "Sub-agents",
+    about: "Let a thread start helpers on other models.",
+  },
+  written: { title: WRITTEN_TITLE, about: WRITTEN_ABOUT, needs: WRITTEN_TEXTS },
+  keepsMemory: { title: KEEPS_TITLE, about: KEEPS_ABOUT, needs: KEEPS_MEMORY },
+  codexShared: { title: CODEX_SHARED_TITLE, about: CODEX_SHARED_ABOUT, needs: CODEX_SHARED },
+  programUpdates: { title: PROVIDER_UPDATES_TITLE, about: PROVIDER_UPDATES_ABOUT, needs: PROVIDER_UPDATES, only: "computer" },
+  guard: { title: GUARD_TITLE, about: GUARD_ABOUT, needs: "guard" },
+  stayOn: {
+    title: "Keep Octet running in the background",
+    about:
+      "Octet's background part normally leaves after half an hour with nothing to do and comes back when it is needed. Switched on, it stays, so this computer can take work at any time.",
+    needs: "stay_on",
+  },
+  onThisDevice: { title: "On this device", about: "", heading: true },
+  enterSteers: { title: ENTER_STEERS_TITLE, about: ENTER_STEERS_ABOUT },
+  thisPhone: { title: "This phone", about: "", heading: true, only: "phone" },
+  stayConnected: { title: STAY_CONNECTED, about: STAY_CONNECTED_ABOUT, only: "phone" },
+});
+
+export const VOICE = table("voice", {
+  transcribeWith: { title: "Transcribe with", about: "Where your speech is turned into text.", words: "dictation off" },
+  languages: {
+    title: "Languages you speak",
+    about:
+      "The languages you dictate in. With more than one, Octet suggests speech models that can tell them apart; beside the microphone you can fix one for a while.",
+  },
+  models: {
+    title: "Speech models",
+    about: "What turns the sound into text on this computer. Octet uses the one marked “In use”.",
+    words: "download",
+  },
+  ownWords: {
+    title: "Your own words",
+    about: "Names and terms Octet should recognise, such as Octet, Codex or the names of your projects. One per line.",
+  },
+  microphone: { title: "Microphone", about: "The microphone Octet listens through.", only: "computer" },
+  tryIt: { title: "Try it", about: "Say something to hear how well you are understood. It is put into no message." },
+});
+
+export const ACCOUNTS = table("accounts", {
+  subscriptions: {
+    title: "Subscriptions",
+    about: "You sign in with the program of the subscription, and Octet works through that program.",
+    heading: true,
+    words: "sign in install installer program not installed",
+  },
+  apiKeys: {
+    title: "API keys",
+    about:
+      "A key lets Octet talk to a service's models itself. You get the key from the service's website and pay the service for what you use.",
+    heading: true,
+  },
+  github: {
+    title: "GitHub",
+    about: "",
+    heading: true,
+    needs: "github_accounts",
+    words: "github account accounts token gh login push pull repository repositories git",
+  },
+});
+
+export const USAGE = table("usage", {
+  limitsNow: { title: "Limits right now", about: "", heading: true },
+  used: { title: "What was used", about: "", heading: true, words: "history tokens" },
+});
+
+export const SKILLS = table("skills", {
+  workingRules: {
+    title: "Working rules",
+    about: "The working rules are how every AI is asked to go about its work in Octet, whichever model it is.",
+    heading: true,
+  },
+  rulesOn: {
+    title: "Give every AI Octet's working rules",
+    about: "Switched off, an AI works by its own habits only. New conversations pick up a change.",
+  },
+  newSkill: {
+    title: "New skill",
+    about: "Write a skill of your own: when to use it and its instructions.",
+    needs: LIBRARY_EDIT,
+    words: "add create write",
+  },
+  ownCommands: {
+    title: "Commands",
+    about: "A command is a request you saved, so that typing /name in the message box writes it out for the AI.",
+    heading: true,
+  },
+  newCommand: {
+    title: "New command",
+    about: "Save a request of your own, to type as /name in front of a message.",
+    needs: LIBRARY_EDIT,
+    words: "add create write",
+  },
+});
+
+export const AGENTS = table("agents", {
+  newAgent: {
+    title: "New agent",
+    about: "Write a helper of your own: what it does, its instructions and its model.",
+    needs: LIBRARY_EDIT,
+    words: "add create write sub-agent",
+  },
+});
+
+export const TOOLS = table("tools", {
+  projectAsks: {
+    title: "This project wants to start programs of its own. Allow?",
+    about: "Nothing from it is started until you allow it; allow it only for a project you trust.",
+  },
+});
+
+export const SECRETS_TEXTS = table("secrets", {
+  add: {
+    title: ADD_SECRET,
+    about: SECRETS_ABOUT,
+    needs: SECRETS,
+    words: "new api key password token value environment variable",
+  },
+  passphrase: {
+    title: "Passphrase",
+    about: "",
+    needs: SECRETS,
+    words: "lock unlock lock now locked change remove",
+  },
+});
+
+export const CONNECT = table("connect", {
+  join: {
+    title: "Join your Connect",
+    about: "On the computer where Connect runs, type octet connect pair and paste the link it prints here.",
+  },
+  address: { title: "Address", about: "Where your Connect is reached." },
+  name: {
+    title: "This computer's name there",
+    about: "It runs threads your other devices can follow.",
+    phone: { title: "This phone's name there", about: "It follows the threads of your computers: it runs none itself." },
+  },
+  connection: { title: "Connection", about: "This window's line to your Connect." },
+  computers: { title: "Computers", about: "The computers of your Connect that run threads.", heading: true },
+  devices: {
+    title: "Devices",
+    about: "Everything that may come into your Connect: computers, and devices that only look in.",
+    heading: true,
+    words: "phone pair add a device",
+  },
+  shared: {
+    title: "What your computers share",
+    about: "Changed on one of your computers, these change on the others too. Who is signed in where stays on each computer.",
+    heading: true,
+  },
+  access: {
+    title: "What Connect may do here",
+    about: "What your other devices may do on this computer.",
+    heading: true,
+    only: "computer",
+    words: "everything only look keep a copy",
+  },
+  leaving: { title: "Leaving", about: "", heading: true },
+  leave: {
+    title: "Leave this Connect",
+    about: "This computer is no longer linked to the others. Its threads stay.",
+    only: "computer",
+  },
+});
+
+export const UPDATES = table("updates", {
+  version: {
+    title: "Octet",
+    about: "Octet looks for a new version by itself every few hours.",
+    words: "version update check install",
+  },
+  removeOctet: { title: "Remove Octet", about: "", heading: true },
+  remove: {
+    title: "Remove Octet from this computer",
+    about: "Takes away the app, the octet command and its shortcuts. You choose whether your chats, accounts and settings go too.",
+    words: "uninstall",
+  },
+});
+
+/** Every section's table (a section without one has only the names of the person's things). */
+export const TABLES: Partial<Record<SettingsTab, Record<string, SettingText>>> = {
+  general: GENERAL,
+  voice: VOICE,
+  accounts: ACCOUNTS,
+  usage: USAGE,
+  skills: SKILLS,
+  tools: TOOLS,
+  secrets: SECRETS_TEXTS,
+  agents: AGENTS,
+  connect: CONNECT,
+  updates: UPDATES,
+};
+
+/** Where a row or sub-heading is on the page (its element's id). */
+export function settingTarget(text: Pick<SettingText, "tab" | "id">): string {
+  return `setting-${text.tab}-${text.id}`;
+}
+
+/** The kinds of the person's things Settings shows by name. */
+export type ThingKind = "account" | "program" | "profile" | "skill" | "command" | "agent" | "tool" | "computer" | "device";
+
+/** Where one of the person's things is on the page: an account, a profile, a skill, a command, an agent, a tool server, a computer or a device of Connect. */
+export function thingTarget(kind: ThingKind, name: string): string {
+  return `setting-${kind}-${name.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+}
+
+/** Where a section's title is on the page. */
+export function sectionTarget(tab: SettingsTab): string {
+  return `settings-section-${tab}`;
+}
+
+/** What a row says here: at the computer its own words, on a phone the phone's (through `say`). */
+export function textOf(
+  text: SettingText,
+  atComputer: boolean,
+  say: (words: string) => string,
+): { title: string; about: string } {
+  if (atComputer) return { title: say(text.title), about: say(text.about) };
+  return { title: say(text.phone?.title ?? text.title), about: say(text.phone?.about ?? text.about) };
+}
+
+/** Whether a row is drawn here: by an engine that can, at the computer or on a phone as it says. */
+export function textShown(text: SettingText, can: (capability: string) => boolean, atComputer: boolean): boolean {
+  if (text.needs !== undefined && !can(text.needs)) return false;
+  if (text.only === "computer" && !atComputer) return false;
+  if (text.only === "phone" && atComputer) return false;
+  return true;
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Octet: the only files the app hands to another app (Android's installer)
+     are in a folder of their own inside its cache: the update. Not the rest
+     of the cache, not external storage. -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <cache-path name="update" path="update/" />
+</paths>

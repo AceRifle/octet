@@ -1,0 +1,452 @@
+//! Signing in as a short conversation instead of a terminal window.
+//!
+//! `SignInStart` starts the vendor's own sign-in program for a new account
+//! (`octet_accounts::guided`), away from this loop; the answer says where
+//! the person has to go. `SignInCode` hands a pasted code to that program.
+//! When it has finished, the account is added and every window is told
+//! (`Notification::SignInDone`).
+//!
+//! The vendor's program does the whole sign-in and keeps the login in the
+//! account's own folder. The address and the code are passed along and
+//! nothing else: they are not kept and never written to a log.
+
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use octet_accounts::guided::{self, Input, Shown, Update};
+use octet_accounts::{same_sign_in, signed_in_name};
+use octet_backend::provider::{provider_name, resolve_provider};
+use octet_core::model::{Account, AccountKind};
+use octet_core::proc;
+use octet_core::proto::{EngineFrame, Notification, Response, SignInStep};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::signed_in::signed_in_as_another;
+use super::{Engine, Msg, Reply};
+
+/// A sign-in that is under way.
+pub(super) struct SignIn {
+    provider: String,
+    /// The account it becomes, and the folder its login is kept in.
+    account: String,
+    /// `None` for a program with one sign-in for the whole computer.
+    profile_dir: Option<PathBuf>,
+    scratch: PathBuf,
+    label: Option<String>,
+    /// The id of another machine's account this sign-in is for: the new
+    /// account gets it, when it is signed in as the same name.
+    wanted: Option<String>,
+    /// To the vendor's program: a code, or "give up".
+    input: mpsc::UnboundedSender<Input>,
+    /// The window that asked, when it can follow a sign-in that changes
+    /// after the first answer (`SignInStart::code_free`): it alone is told
+    /// (`Notification::SignInChanged`).
+    follows: Option<u64>,
+    /// The request that started it, until it has been answered.
+    reply: Option<Reply>,
+    /// Given up: when the program has gone, only its folder is tidied away.
+    cancelled: bool,
+    task: JoinHandle<()>,
+}
+
+impl Engine {
+    /// A sign-in of `provider`'s is under way (its program runs).
+    pub(super) fn signing_in_to(&self, provider: &str) -> bool {
+        self.sign_ins.values().any(|sign_in| sign_in.provider == provider)
+    }
+
+    pub(super) fn sign_in_start(
+        &mut self,
+        reply: Reply,
+        provider: &str,
+        label: Option<String>,
+        device: bool,
+        wanted: Option<String>,
+        code_free: bool,
+    ) -> Result<Option<Response>> {
+        let Some(spec) = resolve_provider(provider) else {
+            bail!("Octet does not know a subscription called `{provider}`.");
+        };
+        if !spec.guided_sign_in {
+            bail!(
+                "Octet cannot sign in to {} without a terminal yet. Use this instead: octet account add {}",
+                spec.name,
+                spec.id
+            );
+        }
+        if self.held_by_update(spec.id) {
+            bail!("{} is being updated. Sign in when that has finished.", spec.name);
+        }
+        // One sign-in for the whole computer: one account of it. With that
+        // account here already, this signs the computer in again (its
+        // sign-in ran out, say) and the account stays as it is.
+        let shared_login = !spec.has_profiles();
+        // Signing in here to an account of another machine's: under its id.
+        let wanted = wanted.map(|id| id.trim().to_string());
+        if let Some(id) = &wanted {
+            let plain = !id.is_empty()
+                && id.len() <= 128
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !plain {
+                bail!("`{id}` is not an account id Octet can use.");
+            }
+            if let Some(here) = self.accounts.iter().find(|account| account.id == *id) {
+                bail!("This computer already has that account (“{}”).", here.label);
+            }
+            if let Some(other) = self.elsewhere_as(id) {
+                if other.provider != spec.id {
+                    let theirs = provider_name(&other.provider).unwrap_or(&other.provider);
+                    bail!("That account is a {theirs} account, not a {} one.", spec.name);
+                }
+            }
+        }
+        // One at a time per program: a second one would fight the first
+        // (Codex listens on one fixed port). The older one makes way.
+        let older: Vec<String> = self
+            .sign_ins
+            .iter()
+            .filter(|(_, sign_in)| sign_in.provider == spec.id && !sign_in.cancelled)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &older {
+            self.sign_in_give_up(id, Some("Another sign-in was started in its place."));
+        }
+        // Their programs must have gone before this one's starts.
+        let mut waits = Vec::new();
+        for sign_in in self.sign_ins.values_mut().filter(|sign_in| sign_in.provider == spec.id) {
+            waits.push(std::mem::replace(&mut sign_in.task, tokio::spawn(async {})));
+        }
+
+        let id = octet_core::new_id();
+        let account = octet_core::new_id();
+        // (The login's folder is never named after an id from elsewhere.) A
+        // program with one sign-in for the computer keeps it where it keeps it.
+        let profile_dir = (!shared_login).then(|| self.paths.profile_dir(&account));
+        let scratch = self.paths.root().join("sign-in").join(&id);
+        let helper = proc::current_binary(&self.paths);
+        let temp_root = self.paths.program_temp_dir();
+        let (input, heard) = mpsc::unbounded_channel();
+        let inbox = self.inbox.clone();
+        let task = {
+            let (id, profile_dir, scratch) = (id.clone(), profile_dir.clone(), scratch.clone());
+            tokio::spawn(async move {
+                for wait in waits {
+                    let _ = wait.await;
+                }
+                let tell = {
+                    let (inbox, id) = (inbox.clone(), id.clone());
+                    move |update: Update| {
+                        let id = id.clone();
+                        let _ = inbox.send(Msg::Then(Box::new(move |engine| match update {
+                            Update::Show(shown) => engine.sign_in_shown(&id, shown),
+                            Update::Said(text) => engine.sign_in_said(&id, text),
+                        })));
+                    }
+                };
+                let folders = guided::Folders {
+                    profile: profile_dir.as_deref(),
+                    scratch: &scratch,
+                    helper: &helper,
+                    temp_root: &temp_root,
+                };
+                let ran = guided::run(spec, folders, device, code_free, heard, tell).await;
+                // The program says it went through; whether somebody is in
+                // fact signed in is what counts (for a program with one
+                // sign-in for the computer: whoever that is now). A sign-in
+                // without a code found that out itself, as a thread would.
+                let outcome = match ran {
+                    Ok(Some(identity)) => Ok(identity),
+                    Ok(None) => match octet_accounts::identity(spec, profile_dir.as_deref()).await {
+                        Ok(Some(identity)) => Ok(identity),
+                        Ok(None) => Err(format!(
+                            "{} said the sign-in went through, but nobody is signed in to it on this computer, \
+                             so no account was added.",
+                            spec.name
+                        )),
+                        // Antigravity's own sentence already says what happened.
+                        Err(err) if err.is::<octet_backend::antigravity::CouldNotTell>() => Err(err.to_string()),
+                        Err(err) => Err(format!("Octet could not check the {} sign-in: {err:#}", spec.name)),
+                    },
+                    Err(why) => Err(why),
+                };
+                let _ = inbox.send(Msg::Then(Box::new(move |engine| engine.sign_in_ended(&id, outcome))));
+            })
+        };
+        // Should the engine end without tidying up (a crash, the power),
+        // the next one finds here which folder belonged to a sign-in.
+        let noted = std::fs::create_dir_all(&scratch).and_then(|()| match &profile_dir {
+            Some(folder) => std::fs::write(scratch.join(FOLDER_NOTE), folder.to_string_lossy().as_bytes()),
+            None => Ok(()),
+        });
+        if let Err(err) = noted {
+            eprintln!("[{}] could not make a folder for a sign-in: {err}", Utc::now());
+        }
+        self.sign_ins.insert(
+            id,
+            SignIn {
+                provider: spec.id.to_string(),
+                account,
+                profile_dir,
+                scratch,
+                label: label.map(|label| label.trim().to_string()).filter(|label| !label.is_empty()),
+                wanted,
+                input,
+                follows: code_free.then_some(reply.conn),
+                reply: Some(reply),
+                cancelled: false,
+                task,
+            },
+        );
+        Ok(None)
+    }
+
+    /// The vendor's program has said where the person has to go.
+    fn sign_in_shown(&mut self, id: &str, shown: Shown) {
+        let Some(sign_in) = self.sign_ins.get_mut(id).filter(|sign_in| !sign_in.cancelled) else { return };
+        let step = SignInStep {
+            id: id.to_string(),
+            provider: sign_in.provider.clone(),
+            address: shown.address,
+            local_address: shown.local_address,
+            opened: shown.opened,
+            wants_code: shown.wants_code,
+            show_code: shown.show_code,
+            ends_with_code: shown.ends_with_code,
+            why_code: shown.why_code,
+        };
+        // The first time: that is what the window was waiting for.
+        if let Some(reply) = sign_in.reply.take() {
+            self.answer(reply, Ok(Response::SignIn(step)));
+            return;
+        }
+        // Later, only to a window that can follow a change (a sign-in
+        // without a code that turned into the code way), and to it alone:
+        // an address is for the person who asked.
+        let Some(conn) = sign_in.follows else { return };
+        let Ok(line) = serde_json::to_string(&EngineFrame::Notify(Notification::SignInChanged(step))) else {
+            return;
+        };
+        if let Some(ui) = self.uis.get(&conn) {
+            let _ = ui.tx.send(line);
+        }
+    }
+
+    /// The vendor's program said something to the person and waits on.
+    fn sign_in_said(&mut self, id: &str, text: String) {
+        let Some(sign_in) = self.sign_ins.get(id).filter(|sign_in| !sign_in.cancelled) else { return };
+        let provider = sign_in.provider.clone();
+        self.broadcast(&Notification::SignInSaid { id: id.to_string(), provider, text });
+    }
+
+    /// The vendor's program has gone: with who is signed in now, or with
+    /// one sentence saying why nobody is.
+    fn sign_in_ended(&mut self, id: &str, outcome: Result<String, String>) {
+        let Some(sign_in) = self.sign_ins.remove(id) else { return };
+        let _ = std::fs::remove_dir_all(&sign_in.scratch);
+        let added = match outcome {
+            _ if sign_in.cancelled => Err(guided::CANCELLED.to_string()),
+            Ok(identity) => self.sign_in_account(&sign_in, identity).map_err(|err| format!("{err:#}")),
+            Err(why) => Err(why),
+        };
+        if let (Err(_), Some(folder)) = (&added, &sign_in.profile_dir) {
+            // Nobody signed in: the folder made for the login goes again
+            // (as a link, should anything in it be one).
+            let _ = octet_core::folder_link::remove_tree(folder);
+        }
+        if sign_in.cancelled {
+            // Whoever gave it up was told then.
+            return;
+        }
+        match (sign_in.reply, added) {
+            // It was over before there was anything to show.
+            (Some(reply), Err(why)) => self.answer(reply, Err(anyhow!("{why}"))),
+            (reply, added) => {
+                if let Some(reply) = reply {
+                    let step = SignInStep {
+                        id: id.to_string(),
+                        provider: sign_in.provider.clone(),
+                        ..SignInStep::default()
+                    };
+                    self.answer(reply, Ok(Response::SignIn(step)));
+                }
+                let (account, error, note) = match added {
+                    Ok((account, note)) => (Some(account), None, note),
+                    Err(why) => (None, Some(why), None),
+                };
+                self.broadcast(&Notification::SignInDone {
+                    id: id.to_string(),
+                    provider: sign_in.provider,
+                    account,
+                    error,
+                    note,
+                });
+            }
+        }
+    }
+
+    /// Add the account that was signed in to, with a sentence when it did
+    /// not become the other machine's account it was meant to be.
+    fn sign_in_account(&mut self, sign_in: &SignIn, identity: String) -> Result<(Account, Option<String>)> {
+        let spec = resolve_provider(&sign_in.provider).ok_or_else(|| anyhow!("unknown provider"))?;
+        // One sign-in for the whole computer, whose account is here already
+        // (or was connected meanwhile, from a terminal say): signed in
+        // again, it is that account still.
+        if !spec.has_profiles() {
+            if let Some(mut account) =
+                self.accounts.iter().find(|account| account.provider == spec.id).cloned()
+            {
+                account.identity = Some(identity);
+                return Ok((self.add_account(account)?, None));
+            }
+        }
+        let fresh = sign_in.account.clone();
+        let (id, note) = match &sign_in.wanted {
+            None => (fresh, None),
+            Some(wanted) if self.accounts.iter().any(|account| account.id == *wanted) => (
+                fresh,
+                Some(
+                    "This computer got an account of that id while the sign-in was under way, so it was added \
+                     as its own account."
+                        .to_string(),
+                ),
+            ),
+            Some(wanted) => match self.elsewhere_as(wanted) {
+                // Signed in as somebody else than the account there: its
+                // own account, under an id of its own.
+                Some(other)
+                    if signed_in_name(&identity).is_some()
+                        && signed_in_name(&other.identity).is_some()
+                        && !same_sign_in(&identity, &other.identity) =>
+                {
+                    (fresh, Some(signed_in_as_another(&identity, &other)))
+                }
+                _ => (wanted.clone(), None),
+            },
+        };
+        // The name given; else, as the other machine's account, the name it
+        // has there; else who signed in.
+        let theirs = sign_in
+            .wanted
+            .as_deref()
+            .filter(|wanted| *wanted == id)
+            .and_then(|wanted| self.elsewhere_as(wanted))
+            .map(|other| other.label)
+            .filter(|label| !label.trim().is_empty());
+        let label = match sign_in.label.clone().or(theirs) {
+            Some(label) => label,
+            None => octet_accounts::default_label(spec, &identity, &self.accounts),
+        };
+        let account = self.add_account(Account {
+            id,
+            provider: sign_in.provider.clone(),
+            kind: AccountKind::Subscription,
+            label,
+            profile_dir: sign_in.profile_dir.clone(),
+            identity: Some(identity),
+            usage: Vec::new(),
+            exhausted_until: None,
+            paused: false,
+            base_url: None,
+            created_at: Utc::now(),
+            limit_resets_at: None,
+            sharing: None,
+            usage_checked_at: None,
+            usage_check: false,
+            plan: None,
+            spend: None,
+            signed_out: false,
+        })?;
+        Ok((account, note))
+    }
+
+    pub(super) fn sign_in_code(&mut self, id: &str, code: String) -> Result<Response> {
+        let Some(sign_in) = self.sign_ins.get(id).filter(|sign_in| !sign_in.cancelled) else {
+            bail!("That sign-in is no longer under way. Start it again.");
+        };
+        if code.trim().is_empty() {
+            bail!("There is no code to pass on.");
+        }
+        if sign_in.input.send(Input::Code(code)).is_err() {
+            bail!("That sign-in is no longer under way. Start it again.");
+        }
+        Ok(Response::Ok)
+    }
+
+    pub(super) fn sign_in_cancel(&mut self, id: &str) -> Response {
+        self.sign_in_give_up(id, None);
+        Response::Ok
+    }
+
+    /// Stop a sign-in. Its folder goes once the vendor's program has
+    /// (`sign_in_ended`). `why`: tell the windows, with this sentence.
+    fn sign_in_give_up(&mut self, id: &str, why: Option<&str>) {
+        let Some(sign_in) = self.sign_ins.get_mut(id).filter(|sign_in| !sign_in.cancelled) else { return };
+        sign_in.cancelled = true;
+        let _ = sign_in.input.send(Input::Cancel);
+        let (reply, provider) = (sign_in.reply.take(), sign_in.provider.clone());
+        let said = why.unwrap_or(guided::CANCELLED);
+        if let Some(reply) = reply {
+            self.answer(reply, Err(anyhow!("{said}")));
+        } else if why.is_some() {
+            self.broadcast(&Notification::SignInDone {
+                id: id.to_string(),
+                provider,
+                account: None,
+                error: Some(said.to_string()),
+                note: None,
+            });
+        }
+    }
+
+    /// The engine is leaving: no vendor program is left waiting for a
+    /// sign-in nobody can finish, and nothing of one is left lying about.
+    pub(super) async fn sign_ins_stop(&mut self) {
+        let ids: Vec<String> = self.sign_ins.keys().cloned().collect();
+        for id in &ids {
+            let name =
+                self.sign_ins.get(id).and_then(|sign_in| provider_name(&sign_in.provider)).unwrap_or("it");
+            let why =
+                format!("Octet was restarted before the sign-in to {name} was finished. Start it again.");
+            self.sign_in_give_up(id, Some(&why));
+        }
+        // Their programs are being stopped; the folders go once they have.
+        let left: Vec<SignIn> = self.sign_ins.drain().map(|(_, sign_in)| sign_in).collect();
+        for sign_in in left {
+            let _ = tokio::time::timeout(STOP_LIMIT, sign_in.task).await;
+            let _ = std::fs::remove_dir_all(&sign_in.scratch);
+            if let Some(folder) = &sign_in.profile_dir {
+                let _ = octet_core::folder_link::remove_tree(folder);
+            }
+        }
+    }
+
+    /// What an engine that ended without tidying up left of its sign-ins:
+    /// the folder of each, and the folder made for the login nobody got.
+    pub(super) fn sign_ins_sweep(&self) {
+        let Ok(left) = std::fs::read_dir(self.paths.root().join("sign-in")) else { return };
+        for entry in left.flatten() {
+            let scratch = entry.path();
+            if let Ok(folder) = std::fs::read_to_string(scratch.join(FOLDER_NOTE)) {
+                let folder = PathBuf::from(folder.trim());
+                // Only ever a folder of Octet's own, and never an account's.
+                let unused = folder.starts_with(self.paths.profiles_dir())
+                    && !self
+                        .accounts
+                        .iter()
+                        .any(|account| account.profile_dir.as_deref() == Some(folder.as_path()));
+                if unused {
+                    let _ = octet_core::folder_link::remove_tree(&folder);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+    }
+}
+
+/// The file in a sign-in's own folder that names the folder made for the
+/// login.
+const FOLDER_NOTE: &str = "folder";
+/// How long a vendor's program gets to be stopped when the engine leaves.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);

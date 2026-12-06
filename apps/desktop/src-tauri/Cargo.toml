@@ -1,0 +1,51 @@
+[package]
+name = "octet-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The Octet desktop app: a window onto the same engine the `octet` command uses"
+
+[[bin]]
+name = "octet-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+# Pictures travel to the page as `data:` addresses, and pasted ones back.
+base64 = "0.22"
+chrono.workspace = true
+octet-accounts = { workspace = true, features = ["connect"] }
+octet-backend.workspace = true
+octet-connect.workspace = true
+octet-core.workspace = true
+octet-engine.workspace = true
+octet-routing.workspace = true
+octet-speech.workspace = true
+octet-update.workspace = true
+# The window's side of Connect, shared with the phone app.
+octet-window.workspace = true
+# "Copy image": the picture's pixels for the clipboard (the version the menus' own crate uses).
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+# `custom-protocol`: the web page is always built into the program, so a
+# plain `cargo build` gives the real app (no development server involved).
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tokio.workspace = true
+
+[dev-dependencies]
+# The scratch Connect the app's own glue is tested against (`connect/tests.rs`).
+octet-window = { workspace = true, features = ["testing"] }
+
+# Answering the page engine's microphone question for the app's own page
+# (`voice.rs`), and reading the clipboard for the page's own "Paste"
+# (`commands::clipboard_text`). The versions are the ones Tauri itself is built on.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }

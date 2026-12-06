@@ -1,0 +1,74 @@
+# Windows programs carry the C runtime inside them, so nothing extra (the
+# Visual C++ runtime) has to be on the computer Octet is installed on.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# The speech engine (transcribe.cpp, built by cmake when the feature
+# `speech` is on) is told three things through its build's own switch:
+# - to use the same C runtime as the rest (the first value; only Windows
+#   looks at it), or the two halves do not fit together;
+# - to be built for portable processors (`-DGGML_NATIVE=OFF`) instead of only
+#   for the build machine's CPU. x86_64 CI and release builds pass the AVX2 /
+#   FMA / F16C / BMI2 flags via `CMAKE_ARGS` (which the engine reads after
+#   `TRANSCRIBE_CMAKE_ARGS`) so Apple Silicon and ARM64 Linux build cleanly too;
+# - to use no outside maths library (BLAS) and no OpenMP, even when the
+#   machine that builds it has one. Left to itself it looks for a BLAS and
+#   links whatever it finds (TRANSCRIBE_USE_SYSTEM_BLAS is on by default),
+#   and the program then needs that library on every computer it runs on:
+#   the first build of 1.2.0, which was never published, made a Linux file
+#   that needed libblas.so.3 and did not start without it. Without them the
+#   engine uses its own code for those sums.
+# `force` so that this holds for every build, also one in a shell that sets
+# TRANSCRIBE_CMAKE_ARGS itself; more cmake switches can still be given in
+# CMAKE_ARGS, which the engine's build reads after this one.
+# The release and GitHub's checks also look at the finished program and
+# fail if it needs a library a plain system lacks
+# (.github/check-libraries.sh).
+[env]
+TRANSCRIBE_CMAKE_ARGS = { force = true, value = "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_BLAS=ON -DGGML_BLAS=OFF -DTRANSCRIBE_USE_OPENMP=OFF -DGGML_OPENMP=OFF -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON" }
+
+# The fence around every test. Everything cargo starts (`cargo test`, and
+# also `cargo run`) gets these, so no test can reach the owner's own things:
+# - the key store is files under the test's own home, never the system's
+#   (the Windows Credential Manager): a unit test once wrote into the real
+#   one;
+# - the GitHub CLI, Claude Code, Codex, Antigravity, the five programs behind
+#   ACP, Tailscale and cloudflared are a file that is not there, so they
+#   count as not installed and the PATH is never searched for the real ones;
+# - GitHub's API, the update check, the makers' installers and their pages
+#   of versions, npm's registry and the package managers are nowhere (port 9
+#   of this computer answers nobody; a program that is not there).
+# No `force`: a test (or a shell) that sets one of them itself, to point at
+# a stand-in of its own, wins. Every one of them is read when the program
+# runs (`std::env::var`), never built in with `env!`, so a program built
+# with cargo carries none of this: a released Octet, started by a person,
+# never sees these values. Do not remove this part (AGENTS.md, Conventions).
+# Octet's own `ssh` use needs no fence: servers are reached by the engine's
+# own SSH client, never the system's `ssh`; git starts `ssh` only for a
+# remote at an SSH address, and the tests' remotes are local folders or
+# http stand-ins.
+OCTET_SECRET_STORE = "file"
+OCTET_GH_BIN = { value = "target/fenced/no-gh-here", relative = true }
+OCTET_GITHUB_API = "http://127.0.0.1:9"
+OCTET_CLAUDE_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_CODEX_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_AGY_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_CURSOR_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_OPENCODE_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_COPILOT_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_KIMI_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_GROK_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_TAILSCALE_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_CLOUDFLARED_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_CLOUDFLARED_DOWNLOAD_URL = "http://127.0.0.1:9/cloudflared"
+OCTET_CLOUDFLARED_DOWNLOAD_HOP = "http://127.0.0.1:9/"
+OCTET_UPDATE_API = "http://127.0.0.1:9"
+OCTET_CLAUDE_INSTALL_URL = "http://127.0.0.1:9/install"
+OCTET_CODEX_INSTALL_URL = "http://127.0.0.1:9/install"
+OCTET_AGY_INSTALL_URL = "http://127.0.0.1:9/install"
+OCTET_CLAUDE_RELEASES_URL = "http://127.0.0.1:9/{channel}"
+OCTET_CODEX_RELEASES_URL = "http://127.0.0.1:9/{channel}"
+OCTET_NPM_REGISTRY_URL = "http://127.0.0.1:9"
+OCTET_NPM_BIN = { value = "target/fenced/no-package-manager-here", relative = true }
+OCTET_WINGET_BIN = { value = "target/fenced/no-package-manager-here", relative = true }
+OCTET_BREW_BIN = { value = "target/fenced/no-package-manager-here", relative = true }

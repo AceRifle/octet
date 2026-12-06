@@ -1,0 +1,75 @@
+[package]
+name = "octet-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The `octet` command: terminal UI and subcommands"
+
+[[bin]]
+name = "octet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+octet-accounts = { workspace = true, features = ["connect"] }
+octet-backend.workspace = true
+# The browser a thread's AI can use: owned by `octet __browser`.
+octet-browser.workspace = true
+octet-connect.workspace = true
+octet-core.workspace = true
+octet-routing.workspace = true
+octet-engine.workspace = true
+octet-runner.workspace = true
+octet-sandbox.workspace = true
+octet-speech.workspace = true
+octet-update.workspace = true
+octet-workspace.workspace = true
+# The terminals of the app: a shell behind a pseudo-terminal, and what it
+# prints (bytes, not always whole characters) as text for the engine.
+base64 = "0.22"
+portable-pty = "0.9"
+ratatui.workspace = true
+rpassword = "7"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-width = "0.2"
+# A server's passphrase is wiped from memory once used (`project_servers.rs`).
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Ctrl+C at a terminal also when the parent had it ignored (`ctrl_c.rs`).
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The tunnel the hub runs (`cloudflared.rs`): ended by the system with the
+# thread that started it (`prctl`), and a leftover ended at the next start.
+libc = "0.2"
+
+[features]
+# The speech engine for dictation (transcribe.cpp). Building it needs cmake
+# and a C++ compiler; without it `octet __transcribe` still runs and says
+# that this build has no speech engine.
+speech = ["octet-speech/engine"]
+
+[dev-dependencies]
+# The usage test empties the engine's table the way an older version left it.
+rusqlite.workspace = true
+vt100 = "0.15"
+serde_json.workspace = true
+octet-connect.workspace = true
+octet-core.workspace = true
+octet-engine.workspace = true
+octet-speech.workspace = true
+octet-update.workspace = true
+tokio.workspace = true
+# The stand-in SSH server of the project servers' tests (`tests/common/ssh.rs`):
+# russh's own server side on 127.0.0.1, never a real server or the system's ssh.
+russh.workspace = true
+russh-sftp.workspace = true
+ssh-key.workspace = true
+rand = "0.10"

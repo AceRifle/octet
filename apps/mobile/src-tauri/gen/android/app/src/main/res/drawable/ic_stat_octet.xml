@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Octet: the small icon of its notifications (one colour, as Android draws it). An octagon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M8.3,2h7.4L22,8.3v7.4L15.7,22H8.3L2,15.7V8.3L8.3,2zM9.2,5L5,9.2v5.6L9.2,19h5.6L19,14.8V9.2L14.8,5H9.2z" />
+</vector>

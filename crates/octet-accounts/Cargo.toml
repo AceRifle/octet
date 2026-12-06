@@ -1,0 +1,38 @@
+[package]
+name = "octet-accounts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Octet accounts: vendor sign-in in private profile folders, identity checks, stored secrets"
+
+[dependencies]
+anyhow.workspace = true
+# Sealing what the person's machines share that is secret (`src/sealed.rs`).
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+octet-backend.workspace = true
+# Only with the feature `connect` (see below).
+octet-connect = { workspace = true, optional = true }
+octet-core.workspace = true
+serde_json.workspace = true
+# A project server's SSH key (`src/server_key.rs`): made, read, locked and opened.
+rand = "0.10"
+ssh-key.workspace = true
+zeroize = "1"
+tokio.workspace = true
+# The lock of the named secrets (`src/secret_lock.rs`): the key made from the
+# passphrase. The very version `ssh-key` already brings in (no new crate),
+# without its password-hash strings.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+serde.workspace = true
+
+[features]
+# Joining and leaving an Octet Connect (`src/connect.rs`), for the command
+# line and the app. The engine and the runners use this crate without it,
+# so that they do not come to depend on `octet-connect`.
+connect = ["dep:octet-connect"]
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Octet: nothing of the app is backed up or carried to another phone.
+     Its place in a Connect (`connect/joined.json`) and its sealed key are
+     of no use without the key-store key, which never leaves this phone:
+     restored elsewhere they would be a broken pairing. A new phone pairs
+     anew. (For Android 12 and later; older ones obey allowBackup="false".) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

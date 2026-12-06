@@ -1,0 +1,634 @@
+//! The `octet` command.
+
+mod account;
+mod automation;
+mod browser;
+mod browser_setup;
+mod cloudflared;
+mod common;
+mod connect;
+mod ctrl_c;
+mod github;
+mod guard_hook;
+mod info;
+mod library;
+mod mcp;
+mod mcp_threads;
+mod phone_app;
+mod project_servers;
+mod publish;
+mod reach;
+mod release_tools;
+mod review;
+mod rewind;
+mod run;
+mod secrets;
+mod send;
+mod servers;
+mod settings;
+mod skills;
+mod terminal;
+mod tui;
+mod uninstall;
+mod update;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use octet_core::paths::Paths;
+
+#[derive(Parser)]
+#[command(
+    name = "octet",
+    version,
+    about = "One harness for all your AI coding subscriptions",
+    long_about = "One harness for all your AI coding subscriptions.\n\n\
+                  Run `octet` in a project folder to open the interactive screen.",
+    propagate_version = true
+)]
+struct Cli {
+    /// Project folder to open (default: the current folder).
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+    /// Work with Octet on another of your computers instead of this one:
+    /// its name in your Connect (see `octet machines`). A folder is then a
+    /// folder of that computer.
+    #[arg(long, global = true, value_name = "MACHINE")]
+    on: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one task without the interactive screen and print the answer.
+    Run(run::RunArgs),
+    /// Send a message to a thread you already have, for scripts. It never
+    /// interrupts: a busy thread gets it next. With --wait it prints the
+    /// answer and ends with 0 done, 1 failed, 2 the AI waits for your
+    /// answer, 3 Octet waits to carry on, 130 stopped.
+    Send(send::SendArgs),
+    /// List your threads.
+    Threads {
+        /// Include archived threads.
+        #[arg(long)]
+        all: bool,
+        /// Print the threads as JSON (with what each one waits for, if it does).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect, list or remove provider accounts.
+    Account {
+        #[command(subcommand)]
+        action: account::AccountAction,
+    },
+    /// The GitHub accounts git and gh act as for your projects: list, add
+    /// (a token, or one of the gh program's logins), remove.
+    Github {
+        #[command(subcommand)]
+        action: github::GithubAction,
+    },
+    /// A project's repository on GitHub and the account that acts on it.
+    Project {
+        #[command(subcommand)]
+        action: github::ProjectAction,
+    },
+    /// A project's servers: the AI runs commands and sends files there
+    /// through Octet, with an SSH key it never sees.
+    Server {
+        #[command(subcommand)]
+        action: project_servers::ServerAction,
+    },
+    /// This computer's secrets: API keys, passwords and the like the AI can
+    /// use by name in a command, without seeing them.
+    Secret {
+        #[command(subcommand)]
+        action: secrets::SecretAction,
+    },
+    /// Show the models your connected providers offer.
+    Models {
+        /// Ask the providers again instead of using the remembered list.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Model Profiles: lists of models a thread works down as usage runs out.
+    Profile {
+        #[command(subcommand)]
+        action: Option<settings::ProfileAction>,
+    },
+    /// Show or change Octet's switches, e.g. `octet settings failover on`.
+    Settings {
+        /// Which switch (leave out to see them all).
+        name: Option<String>,
+        /// on or off (for `connect`: everything, look or copy).
+        value: Option<String>,
+    },
+    /// Show the agents the AI can hand jobs to, and choose their models.
+    Agents {
+        #[command(subcommand)]
+        action: Option<settings::AgentAction>,
+    },
+    /// Your own tool servers (MCP): programs or web addresses that give
+    /// the AI extra tools. List, add, remove, switch on or off, try out.
+    Mcp {
+        #[command(subcommand)]
+        action: servers::McpAction,
+    },
+    /// The terminals opened for your threads: list them, see what one has
+    /// printed, close one.
+    Terminals {
+        #[command(subcommand)]
+        action: Option<terminal::TerminalAction>,
+    },
+    /// Octet Connect: reach the threads of one of your computers from
+    /// another. Set it up, add devices, join, see how it is going.
+    Connect {
+        #[command(subcommand)]
+        action: connect::ConnectAction,
+    },
+    /// The computers of your Connect that run threads: which are on, and
+    /// which one this is. Reach one with: octet --on <name> …
+    Machines,
+    /// The browser the threads' AI uses: which one and why, and for a
+    /// computer without one, Google's browser for testing downloaded into
+    /// Octet's own folder (`octet browser install`) and removed again.
+    Browser {
+        #[command(subcommand)]
+        action: browser_setup::BrowserAction,
+    },
+    /// Inspect or stop Octet's background engine.
+    Engine {
+        #[command(subcommand)]
+        action: info::EngineAction,
+    },
+    /// Install the newest version of Octet. Safe while threads are working.
+    Update(update::UpdateArgs),
+    /// Set Octet up on this computer (run once after downloading it).
+    Install(update::InstallArgs),
+    /// Remove Octet from this computer. Your chats and settings are kept
+    /// unless you say otherwise.
+    Uninstall(uninstall::UninstallArgs),
+    /// Print the version.
+    Version,
+    /// The background coordinator (started automatically).
+    #[command(name = "__engine", hide = true)]
+    EngineProcess {
+        /// Started by the system to keep Octet on (the switch `stay-on`):
+        /// while another engine is serving, wait for it to go instead of
+        /// leaving.
+        #[arg(long)]
+        stay: bool,
+    },
+    /// The background worker for one thread (started automatically).
+    #[command(name = "__runner", hide = true)]
+    RunnerProcess {
+        #[arg(long)]
+        thread: String,
+    },
+    /// The program that holds one terminal open (started automatically).
+    #[command(name = "__terminal", hide = true)]
+    TerminalHost(terminal::HostArgs),
+    /// The program that owns the browser the threads' AI uses (started
+    /// automatically, one per Octet home).
+    #[command(name = "__browser", hide = true)]
+    BrowserHost,
+    /// Start a command of the AI's held to the folders it may change
+    /// (started automatically).
+    #[command(name = "__confined", hide = true)]
+    Confined {
+        /// A folder the command may change files in.
+        #[arg(long = "write")]
+        write: Vec<PathBuf>,
+        /// The folder for its temporary files.
+        #[arg(long)]
+        scratch: PathBuf,
+        /// The command and its arguments.
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Octet's own tools for the AI in one thread (started automatically).
+    #[command(name = "__mcp", hide = true)]
+    ToolServer {
+        #[arg(long)]
+        thread: String,
+        /// Octet's home folder, when it is not the default one.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Whether the tool for starting sub-agents is offered. Runners say
+        /// so either way; one from before skills says nothing, and such a
+        /// runner only ever started this for threads that may delegate.
+        #[arg(long, action = clap::ArgAction::Set)]
+        delegate: Option<bool>,
+    },
+    /// One of your own tool servers, started for the AI's program
+    /// (started automatically).
+    #[command(name = "__mcp-run", hide = true)]
+    RunToolServer {
+        /// Whose list it is on: `user` or `project`.
+        #[arg(long)]
+        source: String,
+        /// The project folder, for a project's tool server.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Octet's home folder, when it is not the default one.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        name: String,
+    },
+    /// Octet Connect itself, on the computer it runs on (started by
+    /// `octet connect start`).
+    #[command(name = "__hub", hide = true)]
+    HubProcess,
+    /// Connects this computer outward to its Connect (started
+    /// automatically by the engine).
+    #[command(name = "__link", hide = true)]
+    LinkProcess,
+    /// Turns speech into text for the app (started automatically).
+    #[command(name = "__transcribe", hide = true)]
+    Transcribe {
+        /// Octet's home folder, when it is not the default one.
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// The guard against catastrophic commands, as a vendor program's hook
+    /// (installed by Octet; usually taken before anything else in `main`).
+    #[command(name = "__guard", hide = true)]
+    GuardHook {
+        /// Whose hook: `claude` or `codex`.
+        dialect: String,
+        /// The file that is there while the guard is off.
+        switch: Option<PathBuf>,
+    },
+    /// Antigravity's status line, during a check of its limits: what it is
+    /// handed goes into this file (taken before anything else in `main`).
+    #[command(name = "__status-line", hide = true)]
+    StatusLine { file: PathBuf },
+    #[command(flatten)]
+    Review(review::ReviewCommand),
+    #[command(flatten)]
+    Rewind(rewind::RewindCommand),
+    #[command(flatten)]
+    Skills(skills::SkillsCommand),
+    #[command(flatten)]
+    Release(release_tools::ReleaseTool),
+    #[command(flatten)]
+    Library(library::LibraryCommand),
+    #[command(flatten)]
+    Automation(automation::AutomationCommand),
+}
+
+fn main() -> ExitCode {
+    // A secret's value is only ever the one command's it was given to: an
+    // `octet` started from inside such a command does not pass it on to
+    // anything it starts (an engine, a runner, a vendor's program, a hook).
+    // Done first, while this is one thread. Not by the helper that starts
+    // that very command behind walls: what it carries is the command's.
+    if std::env::args_os().nth(1).is_none_or(|first| first != octet_sandbox::HELPER) {
+        octet_backend::process::forget_secret_vars();
+    }
+    // Started in place of a browser by a vendor's sign-in program that
+    // Octet is following: write down the address it wants opened, and
+    // leave (see `octet_accounts::guided`). Nothing is opened.
+    if let Some(file) = std::env::var_os(octet_accounts::guided::REPORT_ENV).filter(|file| !file.is_empty()) {
+        let reported = octet_accounts::guided::report_address(Path::new(&file), std::env::args().skip(1));
+        return ExitCode::from(u8::from(!reported));
+    }
+    // A vendor program asks the guard about a command before it runs it:
+    // answered at once, before Octet's home, the launcher or a runtime.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == "__guard") {
+        let dialect = args.next().map(|word| word.to_string_lossy().into_owned()).unwrap_or_default();
+        let switch = args.next().map(PathBuf::from);
+        return ExitCode::from(guard_hook::run(&dialect, switch.as_deref()));
+    }
+    // Antigravity's status line hands over its text during a check of its
+    // limits (`octet_backend::agy_status`): taken into the check's file, at
+    // once, before Octet's home, the launcher or a runtime.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == octet_backend::agy_status::COMMAND) {
+        let taken = args.next().is_some_and(|file| {
+            octet_backend::agy_status::take(Path::new(&file), std::io::stdin().lock()).is_ok()
+        });
+        return ExitCode::from(u8::from(!taken));
+    }
+    let paths = match Paths::resolve() {
+        Ok(paths) => paths,
+        Err(err) => return fail(&err),
+    };
+    // `~/.octet/bin/octet` is only a stable front door: it hands over to
+    // whichever installed version is marked current.
+    if let Some(target) = octet_update::install::launcher_target(&paths) {
+        return hand_over(&target);
+    }
+
+    let cli = Cli::parse();
+    match dispatch(&paths, cli) {
+        Ok(Outcome::Exit(code)) => ExitCode::from(code),
+        // The window was open while Octet was updated: reopen it on the new
+        // version, with the same arguments.
+        Ok(Outcome::Reopen) => hand_over(&octet_core::proc::current_binary(&paths)),
+        Err(err) => fail(&err),
+    }
+}
+
+pub enum Outcome {
+    Exit(u8),
+    Reopen,
+}
+
+fn fail(err: &anyhow::Error) -> ExitCode {
+    eprintln!("octet: {err:#}");
+    ExitCode::from(1)
+}
+
+/// The commands that do something on the computer they are typed at
+/// (store a key, start a vendor's sign-in in this terminal, write a file
+/// under Octet's home, read a folder of this computer, update, install,
+/// remove, run or stop a background program): what each is called, for the
+/// sentence that refuses it with `--on`. `None`: the command only talks to
+/// the engine, so it works with another computer's just as well.
+///
+/// Every command is named here, with no "everything else": one that is
+/// added later does not build until somebody has decided.
+fn here_only(command: Option<&Command>) -> Option<&'static str> {
+    use account::AccountAction as Account;
+    use servers::McpAction as Mcp;
+    match command? {
+        Command::Run(_)
+        | Command::Send(_)
+        | Command::Threads { .. }
+        | Command::Models { .. }
+        | Command::Profile { .. }
+        | Command::Settings { .. }
+        | Command::Agents { .. }
+        | Command::Terminals { .. }
+        | Command::Review(_)
+        | Command::Rewind(_)
+        | Command::Skills(_)
+        | Command::Automation(_)
+        // The engine of the computer reached says, downloads and removes
+        // (with `--on`, onto that computer, as its windows can).
+        | Command::Browser { .. } => None,
+        Command::Library(library) => match library {
+            // It asks every computer from this one.
+            library::LibraryCommand::Search { everywhere: true, .. } => Some("search --everywhere"),
+            library::LibraryCommand::Search { everywhere: false, .. }
+            | library::LibraryCommand::Export { .. }
+            | library::LibraryCommand::Pin { .. }
+            | library::LibraryCommand::Unpin { .. }
+            | library::LibraryCommand::Archive { .. }
+            | library::LibraryCommand::Unarchive { .. }
+            | library::LibraryCommand::Usage { .. }
+            | library::LibraryCommand::Import { .. } => None,
+        },
+        Command::Account { action } => match action {
+            // The key is stored, or the vendor's sign-in runs, where this is typed.
+            Account::Add { .. } => Some("account add"),
+            Account::List
+            | Account::Rename { .. }
+            | Account::Remove { .. }
+            | Account::Pause { .. }
+            | Account::Resume { .. } => None,
+        },
+        // A pasted token is stored where this is typed.
+        Command::Github { action } => github::here_only(action),
+        // The folder is passed on as typed; the engine reached reads it.
+        Command::Project { .. } => None,
+        // A key is written into this computer's key store, and a passphrase
+        // goes only to this computer's engine.
+        Command::Server { action } => project_servers::here_only(action),
+        // A value or a passphrase goes only to this computer's engine.
+        Command::Secret { action } => secrets::here_only(action),
+        Command::Mcp { action } => match action {
+            // These write the list of tool servers under Octet's home, or
+            // look at a folder of this computer.
+            Mcp::Add { .. } => Some("mcp add"),
+            Mcp::Remove { .. } => Some("mcp remove"),
+            Mcp::Trust { .. } => Some("mcp trust"),
+            Mcp::List { .. }
+            | Mcp::Enable { .. }
+            | Mcp::Disable { .. }
+            | Mcp::KeepHere { .. }
+            | Mcp::Share { .. }
+            | Mcp::Test { .. } => None,
+        },
+        Command::Connect { .. } => Some("connect"),
+        Command::Machines => Some("machines"),
+        Command::Engine { .. } => Some("engine"),
+        Command::Update(_) => Some("update"),
+        Command::Install(_) => Some("install"),
+        Command::Uninstall(_) => Some("uninstall"),
+        Command::Version => Some("version"),
+        Command::EngineProcess { .. } => Some("__engine"),
+        Command::RunnerProcess { .. } => Some("__runner"),
+        Command::TerminalHost(_) => Some("__terminal"),
+        Command::BrowserHost => Some("__browser"),
+        Command::Confined { .. } => Some("__confined"),
+        Command::ToolServer { .. } => Some("__mcp"),
+        Command::RunToolServer { .. } => Some("__mcp-run"),
+        Command::HubProcess => Some("__hub"),
+        Command::LinkProcess => Some("__link"),
+        Command::Transcribe { .. } => Some("__transcribe"),
+        Command::GuardHook { .. } => Some("__guard"),
+        Command::StatusLine { .. } => Some("__status-line"),
+        Command::Release(_) => Some("__keygen, __sign and __verify"),
+    }
+}
+
+/// The commands that only read threads: with `--on`, a machine that is off
+/// (or closed to other devices) is read from Connect's copy of its
+/// conversations for them, and any other command is refused with the
+/// copy's sentence. `Some(false)`: the screen, which shows the copy's line
+/// itself; `Some(true)`: a command that prints it first.
+fn only_reads(command: Option<&Command>) -> Option<bool> {
+    match command {
+        None => Some(false),
+        Some(Command::Threads { .. })
+        | Some(Command::Library(library::LibraryCommand::Search { everywhere: false, .. }))
+        | Some(Command::Automation(automation::AutomationCommand::Inbox)) => Some(true),
+        Some(_) => None,
+    }
+}
+
+fn dispatch(paths: &Paths, cli: Cli) -> Result<Outcome> {
+    let done = |result: Result<()>| result.map(|()| Outcome::Exit(0));
+    // `--on <machine>`: the command talks to that computer's engine. One
+    // that does something on the computer it runs on says so instead.
+    reach::choose(paths, cli.on)?;
+    if let (Some(name), Some(command)) = (reach::machine(), here_only(cli.command.as_ref())) {
+        return Err(reach::refuse(command, &name));
+    }
+    if let Some(say) = only_reads(cli.command.as_ref()) {
+        reach::only_reads(say);
+    }
+    match cli.command {
+        Some(Command::Version) => {
+            println!("octet {} ({})", octet_core::VERSION, octet_update::TARGET);
+            Ok(Outcome::Exit(0))
+        }
+        Some(Command::Release(tool)) => done(release_tools::run(tool)),
+        // Becomes the command (or waits for it) and ends with its exit code.
+        Some(Command::Confined { write, scratch, command }) => {
+            octet_sandbox::run(&octet_sandbox::Walls { writable: write, scratch }, &command)
+        }
+        Some(Command::Install(args)) => done(update::install(paths, args)),
+        // (Only reached with a global flag before it; see `main`.)
+        Some(Command::GuardHook { dialect, switch }) => {
+            Ok(Outcome::Exit(guard_hook::run(&dialect, switch.as_deref())))
+        }
+        Some(Command::StatusLine { file }) => {
+            let taken = octet_backend::agy_status::take(&file, std::io::stdin().lock()).is_ok();
+            Ok(Outcome::Exit(u8::from(!taken)))
+        }
+        // The sound comes in on the input and the text goes out on the
+        // output; nothing else is written there, and no engine is involved.
+        Some(Command::Transcribe { home }) => {
+            let paths = home.map_or_else(|| paths.clone(), Paths::at);
+            octet_speech::helper::serve(
+                &paths,
+                std::io::stdin(),
+                std::io::stdout(),
+                &octet_speech::engine::open,
+                octet_speech::helper::IDLE,
+            )?;
+            Ok(Outcome::Exit(0))
+        }
+        command => {
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            let outcome = runtime.block_on(async {
+                match command {
+                    None => tui::run(paths, &reach::folder(cli.cwd)?).await,
+                    Some(Command::Run(args)) => run::run(paths, args).await.map(Outcome::Exit),
+                    Some(Command::Send(args)) => send::run(paths, args).await.map(Outcome::Exit),
+                    Some(Command::Threads { all, json }) => done(info::threads(paths, all, json).await),
+                    Some(Command::Account { action }) => done(account::run(paths, action).await),
+                    Some(Command::Github { action }) => done(github::run(paths, action).await),
+                    Some(Command::Project { action }) => done(github::project(paths, action).await),
+                    Some(Command::Server { action }) => done(project_servers::run(paths, action).await),
+                    Some(Command::Secret { action }) => done(secrets::run(paths, action).await),
+                    Some(Command::Models { refresh }) => done(info::models(paths, refresh).await),
+                    Some(Command::Engine { action }) => done(info::engine(paths, action).await),
+                    Some(Command::Connect { action }) => done(connect::run(paths, action).await),
+                    Some(Command::Machines) => done(connect::machines(paths).await),
+                    Some(Command::Browser { action }) => done(browser_setup::run(paths, action).await),
+                    Some(Command::HubProcess) => done(connect::hub(paths).await),
+                    Some(Command::LinkProcess) => done(connect::link(paths).await),
+                    Some(Command::Terminals { action }) => done(terminal::run(paths, action).await),
+                    Some(Command::TerminalHost(args)) => done(terminal::host(paths, args).await),
+                    // (The multi-threaded runtime is what keeps the browser
+                    // alive on Linux: see `browser::Helper::open`.)
+                    Some(Command::BrowserHost) => done(browser::host(paths).await),
+                    Some(Command::Profile { action }) => done(settings::profile(paths, action).await),
+                    Some(Command::Settings { name, value }) => {
+                        done(settings::settings(paths, name, value).await)
+                    }
+                    Some(Command::Agents { action }) => {
+                        done(settings::agents(paths, &reach::folder(cli.cwd)?, action).await)
+                    }
+                    Some(Command::Mcp { action }) => done(servers::run(paths, cli.cwd, action).await),
+                    Some(Command::ToolServer { thread, home, delegate }) => {
+                        let paths = home.map_or_else(|| paths.clone(), Paths::at);
+                        done(mcp::serve(&paths, thread, delegate.unwrap_or(true)).await)
+                    }
+                    Some(Command::RunToolServer { source, project, home, name }) => {
+                        let paths = home.map_or_else(|| paths.clone(), Paths::at);
+                        // (Does not come back on systems where the tool
+                        // server takes this process's place.)
+                        std::process::exit(servers::launch(&paths, &source, project.as_deref(), &name))
+                    }
+                    Some(Command::Skills(command)) => {
+                        done(skills::run(paths, &reach::folder(cli.cwd)?, command).await)
+                    }
+                    Some(Command::Review(command)) => done(review::run(paths, command).await),
+                    Some(Command::Rewind(command)) => done(rewind::run(paths, command).await),
+                    Some(Command::Library(command)) => done(library::run(paths, command).await),
+                    Some(Command::Automation(command)) => {
+                        done(automation::run(paths, cli.cwd, command).await)
+                    }
+                    Some(Command::Update(args)) => done(update::run(paths, args).await),
+                    Some(Command::Uninstall(args)) => done(uninstall::run(paths, args).await),
+                    Some(Command::EngineProcess { stay: false }) => {
+                        done(octet_engine::serve(paths.clone()).await)
+                    }
+                    Some(Command::EngineProcess { stay: true }) => {
+                        done(octet_engine::serve_staying(paths.clone()).await)
+                    }
+                    Some(Command::RunnerProcess { thread }) => {
+                        // What the thread's AI starts from here on is the
+                        // thread's: its servers are listed by it.
+                        let _mark = octet_engine::programs::mark(paths, &thread, "runner")
+                            .map_err(|err| eprintln!("could not mark this thread's programs: {err:#}"))
+                            .ok();
+                        done(octet_runner::run(paths.clone(), thread).await)
+                    }
+                    Some(
+                        Command::Version
+                        | Command::Release(_)
+                        | Command::Install(_)
+                        | Command::Transcribe { .. }
+                        | Command::GuardHook { .. }
+                        | Command::StatusLine { .. }
+                        | Command::Confined { .. },
+                    ) => unreachable!(),
+                }
+            });
+            // Background tasks (connection readers) must not hold the exit up.
+            runtime.shutdown_background();
+            outcome
+        }
+    }
+}
+
+/// Become `program`, with the arguments this process was given.
+fn hand_over(program: &Path) -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(program).args(&args).exec();
+        eprintln!("octet: could not start {}: {err}", program.display());
+        ExitCode::from(1)
+    }
+    #[cfg(windows)]
+    {
+        // The program started here is handed this one's input and output;
+        // nothing it starts in the background must get a copy of its own.
+        octet_core::proc::keep_own_output_private();
+        let wait = async {
+            let mut child = tokio::process::Command::new(program).args(&args).spawn()?;
+            loop {
+                tokio::select! {
+                    status = child.wait() => return status,
+                    // Ctrl+C reaches the child too; it decides what that
+                    // means. This process only waits for it.
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+        };
+        let status = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|rt| rt.block_on(wait));
+        match status {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+            Err(err) => {
+                eprintln!("octet: could not start {}: {err}", program.display());
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// Catches commands whose options clash, which would otherwise only show
+    /// up when that command is run.
+    #[test]
+    fn the_command_line_is_consistent() {
+        super::Cli::command().debug_assert();
+    }
+}
