@@ -563,7 +563,7 @@ pub fn sign_in(bridge: Shared<'_>, provider: String) -> Result<(), String> {
             .env("OCTET_BIN", &octet)
             .env("OCTET_PROVIDER", spec.id);
         command.spawn().map_err(|err| format!("could not open Terminal for sign-in: {err}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
