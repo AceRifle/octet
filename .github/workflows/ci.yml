@@ -145,6 +145,20 @@ jobs:
           name: Octet-iOS-Simulator.app.tar.gz
           path: dist/Octet-iOS-Simulator.app.tar.gz
           if-no-files-found: error
+      # The file for real iPhones, unsigned (whoever installs it signs it
+      # with their own Apple ID, with Sideloadly or AltStore): what the
+      # release publishes, built here on every push.
+      - name: Build the unsigned app for iPhones (.ipa)
+        working-directory: apps/mobile
+        run: |
+          npm run build:ios:ipa
+          cp src-tauri/gen/apple/build/Octet-unsigned.ipa "$GITHUB_WORKSPACE/dist/Octet-unsigned.ipa"
+          unzip -l "$GITHUB_WORKSPACE/dist/Octet-unsigned.ipa" | grep -q 'Payload/Octet.app/Info.plist'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Octet-unsigned.ipa
+          path: dist/Octet-unsigned.ipa
+          if-no-files-found: error
 
   # The Octet app for Android, built as the debug file for the emulator
   # (x86_64) on every push: a change that breaks the Android build is seen

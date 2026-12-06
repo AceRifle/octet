@@ -9,7 +9,8 @@
     "ios:init": "tauri ios init --skip-targets-install",
     "build:debug": "node scripts/build.mjs debug",
     "build:release": "node scripts/build.mjs release",
-    "build:ios:sim": "node scripts/build-ios.mjs",
+    "build:ios:sim": "node scripts/build-ios.mjs sim",
+    "build:ios:ipa": "node scripts/build-ios.mjs ipa",
     "sign": "node scripts/sign.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test": "node --test scripts/devtools.test.mjs"

@@ -247,8 +247,42 @@ jobs:
           path: dist/Octet.apk
           if-no-files-found: error
 
+  # The Octet app for iPhones and iPads, unsigned (Octet-unsigned.ipa): there
+  # is no Apple Developer account to sign it with. Whoever installs it signs
+  # it on the way with their own Apple ID (Sideloadly, AltStore). It does not
+  # hold the release back when it does not work.
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Ensure xcodegen is installed
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the unsigned app for iPhones (.ipa)
+        run: |
+          (cd apps/desktop && npm ci)
+          cd apps/mobile
+          npm ci
+          npm run build:ios:ipa
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp src-tauri/gen/apple/build/Octet-unsigned.ipa "$GITHUB_WORKSPACE/dist/Octet-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Octet-unsigned.ipa
+          path: dist/Octet-unsigned.ipa
+          if-no-files-found: error
+
   publish:
-    needs: [build, android]
+    needs: [build, android, ios]
     # The phone app does not hold the release back: when its job did not
     # work, the Windows and Linux files are published without it (said).
     if: ${{ !cancelled() && needs.build.result == 'success' }}
