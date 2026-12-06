@@ -235,7 +235,7 @@ fn main() {
         "$file = Join-Path ([IO.Path]::GetTempPath()) 'look.txt'; Set-Content $file 1; Get-Content $file"
             .to_string()
     } else {
-        "file=\"$(mktemp)\" && echo 1 > \"$file\" && cat \"$file\"".to_string()
+        "file=\"$(mktemp \"$TMPDIR/tmp.XXXXXX\")\" && echo 1 > \"$file\" && cat \"$file\"".to_string()
     };
     let ran = run(&looking, &project, &script);
     check("a command that may only look still has its scratch folder", ran.ok() && ran.out == "1", &ran);

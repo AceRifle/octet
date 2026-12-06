@@ -430,6 +430,13 @@ impl Supervisor {
         if !octet_core::proc::end_with_this_process(&child) {
             hub_log(format_args!("the tunnel could not be tied to the hub's life"));
         }
+        // (Kept until this run of the program is over.)
+        #[cfg(target_os = "macos")]
+        let watch = octet_core::proc::end_watch(child.id());
+        #[cfg(target_os = "macos")]
+        if watch.is_none() {
+            hub_log(format_args!("the tunnel could not be tied to the hub's life"));
+        }
         let _ = std::fs::write(&self.place.pid, format!("{}\n", child.id()));
         let readers = log.read_from(&mut child);
         let started = Instant::now();
@@ -580,7 +587,7 @@ impl Log {
 
 /// On Linux: the system ends the program when the thread that started it
 /// ends, however the hub ends. (Elsewhere: nothing to do here; Windows ties
-/// it to the hub with a job object once it runs.)
+/// it to the hub with a job object once it runs, macOS with a watch.)
 #[cfg(target_os = "linux")]
 fn die_with_this_thread(command: &mut Command) {
     use std::os::unix::process::CommandExt;

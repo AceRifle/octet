@@ -420,7 +420,7 @@ mod macos {
 
     pub(super) fn all_processes() -> HashMap<u32, PsInfo> {
         let Ok(output) = Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="])
+            .args(["-axo", "pid=,ppid=,pgid=,stat=,tty=,etime=,comm="])
             .stdin(Stdio::null())
             .output()
         else {
@@ -436,11 +436,15 @@ mod macos {
         let mut out = HashMap::new();
         for line in text.lines() {
             let mut parts = line.split_whitespace();
-            let (Some(pid), Some(ppid), Some(pgid), Some(tty), Some(etime)) =
-                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            let (Some(pid), Some(ppid), Some(pgid), Some(state), Some(tty), Some(etime)) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
+            // One that has ended and only waits to be collected runs nothing.
+            if state.starts_with('Z') {
+                continue;
+            }
             let (Ok(pid), Ok(parent), Ok(pgid)) = (pid.parse(), ppid.parse(), pgid.parse()) else {
                 continue;
             };
@@ -506,8 +510,10 @@ mod macos {
         #[test]
         fn parses_macos_ps_and_lsof_output() {
             let ps = super::parse_ps(
-                "  101    1  101 ??       1-02:03:04 /usr/local/bin/node\n  102  101  101 ttys003    05:06 vite server\n",
+                "  101    1  101 Ss   ??       1-02:03:04 /usr/local/bin/node\n  102  101  101 S+   ttys003    05:06 vite \
+                 server\n  103  101  101 Z    ??         00:01 (node)\n",
             );
+            assert!(!ps.contains_key(&103), "one that has ended is listed");
             assert_eq!(ps[&101].parent, 1);
             assert_eq!(ps[&102].parent, 101);
             assert_eq!(ps[&102].name, "vite server");

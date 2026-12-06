@@ -7,7 +7,8 @@
 //! - The browser is the leader of a process group of its own, so that a stop
 //!   reaches everything it started. When the thread that started it ends
 //!   (this process going away, in any manner), Linux sends the browser
-//!   `SIGKILL` (`PR_SET_PDEATHSIG`); its helpers (zygote, renderers, GPU)
+//!   `SIGKILL` (`PR_SET_PDEATHSIG`; on macOS a watch does, `EndWatch`); its
+//!   helpers (zygote, renderers, GPU)
 //!   end by themselves when the browser's end of their channels closes, and
 //!   the browser also stops when the control pipe ends.
 //! - Standard output and error go to a file in the profile folder, so that
@@ -52,6 +53,48 @@ pub struct Process {
     seen: Mutex<Vec<(u32, u64)>>,
     /// The browser's log, for what Octet has to say there.
     log: PathBuf,
+    /// macOS: what ends the browser when this process ends ([`EndWatch`]).
+    #[cfg(target_os = "macos")]
+    watch: Mutex<Option<EndWatch>>,
+}
+
+/// macOS has nothing like `PR_SET_PDEATHSIG`. A small shell of the system's
+/// waits there for the end of a pipe that only this process holds the other
+/// end of, and then ends the browser's whole group: however this process
+/// ends, the pipe ends with it. Dropped (the browser was ended here), the
+/// watch is taken back and ends nothing.
+#[cfg(target_os = "macos")]
+struct EndWatch {
+    watcher: Child,
+    _held: File,
+}
+
+#[cfg(target_os = "macos")]
+impl EndWatch {
+    fn of_group(group: u32) -> Option<EndWatch> {
+        // (Both ends close with this process, and in every program it starts.)
+        let (reads, held) = pipe().ok()?;
+        // SAFETY: the descriptors were made above and are owned from here on.
+        let (reads, held) = unsafe { (File::from_raw_fd(reads), File::from_raw_fd(held)) };
+        // (A group of its own: what ends this process's group leaves it.)
+        let watcher = Command::new("/bin/sh")
+            .args(["-c", "read _; kill -KILL \"-$1\"", "octet-end-watch", &group.to_string()])
+            .stdin(Stdio::from(reads))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        Some(EndWatch { watcher, _held: held })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for EndWatch {
+    fn drop(&mut self) {
+        let _ = self.watcher.kill();
+        let _ = self.watcher.wait();
+    }
 }
 
 pub struct Ends {
@@ -176,6 +219,8 @@ pub fn start(
         temp,
         seen: Mutex::new(Vec::new()),
         log: log.to_path_buf(),
+        #[cfg(target_os = "macos")]
+        watch: Mutex::new(EndWatch::of_group(pid)),
     };
     Ok((process, ends))
 }
@@ -196,6 +241,10 @@ impl Process {
     /// [`super::KILL_WAIT`]) until none of it is left: a process told to
     /// end goes a moment later, not at once.
     pub fn kill(&self) {
+        // (It is ended here: the watch has nothing left to do, and must
+        // not end a later group of the same number.)
+        #[cfg(target_os = "macos")]
+        drop(self.watch.lock().unwrap().take());
         // What runs now is known (its helpers that left its group too).
         self.ids();
         // SAFETY: the group the browser leads; a group that is gone is harmless.

@@ -282,6 +282,59 @@ pub fn end_with_this_process(child: &std::process::Child) -> bool {
     }
 }
 
+/// A watch that ends a started program when this process ends, however it
+/// ends. macOS has nothing of its own for that (Linux has
+/// `PR_SET_PDEATHSIG`, Windows its job objects): a small shell of the
+/// system's waits for the end of a pipe that only this process holds the
+/// other end of, and then ends the program. Dropped, the watch is taken
+/// back and ends nothing.
+#[cfg(target_os = "macos")]
+pub struct EndWatch {
+    watcher: std::process::Child,
+    _held: std::fs::File,
+}
+
+/// Have `pid` ended when this process ends. `None` when the watch could not
+/// be set up.
+#[cfg(target_os = "macos")]
+pub fn end_watch(pid: u32) -> Option<EndWatch> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+
+    let mut ends: [libc::c_int; 2] = [0; 2];
+    // SAFETY: an array of two descriptors for the call to fill; each is
+    // owned by the file made of it right away.
+    let (reads, held) = unsafe {
+        if libc::pipe(ends.as_mut_ptr()) != 0 {
+            return None;
+        }
+        (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1]))
+    };
+    // No program started here may hold the writing end: the pipe must end
+    // with this process alone.
+    // SAFETY: a flag set on a descriptor owned here.
+    if unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return None;
+    }
+    // (A group of its own: what ends this process's group leaves it.)
+    let watcher = Command::new("/bin/sh")
+        .args(["-c", "read _; kill -KILL \"$1\"", "octet-end-watch", &pid.to_string()])
+        .stdin(Stdio::from(reads))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    Some(EndWatch { watcher, _held: held })
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for EndWatch {
+    fn drop(&mut self) {
+        let _ = self.watcher.kill();
+        let _ = self.watcher.wait();
+    }
+}
 /// Start `command` so that [`stop_tree`] can stop it together with what it
 /// starts: on unix in a process group of its own (Windows finds a
 /// program's children by itself). Also: no console window on Windows.
