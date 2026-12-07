@@ -608,7 +608,7 @@ async fn the_commands_work_on_another_machine_with_on() {
         (&["connect", "leave"], "connect"),
         (&["machines"], "machines"),
         (&["engine", "stop"], "engine"),
-        (&["update", "--check"], "update"),
+        (&["update", "--clear-token"], "update"),
         (&["uninstall", "--yes"], "uninstall"),
         (&["version"], "version"),
     ] {
