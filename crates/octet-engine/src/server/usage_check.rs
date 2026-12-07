@@ -305,7 +305,7 @@ mod tests {
         .unwrap();
         engine.threads.insert("th".into(), thread);
         let (tx, rx) = mpsc::unbounded_channel();
-        engine.uis.insert(1, Ui { tx, subscriptions: HashSet::new() });
+        engine.uis.insert(1, Ui { tx, subscriptions: HashSet::new(), background: false });
         (engine, rx)
     }
 

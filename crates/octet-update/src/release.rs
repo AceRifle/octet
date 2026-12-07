@@ -141,9 +141,20 @@ impl Source {
     /// side. Returns the installed program. Where the desktop app is
     /// installed, the app is brought up to date along with it.
     pub fn download_and_install(&self, paths: &Paths, release: &Release) -> Result<PathBuf> {
+        self.download_and_install_with_key(paths, release, &public_key())
+    }
+
+    /// As [`Source::download_and_install`], verifying signatures against
+    /// `public_key`.
+    pub fn download_and_install_with_key(
+        &self,
+        paths: &Paths,
+        release: &Release,
+        public_key: &str,
+    ) -> Result<PathBuf> {
         let has_desktop = release.assets.iter().any(|asset| asset.name == DESKTOP_ASSET);
         if install::desktop_installed(paths) && has_desktop {
-            return self.download_and_run_setup(paths, release).context("update not installed");
+            return self.download_and_run_setup(paths, release, public_key).context("update not installed");
         }
         let name = asset_name(TARGET);
         let find = |wanted: &str| {
@@ -159,14 +170,7 @@ impl Source {
         let staging = paths.versions_dir().join(format!("download-{}", octet_core::new_id()));
         std::fs::create_dir_all(paths.versions_dir())?;
         let result = self.download(binary, &staging).and_then(|_| {
-            install::install_verified(
-                paths,
-                release.version(),
-                &staging,
-                &signature,
-                RELEASE_PUBLIC_KEY,
-                TARGET,
-            )
+            install::install_verified(paths, release.version(), &staging, &signature, public_key, TARGET)
         });
         let _ = std::fs::remove_file(&staging);
         result.context("update not installed")
@@ -174,7 +178,7 @@ impl Source {
 
     /// The desktop app's file installs everything itself (the app and the
     /// `octet` program inside it): download it, check its signature, run it.
-    fn download_and_run_setup(&self, paths: &Paths, release: &Release) -> Result<PathBuf> {
+    fn download_and_run_setup(&self, paths: &Paths, release: &Release, public_key: &str) -> Result<PathBuf> {
         let find = |wanted: &str| {
             release
                 .assets
@@ -195,7 +199,7 @@ impl Source {
             is_tar_gz.then(|| paths.versions_dir().join(format!("setup-{}", octet_core::new_id())));
         let result = self.download(setup, &staging).and_then(|_| {
             crate::sign::verify_release_file(
-                RELEASE_PUBLIC_KEY,
+                public_key,
                 &staging,
                 release.version(),
                 DESKTOP_TARGET,
@@ -223,6 +227,19 @@ impl Source {
         result?;
         Ok(paths.version_dir(release.version()).join(octet_core::proc::binary_name()))
     }
+}
+
+/// The key release files are checked against. Fixed in a released Octet;
+/// only a debug build may be told to trust another key (for automated tests).
+pub fn public_key() -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(key) = std::env::var("OCTET_UPDATE_PUBLIC_KEY") {
+            if !key.trim().is_empty() {
+                return key;
+            }
+        }
+    }
+    RELEASE_PUBLIC_KEY.to_string()
 }
 
 /// Run a desktop app file that has been checked, telling it to install
@@ -268,6 +285,14 @@ pub fn known_update(paths: &Paths) -> Option<String> {
     load_check(paths).latest.filter(|latest| is_newer(latest, octet_core::version()))
 }
 
+/// Record the outcome of an update check in `update-check.json`.
+pub fn save_check(paths: &Paths, latest: &str) {
+    let fresh = CheckState { checked_at: Some(Utc::now()), latest: Some(latest.to_string()) };
+    if let Ok(bytes) = serde_json::to_vec(&fresh) {
+        let _ = std::fs::write(check_file(paths), bytes);
+    }
+}
+
 /// Ask GitHub at most every few hours; otherwise answer from the last check.
 /// Never fails loudly: an update check must not get in the way of work.
 pub fn check_if_due(paths: &Paths, source: &Source) -> Option<String> {
@@ -278,12 +303,86 @@ pub fn check_if_due(paths: &Paths, source: &Source) -> Option<String> {
         .unwrap_or(true);
     if due {
         if let Ok(release) = source.latest() {
-            let fresh =
-                CheckState { checked_at: Some(Utc::now()), latest: Some(release.version().to_string()) };
-            if let Ok(bytes) = serde_json::to_vec(&fresh) {
-                let _ = std::fs::write(check_file(paths), bytes);
-            }
+            save_check(paths, release.version());
         }
     }
     known_update(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sign;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn serve_files(files: Vec<(String, Vec<u8>)>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let body = files.iter().find(|(p, _)| p == path).map(|(_, b)| b.as_slice());
+                match body {
+                    Some(bytes) => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(bytes);
+                    }
+                    None => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn downloads_verifies_and_refuses_bad_signature_against_stand_in() {
+        let root = std::env::temp_dir().join(format!("octet-rel-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = Paths::at(root.clone());
+        let (secret, public) = sign::generate_keypair();
+        let (_, other_public) = sign::generate_keypair();
+
+        let payload = b"new-octet-binary".to_vec();
+        let tmp = root.join("payload");
+        std::fs::write(&tmp, &payload).unwrap();
+        let sig = sign::sign_release_file(&secret, &tmp, "9.9.9", TARGET).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let name = asset_name(TARGET);
+        let (base, _server) = serve_files(vec![
+            (format!("/files/{name}"), payload.clone()),
+            (format!("/files/{name}.sig"), sig.into_bytes()),
+        ]);
+        let release = Release {
+            tag_name: "v9.9.9".into(),
+            body: None,
+            assets: vec![
+                Asset { name: name.clone(), url: format!("{base}/files/{name}") },
+                Asset { name: format!("{name}.sig"), url: format!("{base}/files/{name}.sig") },
+            ],
+        };
+        let source = Source { repo: "octet/test".into(), api: base, token: None };
+
+        // Wrong key is refused and nothing is installed.
+        assert!(source.download_and_install_with_key(&paths, &release, &other_public).is_err());
+        assert_eq!(octet_core::proc::current_version(&paths), None);
+
+        // Matching key verifies and installs side-by-side.
+        let installed = source.download_and_install_with_key(&paths, &release, &public).unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
+        assert_eq!(octet_core::proc::current_version(&paths).as_deref(), Some("9.9.9"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

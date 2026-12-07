@@ -119,16 +119,16 @@ pub fn binary_name() -> &'static str {
 /// that is marked current, or this very program when Octet was not installed
 /// through its installer (for example when run from a build folder).
 pub fn current_binary(paths: &Paths) -> PathBuf {
-    // Tests drive Octet's library code from a test program, which is not
-    // itself `octet`; they say where the real one is.
-    if let Some(path) = std::env::var_os("OCTET_BIN").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
-    }
     if let Some(version) = current_version(paths) {
         let candidate = paths.version_dir(&version).join(binary_name());
         if candidate.is_file() {
             return candidate;
         }
+    }
+    // Tests drive Octet's library code from a test program, which is not
+    // itself `octet`; they say where the real one is.
+    if let Some(path) = std::env::var_os("OCTET_BIN").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
     }
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(binary_name()));
     // The desktop app is a different program: it uses the `octet` beside it.

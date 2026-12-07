@@ -776,6 +776,8 @@ impl App {
             // The programs' versions are shown by `octet account list` and
             // in the app, and updated from the app.
             Notification::ProviderVersion(_) | Notification::ProviderUpdate(_) => {}
+            // Octet's own self-update status is shown in the app's Settings.
+            Notification::OctetUpdate(_) => {}
             // A thread's browser is watched in the app; a terminal cannot
             // show its pages.
             Notification::BrowserFrame { .. }

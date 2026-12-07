@@ -228,6 +228,7 @@ async fn connect(addr: &str, info: &TerminalInfo) -> std::io::Result<Link> {
             protocol: octet_core::PROTOCOL,
             thread: Some(info.thread.clone()),
             terminal: Some(info.clone()),
+            background: false,
         })
         .await?;
     let welcome = tokio::time::timeout(Duration::from_secs(5), conn.reader.read::<Welcome>()).await;

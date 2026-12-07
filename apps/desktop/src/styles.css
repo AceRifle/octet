@@ -10308,6 +10308,24 @@ button.detail-head:hover {
 .program-there .update-panel {
   margin: 0 0 8px;
 }
+/* Settings → Updates ("Other computers") and inline Octet version in Settings → Connect. */
+.updates-others-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.updates-others-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.octet-there {
+  margin: 4px 0 0;
+}
 
 /* ───────────── GitHub accounts and a project's repository ───────────── */
 

@@ -15,6 +15,13 @@ import { KEEPS_ABOUT, KEEPS_MEMORY, KEEPS_TITLE } from "./keepsmemory";
 import { LIBRARY_EDIT } from "./libraryedit";
 import { STAY_CONNECTED, STAY_CONNECTED_ABOUT } from "./phone";
 import { PROVIDER_UPDATES, PROVIDER_UPDATES_ABOUT, PROVIDER_UPDATES_TITLE } from "./providerupdates";
+import {
+  AUTO_UPDATE_ABOUT,
+  AUTO_UPDATE_TITLE,
+  OTHER_COMPUTERS_ABOUT,
+  OTHER_COMPUTERS_TITLE,
+  SELF_UPDATE,
+} from "./selfupdate";
 import { ENTER_STEERS_ABOUT, ENTER_STEERS_TITLE } from "./queue";
 import { ADD_SECRET, SECRETS, SECTION_ABOUT as SECRETS_ABOUT, SECTION_TITLE as SECRETS_TITLE } from "./secrets";
 import type { SettingsTab } from "./store";
@@ -263,6 +270,18 @@ export const UPDATES = table("updates", {
     title: "Octet",
     about: "Octet looks for a new version by itself every few hours.",
     words: "version update check install",
+  },
+  autoUpdate: {
+    title: AUTO_UPDATE_TITLE,
+    about: AUTO_UPDATE_ABOUT,
+    needs: SELF_UPDATE,
+    words: "automatic background self update",
+  },
+  otherComputers: {
+    title: OTHER_COMPUTERS_TITLE,
+    about: OTHER_COMPUTERS_ABOUT,
+    heading: true,
+    words: "connect server remote update all devices",
   },
   removeOctet: { title: "Remove Octet", about: "", heading: true },
   remove: {

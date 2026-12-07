@@ -67,6 +67,7 @@ mod rewind;
 mod route;
 mod secret_use;
 mod secrets;
+mod self_update;
 mod shared;
 mod shared_secrets;
 mod sign_in;
@@ -105,6 +106,7 @@ enum Msg {
     UiConnected {
         conn: u64,
         tx: Tx,
+        background: bool,
     },
     UiLine {
         conn: u64,
@@ -177,11 +179,47 @@ struct Reply {
 /// Run the engine until it is told to stop. Returns straight away when
 /// another engine already serves this home directory.
 pub async fn serve(paths: Paths) -> Result<()> {
+    serve_inner(paths, false, false).await
+}
+
+/// Run the engine as the system's service does (`octet __engine --stay`,
+/// see `stayon`): while another engine is serving this home directory, one
+/// that a window started, wait quietly until it has gone, then serve.
+pub async fn serve_staying(paths: Paths) -> Result<()> {
     paths.ensure()?;
-    let mut listener = match Listener::bind(&paths.socket()) {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
-        Err(err) => return Err(err.into()),
+    loop {
+        match octet_core::ipc::connect(&paths.socket()).await {
+            // Nothing is listening: this is the engine now. (Should another
+            // one get there first after all, `serve_inner` leaves at once and
+            // the system starts this again.)
+            Err(err) if octet_core::ipc::is_absent(&err) => return serve_inner(paths, true, false).await,
+            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+}
+
+/// Start the engine after an in-place self-update handover (`octet __engine
+/// --wait`): wait briefly for the previous engine to release its local pipe
+/// or socket, then serve normally.
+pub async fn serve_waiting(paths: Paths) -> Result<()> {
+    serve_inner(paths, false, true).await
+}
+
+async fn serve_inner(paths: Paths, managed_by_service: bool, wait_for_handoff: bool) -> Result<()> {
+    paths.ensure()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut listener = loop {
+        match Listener::bind(&paths.socket()) {
+            Ok(listener) => break listener,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && wait_for_handoff => {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut engine = Engine::load(paths, tx.clone())?;
@@ -189,7 +227,7 @@ pub async fn serve(paths: Paths) -> Result<()> {
     // Sign-ins kept for a project no thread is of any more go.
     engine.browser_kept_sweep();
 
-    tokio::spawn(async move {
+    let accept_task = tokio::spawn(async move {
         let mut next_conn = 0u64;
         loop {
             match listener.accept().await {
@@ -224,25 +262,23 @@ pub async fn serve(paths: Paths) -> Result<()> {
     // No pack is left half made.
     engine.packs_stop().await;
     // Let the last answers reach their windows before the process ends.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    eprintln!("[{}] engine stopped", Utc::now());
-    Ok(())
-}
-
-/// Run the engine as the system's service does (`octet __engine --stay`,
-/// see `stayon`): while another engine is serving this home directory, one
-/// that a window started, wait quietly until it has gone, then serve.
-pub async fn serve_staying(paths: Paths) -> Result<()> {
-    paths.ensure()?;
-    loop {
-        match octet_core::ipc::connect(&paths.socket()).await {
-            // Nothing is listening: this is the engine now. (Should another
-            // one get there first after all, `serve` leaves at once and the
-            // system starts this again.)
-            Err(err) if octet_core::ipc::is_absent(&err) => return serve(paths).await,
-            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    accept_task.abort();
+    let _ = accept_task.await;
+    let restart = engine.restart_for_update;
+    let paths = engine.paths.clone();
+    drop(engine);
+    if restart && !managed_by_service {
+        let exe = proc::current_binary(&paths);
+        let log = paths.logs_dir().join("engine.log");
+        let home = paths.root().to_string_lossy().into_owned();
+        if let Err(err) = proc::spawn_detached(&exe, &["__engine", "--wait"], &[("OCTET_HOME", &home)], &log)
+        {
+            eprintln!("[{}] could not start updated engine ({}): {err}", Utc::now(), exe.display());
         }
     }
+    eprintln!("[{}] engine stopped", Utc::now());
+    Ok(())
 }
 
 async fn serve_connection(conn: Conn, id: u64, engine: mpsc::UnboundedSender<Msg>) {
@@ -273,7 +309,7 @@ async fn serve_connection(conn: Conn, id: u64, engine: mpsc::UnboundedSender<Msg
 
     match hello.role {
         Role::Ui => {
-            let _ = engine.send(Msg::UiConnected { conn: id, tx });
+            let _ = engine.send(Msg::UiConnected { conn: id, tx, background: hello.background });
             while let Ok(Some(line)) = reader.line().await {
                 if engine.send(Msg::UiLine { conn: id, line }).is_err() {
                     return;
@@ -346,6 +382,7 @@ async fn serve_connection(conn: Conn, id: u64, engine: mpsc::UnboundedSender<Msg
 struct Ui {
     tx: Tx,
     subscriptions: HashSet<String>,
+    background: bool,
 }
 
 enum Phase {
@@ -514,6 +551,8 @@ struct Engine {
     updates: provider_updates::ProviderUpdates,
     /// Accounts' limits being read without a thread, in memory only.
     usage_checks: usage_check::UsageChecks,
+    /// Octet's own self-update state and automatic background checks.
+    self_update: self_update::SelfUpdate,
     /// Total tracked spend per account in USD from finished turns, cached in
     /// memory so account views never query SQLite on the loop.
     account_costs: HashMap<String, f64>,
@@ -523,6 +562,9 @@ struct Engine {
     last_busy: Instant,
     idle_timeout: Duration,
     stopping: bool,
+    /// Set when this engine is stopping itself to hand over to a newly
+    /// installed Octet version.
+    restart_for_update: bool,
     /// Set when everything is being stopped (`Request::Quit`): the moment
     /// by which the engine leaves whether or not the workers have.
     quitting: Option<Instant>,
@@ -621,6 +663,7 @@ impl Engine {
         // A join of a Codex account that was stopped half-way is finished
         // (or undone) before any Codex starts (a few small files).
         let codex_shared = codex_shared::CodexShared::load(&paths, &accounts);
+        let self_update = self_update::SelfUpdate::load(&paths);
         let mut engine = Self {
             paths,
             store,
@@ -673,6 +716,7 @@ impl Engine {
             questions: questions::Questions::default(),
             updates: provider_updates::ProviderUpdates::default(),
             usage_checks: usage_check::UsageChecks::default(),
+            self_update,
             account_costs,
             started: Instant::now(),
             reconciled: false,
@@ -680,6 +724,7 @@ impl Engine {
             last_busy: Instant::now(),
             idle_timeout: Duration::from_secs(idle_secs.max(1)),
             stopping: false,
+            restart_for_update: false,
             quitting: None,
         };
         for provider in engine.connected_providers() {
@@ -697,8 +742,8 @@ impl Engine {
 
     fn handle(&mut self, message: Msg) {
         match message {
-            Msg::UiConnected { conn, tx } => {
-                self.uis.insert(conn, Ui { tx, subscriptions: HashSet::new() });
+            Msg::UiConnected { conn, tx, background } => {
+                self.uis.insert(conn, Ui { tx, subscriptions: HashSet::new(), background });
             }
             Msg::UiLine { conn, line } => self.on_ui_line(conn, &line),
             Msg::UiGone { conn } => {
@@ -852,6 +897,7 @@ impl Engine {
         // whether each program can be updated changes as threads work.
         self.settle_updates();
         self.tell_provider_versions();
+        self.check_self_update(now);
 
         // The computer stays awake for as long as any thread is working.
         let working = self.threads.values().any(|thread| thread.meta.status.is_busy());
@@ -871,6 +917,7 @@ impl Engine {
             || !self.clones.is_empty()
             || self.packs_under_way()
             || self.updates_under_way()
+            || self.self_update.under_way()
             || self.deletions_under_way()
             || self.settings.stay_on
         {
@@ -1041,6 +1088,8 @@ impl Engine {
             Request::AccountRemove { account } => self.account_remove(reply, &account).map(|()| None),
             Request::UsageCheck { account } => self.usage_check(reply, account),
             Request::ProviderInstall { provider } => self.provider_install(reply, &provider),
+            Request::OctetUpdateCheck { now } => self.octet_update_check(reply, now),
+            Request::OctetUpdate {} => self.octet_update(reply),
             Request::Folders { path } => self.folders(reply, path),
             Request::ProjectOrigin { cwd } => self.project_origin(reply, cwd),
             Request::ProjectTake { id, index, last, data, about, into } => {
@@ -1753,7 +1802,10 @@ impl Engine {
             | Request::SecretAskOnce { .. }
             // The questions with choices (see `questions`).
             | Request::AskTool { .. }
-            | Request::Answer { .. } => bail!("Octet cannot answer that straight away."),
+            | Request::Answer { .. }
+            // Octet's own self-update (see `self_update`).
+            | Request::OctetUpdateCheck { .. }
+            | Request::OctetUpdate {} => bail!("Octet cannot answer that straight away."),
         }
     }
 

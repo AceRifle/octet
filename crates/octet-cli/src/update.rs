@@ -30,11 +30,23 @@ pub struct UpdateArgs {
     /// File holding the signature for `--from-file`.
     #[arg(long, hide = true)]
     signature: Option<PathBuf>,
+    /// Version to install with `--from-file`.
     #[arg(long, hide = true)]
     as_version: Option<String>,
 }
 
+impl UpdateArgs {
+    /// Options that read or write files/tokens on this computer itself cannot
+    /// be sent to another computer through `--on`.
+    pub fn is_local_only(&self) -> bool {
+        self.set_token || self.clear_token || self.from_file.is_some()
+    }
+}
+
 pub async fn run(paths: &Paths, args: UpdateArgs) -> Result<()> {
+    if let Some(name) = crate::reach::machine() {
+        return run_remote(paths, &name, args.check).await;
+    }
     if args.clear_token {
         secrets::clear_update_token(paths)?;
         println!("Access token forgotten.");
@@ -107,18 +119,45 @@ fn from_github(paths: &Paths, check_only: bool) -> Result<Option<String>> {
 /// only a test build may be told to trust another key. (Also what the keeper
 /// of the phone app checks with: `phone_app.rs`.)
 pub(crate) fn public_key() -> String {
-    if cfg!(debug_assertions) {
-        if let Ok(key) = std::env::var("OCTET_UPDATE_PUBLIC_KEY") {
-            return key;
-        }
-    }
-    octet_update::RELEASE_PUBLIC_KEY.to_string()
+    octet_update::release::public_key()
 }
 
-/// Restart the coordinator on the new version. Threads are not touched.
+/// Restart the coordinator (and Connect's hub, if running) on the new version.
+/// Threads are not touched.
 pub(crate) async fn finish(paths: &Paths) -> Result<()> {
     if octet_engine::stop_engine(paths, true).await? {
         octet_engine::client::start_engine(paths)?;
+    }
+    let _ = crate::connect::restart_if_running(paths).await;
+    Ok(())
+}
+
+/// Check for or install an Octet update on another computer reached via `--on`.
+async fn run_remote(paths: &Paths, name: &str, check_only: bool) -> Result<()> {
+    let (client, _) = crate::reach::connect(paths).await?;
+    if !client.can("self_update") {
+        bail!(
+            "Octet on {name} (version {}) is too old to update from here. \
+             Run `octet update` on {name} once; after that it can update from here and on its own.",
+            client.engine_version()
+        );
+    }
+    if check_only {
+        let status = client.octet_update_check(true).await?;
+        match status.available {
+            Some(newer) => println!(
+                "Update available on {name}: {} → {newer}. Install it with: octet --on {name} update",
+                status.current
+            ),
+            None => println!("Octet on {name} is up to date (version {}).", status.current),
+        }
+        return Ok(());
+    }
+    println!("Updating Octet on {name}…");
+    let status = client.octet_update().await?;
+    match status.installed {
+        Some(ver) => println!("Octet {ver} is installed on {name} and restarting. Running threads carry on."),
+        None => println!("Octet on {name} is already up to date (version {}).", status.current),
     }
     Ok(())
 }

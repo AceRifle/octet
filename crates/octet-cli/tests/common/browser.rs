@@ -265,6 +265,7 @@ impl PretendHelper {
             protocol: octet_core::PROTOCOL,
             thread: None,
             terminal: None,
+            background: false,
         };
         writer.write(&hello).await.unwrap();
         let welcome = tokio::time::timeout(PATIENCE, reader.read::<Welcome>()).await;
@@ -344,6 +345,7 @@ impl Window {
             protocol: octet_core::PROTOCOL,
             thread: None,
             terminal: None,
+            background: false,
         };
         writer.write(&hello).await.unwrap();
         let welcome = tokio::time::timeout(PATIENCE, reader.read::<Welcome>()).await;

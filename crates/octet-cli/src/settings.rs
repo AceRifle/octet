@@ -124,7 +124,7 @@ fn print_profile(profile: &Profile, accounts: &[Account]) {
 // ───────────────────────── switches ─────────────────────────
 
 /// The switches, by the name used on the command line.
-pub const SWITCHES: [(&str, &str); 13] = [
+pub const SWITCHES: [(&str, &str); 14] = [
     ("failover", "When an account runs out, carry on with the next account of the same provider"),
     ("notifications", "Tell me when a thread finishes, needs an answer or runs out of usage"),
     ("keep-awake", "Keep the computer from sleeping while threads are working"),
@@ -158,6 +158,7 @@ pub const SWITCHES: [(&str, &str); 13] = [
          that joined stay joined)",
     ),
     ("provider-updates", "Octet looks for new versions of the AI programs you use"),
+    ("auto-update", "Octet checks for signed updates to itself and keeps itself up to date in the background"),
 ];
 
 pub fn switch<'a>(settings: &'a mut Settings, key: &str) -> Option<&'a mut bool> {
@@ -175,6 +176,7 @@ pub fn switch<'a>(settings: &'a mut Settings, key: &str) -> Option<&'a mut bool>
         "claude-keeps-memory" => Some(&mut settings.claude_keeps_memory),
         "codex-shared" => Some(&mut settings.codex_shared),
         "provider-updates" => Some(&mut settings.provider_updates),
+        "auto-update" => Some(&mut settings.auto_update),
         _ => None,
     }
 }

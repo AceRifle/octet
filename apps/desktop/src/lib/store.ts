@@ -225,6 +225,7 @@ import type {
   McpServerInfo,
   Notification,
   OctetEvent,
+  OctetUpdateStatus,
   Origin,
   PermissionMode,
   Profile,
@@ -251,6 +252,7 @@ import type {
   Waiting,
 } from "./types";
 import { askAgainNow, lots, PULL_REQUESTS, threadsOn, withThreadGit } from "./pullrequests";
+import { machineUpdateView, newestKnownVersion, SELF_UPDATE } from "./selfupdate";
 import {
   inOrder,
   noticeDue,
@@ -322,6 +324,8 @@ export interface Toast {
 export interface UpdateState {
   /** A newer version that can be installed. */
   available: string | null;
+  /** Desktop: a newer version already installed on disk, waiting for Restart. */
+  installed?: string | null;
   /**
    * On a phone also: `fetching` (it comes from Connect, `progress` says how
    * far), `asked` (handed to Android's installer, which asks the person) and
@@ -604,6 +608,11 @@ export interface State {
   accountsAt: { provider: string; n: number } | null;
   /** Remembered local-to-remote project folder links, keyed by remote machine id (`normalizeLocalPath(localDir) -> remoteDir`). */
   remoteProjectLinks: Readonly<Record<string, RemoteProjectLinks>>;
+  /**
+   * Octet's own self-update status per computer (capability `self_update`),
+   * keyed by `""` (this computer / stand-in) or Connect machine id.
+   */
+  selfUpdates: Readonly<Record<string, OctetUpdateStatus>>;
 }
 
 /** What the main part of the window shows. */
@@ -702,6 +711,7 @@ let state: State = {
   unread: {},
   update: {
     available: null,
+    installed: null,
     phase: "idle",
     progress: null,
     problem: null,
@@ -771,6 +781,7 @@ let state: State = {
   installAsk: null,
   accountsAt: null,
   remoteProjectLinks: {},
+  selfUpdates: {},
 };
 
 const listeners = new Set<() => void>();
@@ -1199,6 +1210,7 @@ function refresh(): Promise<void> {
       void loadTerminals();
       void loadElsewhere(null);
       void loadProviderVersions(false);
+      void loadSelfUpdate(null, false);
       // The projects it keeps: asking is also what has the engine tell this window of their changes.
       void loadProjects(null);
       // Catch up on what the followed threads did meanwhile.
@@ -1364,6 +1376,7 @@ function takeIn(): void {
   let providerVersions = state.providerVersions;
   let providerUpdates = state.providerUpdates;
   let programsThere = state.programsThere;
+  let selfUpdates = state.selfUpdates;
   let projectLists = state.projectLists;
   let projectWork = state.projectWork;
   /**
@@ -1559,6 +1572,12 @@ function takeIn(): void {
       }
       if (onPhone() && !can(state, PROVIDER_INSTALL)) continue;
       providerUpdates = { ...providerUpdates, [provider]: withProgress(providerUpdates[provider], note.provider_update) };
+    } else if ("octet_update" in note) {
+      const key = machine ?? "";
+      selfUpdates = { ...selfUpdates, [key]: note.octet_update };
+      if (machine === null && !onPhone()) {
+        patch.update = syncLocalUpdate(patch.update ?? state.update, note.octet_update, false);
+      }
     } else if ("alert" in note) {
       const looking = note.alert.thread !== null && note.alert.thread === state.selected && !document.hidden;
       // One from another computer says which.
@@ -1588,6 +1607,7 @@ function takeIn(): void {
     providerVersions,
     providerUpdates,
     programsThere,
+    selfUpdates,
     projectLists,
     projectWork,
   });
@@ -6018,7 +6038,15 @@ function adoptConnect(info: ConnectInfo, all = false): void {
     asking.delete(machine);
     draftsTouched.delete(machine);
   }
-  if (left.length > 0) patch = { ...patch, ...forgotten(gone), threads, home };
+  if (left.length > 0) {
+    patch = {
+      ...patch,
+      ...forgotten(gone),
+      threads,
+      home,
+      selfUpdates: without(state.selfUpdates, left),
+    };
+  }
   if (state.runsOn !== null && left.includes(state.runsOn)) patch.runsOn = null;
   set(patch);
   if (left.length > 0) askingSaid();
@@ -6351,6 +6379,8 @@ async function machineUp(machine: string): Promise<void> {
     if (!copy) void loadElsewhere(machine);
     // Its projects (asking is also what has it tell this window of their changes).
     if (!copy) void loadProjects(machine);
+    // Its Octet self-update status (refreshes cleanly after a restart onto a new version too).
+    if (!copy) void loadSelfUpdate(machine, false);
     // Its threads' branches and pull requests (Connect's copy of it has none).
     void askPullRequests(machine, threadsOn(state.threads, state.home, machine), false);
     // Every event ends up in the conversation once: what is asked for starts
@@ -8019,9 +8049,166 @@ function stillChecking(): boolean {
   return state.update.phase === "checking";
 }
 
+function syncLocalUpdate(before: UpdateState, status: OctetUpdateStatus, explicitCheck: boolean): UpdateState {
+  const installed = status.installed ?? null;
+  const available = installed ?? status.available ?? null;
+  const phase: UpdateState["phase"] =
+    status.phase === "updating" || status.phase === "restarting"
+      ? "installing"
+      : status.phase === "checking"
+        ? "checking"
+        : "idle";
+  return {
+    ...before,
+    available,
+    installed,
+    phase,
+    problem: status.error ?? (explicitCheck ? null : before.problem),
+    checkedNow: explicitCheck || before.checkedNow,
+  };
+}
+
+/** Octet self-update status for a Connect machine (`here` reads `""`, others read `machine.id`). */
+export function selfUpdateOf(from: State, machine: Pick<MachineInfo, "id" | "here">): OctetUpdateStatus | undefined {
+  return from.selfUpdates[machine.here ? "" : machine.id];
+}
+
+/**
+ * Ask a computer's engine (`null`: this computer / phone stand-in; or a
+ * Connect machine id) for its Octet self-update status (`self_update`).
+ */
+export async function loadSelfUpdate(machine: string | null, now = false): Promise<OctetUpdateStatus | null> {
+  if (!can(state, SELF_UPDATE, machine)) return null;
+  const key = machine ?? "";
+  if (now) {
+    const prev = state.selfUpdates[key];
+    set({
+      selfUpdates: {
+        ...state.selfUpdates,
+        [key]: {
+          current: prev?.current ?? (machine === null ? (state.info?.version ?? "") : (state.machines[machine]?.version ?? "")),
+          available: prev?.available ?? null,
+          installed: prev?.installed ?? null,
+          phase: "checking",
+          error: null,
+          checked_at: prev?.checked_at ?? null,
+        },
+      },
+    });
+  }
+  try {
+    const response = await ask({ octet_update_check: now ? { now: true } : {} }, machine);
+    if (!has(response, "octet_update")) return null;
+    const status = response.octet_update;
+    const patch: Partial<State> = {
+      selfUpdates: { ...state.selfUpdates, [key]: status },
+    };
+    if (machine === null && !onPhone()) {
+      patch.update = syncLocalUpdate(state.update, status, now);
+    }
+    set(patch);
+    return status;
+  } catch (err) {
+    if (now) {
+      const prev = state.selfUpdates[key];
+      const msg = messageOf(err);
+      const next: OctetUpdateStatus = {
+        current: prev?.current ?? (machine === null ? (state.info?.version ?? "") : (state.machines[machine]?.version ?? "")),
+        available: prev?.available ?? null,
+        installed: prev?.installed ?? null,
+        phase: "idle",
+        error: msg,
+        checked_at: prev?.checked_at ?? null,
+      };
+      const patch: Partial<State> = { selfUpdates: { ...state.selfUpdates, [key]: next } };
+      if (machine === null && !onPhone()) {
+        patch.update = { ...state.update, phase: "idle", problem: msg, checkedNow: true };
+      }
+      set(patch);
+    } else if (machine === null && !onPhone() && state.update.phase === "checking") {
+      setUpdate({ phase: "idle" });
+    }
+    return null;
+  }
+}
+
+/**
+ * Ask a computer's engine (`null`: this computer / stand-in; or a Connect
+ * machine id) to download, verify, install and restart into the newest Octet.
+ */
+export async function updateMachineOctet(machine: string | null): Promise<void> {
+  if (!can(state, SELF_UPDATE, machine)) return;
+  const key = machine ?? "";
+  const prev = state.selfUpdates[key];
+  const alreadyInstalled = prev?.installed ?? null;
+  const optimistic: OctetUpdateStatus = {
+    current: prev?.current ?? (machine === null ? (state.info?.version ?? "") : (state.machines[machine]?.version ?? "")),
+    available: prev?.available ?? alreadyInstalled,
+    installed: alreadyInstalled,
+    phase: alreadyInstalled !== null ? "restarting" : "updating",
+    error: null,
+    checked_at: prev?.checked_at ?? null,
+  };
+  const patch: Partial<State> = { selfUpdates: { ...state.selfUpdates, [key]: optimistic } };
+  if (machine === null && !onPhone()) {
+    patch.update = { ...state.update, phase: "installing", problem: null };
+  }
+  set(patch);
+  try {
+    const response = await ask({ octet_update: {} }, machine);
+    if (has(response, "octet_update")) {
+      const status = response.octet_update;
+      const donePatch: Partial<State> = { selfUpdates: { ...state.selfUpdates, [key]: status } };
+      if (machine === null && !onPhone()) {
+        donePatch.update = syncLocalUpdate(state.update, status, false);
+      }
+      set(donePatch);
+    }
+  } catch (err) {
+    const msg = messageOf(err);
+    const failed: OctetUpdateStatus = {
+      ...optimistic,
+      phase: "idle",
+      error: msg,
+    };
+    const errPatch: Partial<State> = { selfUpdates: { ...state.selfUpdates, [key]: failed } };
+    if (machine === null && !onPhone()) {
+      errPatch.update = { ...state.update, phase: "idle", problem: msg };
+    }
+    set(errPatch);
+    toast("error", msg);
+  }
+}
+
+/** Check all reachable Connect computers (with `self_update`) for Octet updates. */
+export async function checkAllOtherOctetUpdates(now = true): Promise<void> {
+  const machines = state.connect?.machines ?? [];
+  const targets = machines.filter((m) => !m.here && can(state, SELF_UPDATE, m.id));
+  await Promise.all(targets.map((m) => loadSelfUpdate(m.id, now)));
+}
+
+/** Start Octet updates on every other Connect computer that has one ready and can be updated from here. */
+export async function updateAllOtherMachines(): Promise<void> {
+  const connect = state.connect;
+  if (connect === null || connect.rights === "look") return;
+  const newest = newestKnownVersion(state.info?.version, state.update.available, state.selfUpdates, connect.machines);
+  const targets = connect.machines.filter((m) => {
+    if (m.here) return false;
+    const view = machineUpdateView(m, state.machines[m.id], selfUpdateOf(state, m), connect.rights, newest);
+    return view.action === "update" || view.action === "restart";
+  });
+  await Promise.all(targets.map((m) => updateMachineOctet(m.id)));
+}
+
 /** `now`: the user asked, so ask GitHub right away and say what came of it. */
 export async function checkForUpdate(now: boolean): Promise<void> {
   api ??= await backend();
+  if (!onPhone() && can(state, SELF_UPDATE)) {
+    if (state.update.phase !== "idle") return;
+    setUpdate({ phase: "checking", problem: now ? null : state.update.problem });
+    await loadSelfUpdate(null, now);
+    return;
+  }
   if (state.update.phase !== "idle") return;
   setUpdate({ phase: "checking", problem: now ? null : state.update.problem });
   try {
@@ -8044,6 +8231,11 @@ export const PHONE_UPDATE_EVERY_MS = 3 * 60 * 60 * 1000;
 export async function installUpdate(): Promise<void> {
   api ??= await backend();
   if (onPhone()) return installOnPhone(api);
+  if (can(state, SELF_UPDATE)) {
+    if (state.update.phase === "installing") return;
+    await updateMachineOctet(null);
+    return;
+  }
   if (state.update.phase === "installing") return;
   setUpdate({ phase: "installing", problem: null });
   try {

@@ -203,7 +203,7 @@ struct Shared {
 
 /// Open a window connection to the engine: the `Hello` is said here, by
 /// the link, and by nobody else.
-async fn greet(socket: &str) -> std::io::Result<(ipc::Conn, Welcome)> {
+async fn greet(socket: &str, background: bool) -> std::io::Result<(ipc::Conn, Welcome)> {
     let mut conn = ipc::connect(socket).await?;
     conn.writer
         .write(&Hello {
@@ -212,6 +212,7 @@ async fn greet(socket: &str) -> std::io::Result<(ipc::Conn, Welcome)> {
             protocol: octet_core::PROTOCOL,
             thread: None,
             terminal: None,
+            background,
         })
         .await?;
     let no_answer = || std::io::Error::other("the engine did not answer");
@@ -279,7 +280,7 @@ async fn serve(
     let socket = paths.socket();
     let started = tokio::time::Instant::now();
     let (control, welcome) = loop {
-        match greet(&socket).await {
+        match greet(&socket, true).await {
             Ok(greeted) => break greeted,
             // Not there yet: a little later, for a minute at most.
             Err(_) if started.elapsed() < ENGINE_WAIT => {
@@ -553,7 +554,7 @@ impl OwnEngine {
     async fn ask(&mut self, req: Request) -> Result<Response, String> {
         const GONE: &str = "Octet on this computer did not answer";
         if self.conn.is_none() {
-            let (conn, _) = greet(&self.socket).await.map_err(|_| GONE.to_string())?;
+            let (conn, _) = greet(&self.socket, true).await.map_err(|_| GONE.to_string())?;
             let ipc::Conn { mut reader, writer } = conn;
             let (answered, answers) = mpsc::unbounded_channel();
             let poke = self.poke.clone();
@@ -646,7 +647,7 @@ async fn channel(incoming: Incoming, shared: Arc<Shared>) {
         incoming.refuse(&only_a_copy(&shared.machine));
         return;
     }
-    let (conn, welcome) = match greet(&shared.socket).await {
+    let (conn, welcome) = match greet(&shared.socket, false).await {
         Ok(greeted) => greeted,
         Err(err) => {
             log(format_args!("{who} could not be connected to the engine: {err}"));

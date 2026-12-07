@@ -92,10 +92,12 @@ function Banners() {
         update.dismissed !== update.available && (
           <div className="banner" role="status" {...drags}>
             <span className="banner-text">
-              Update available: version {update.available}. Installing it does not interrupt running threads.
+              {update.installed !== null && update.installed !== undefined
+                ? `Octet ${update.installed} is ready. Restart to switch over — your threads keep working.`
+                : `Update available: version ${update.available}. Installing it does not interrupt running threads.`}
             </span>
             <Button kind="primary" size="small" onClick={() => void installUpdate()}>
-              Install now
+              {update.installed !== null && update.installed !== undefined ? "Restart now" : "Install now"}
             </Button>
             <Button kind="quiet" size="small" onClick={dismissUpdate}>
               Later

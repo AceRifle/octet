@@ -311,6 +311,9 @@ impl Engine {
         if before.provider_updates != self.settings.provider_updates {
             self.provider_updates_switched();
         }
+        if !before.auto_update && self.settings.auto_update {
+            self.self_update.nudge_auto();
+        }
         // Some switches are the same on all the person's machines, and a
         // tool server that is (no longer) kept here changes what is shared.
         if before.local_mcp_servers != self.settings.local_mcp_servers {

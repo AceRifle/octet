@@ -21,6 +21,15 @@ import { KEEPS_TITLE, keepsMemoryOn } from "../lib/keepsmemory";
 import { CODEX_SHARED_TITLE, codexSharedOn, sharingText } from "../lib/codexshared";
 import { PROVIDER_UPDATES_TITLE, providerUpdatesOn } from "../lib/providerupdates";
 import {
+  AUTO_UPDATE_TITLE,
+  autoUpdateOn,
+  localUpdateSummary,
+  machineUpdateView,
+  newestKnownVersion,
+  PHONE_UPDATES_NOTE,
+  SELF_UPDATE,
+} from "../lib/selfupdate";
+import {
   folderName,
   isExhausted,
   joinPath,
@@ -42,6 +51,7 @@ import {
   can,
   changeSettings,
   changeStayConnected,
+  checkAllOtherOctetUpdates,
   checkForUpdate,
   chooseEnterSteers,
   getState,
@@ -50,6 +60,7 @@ import {
   loadCommands,
   loadHouseRules,
   loadProviderVersions,
+  loadSelfUpdate,
   loadSkills,
   loadStayConnected,
   NOTIFICATIONS_REFUSED,
@@ -65,6 +76,8 @@ import {
   signIn,
   standInOf,
   uninstallOctet,
+  updateAllOtherMachines,
+  updateMachineOctet,
   useSay,
   useStore,
   type SettingsTab,
@@ -1591,36 +1604,109 @@ function PhoneAbout() {
 function Updates() {
   const update = useStore((state) => state.update);
   const version = useStore((state) => state.info?.version ?? "");
+  const settings = useStore((state) => state.settings);
+  const canSelfUpdate = useStore((state) => can(state, SELF_UPDATE));
+  const selfUpdates = useStore((state) => state.selfUpdates);
+  const connect = useStore((state) => state.connect);
+  const machines = useStore((state) => state.machines);
+  const localStatus = selfUpdates[""];
+
+  useEffect(() => {
+    void loadSelfUpdate(null, false);
+    void checkAllOtherOctetUpdates(false);
+  }, []);
+
+  const local = localUpdateSummary(localStatus, update, UPDATES.version.about);
+  const otherMachines = (connect?.machines ?? []).filter((m) => !m.here);
+  const newest = newestKnownVersion(version, local.available, selfUpdates, connect?.machines ?? []);
+  const otherViews = otherMachines.map((machine) => ({
+    machine,
+    view: machineUpdateView(machine, machines[machine.id], selfUpdates[machine.id], connect?.rights ?? null, newest),
+  }));
+  const anyCheckable = otherViews.some(({ view }) => view.canCheck && view.phase === "idle");
+  const anyChecking = otherViews.some(({ view }) => view.phase === "checking");
+  const updatableCount = otherViews.filter(({ view }) => view.action === "update" || view.action === "restart").length;
+
   return (
     <section>
       <SectionTitle tab="updates" />
       <div className="card">
-        <Row
-          text={UPDATES.version}
-          title={`${UPDATES.version.title} ${version}`}
-          about={
-            update.phase === "installing"
-              ? "Installing the update. The window reopens by itself; your threads keep working."
-              : update.available !== null
-                ? `Version ${update.available} is available. Installing it does not interrupt running threads.`
-                : update.problem !== null
-                  ? update.problem
-                  : update.checkedNow
-                    ? "You have the newest version."
-                    : UPDATES.version.about
-          }
-        >
-          {update.available !== null ? (
-            <Button kind="primary" disabled={update.phase !== "idle"} onClick={() => void installUpdate()}>
-              {update.phase === "installing" ? "Installing…" : `Install ${update.available}`}
+        <Row text={UPDATES.version} title={`${UPDATES.version.title} ${version}`} about={local.summary}>
+          {local.available !== null ? (
+            <Button kind="primary" disabled={local.busy} onClick={() => void installUpdate()}>
+              {local.busy && <Spinner size={12} />}
+              {local.buttonLabel}
             </Button>
           ) : (
-            <Button icon="refresh" disabled={update.phase !== "idle"} onClick={() => void checkForUpdate(true)}>
-              {update.phase === "checking" ? "Checking…" : "Check now"}
+            <Button icon={local.busy ? undefined : "refresh"} disabled={local.busy} onClick={() => void checkForUpdate(true)}>
+              {local.busy && <Spinner size={12} />}
+              {local.buttonLabel}
             </Button>
           )}
         </Row>
+        {canSelfUpdate && settings !== null && (
+          <Row text={UPDATES.autoUpdate}>
+            <Switch
+              checked={autoUpdateOn(settings)}
+              onChange={(on) => void changeSettings({ auto_update: on })}
+              label={AUTO_UPDATE_TITLE}
+            />
+          </Row>
+        )}
       </div>
+
+      {otherMachines.length > 0 && (
+        <>
+          <div className="updates-others-head">
+            <SubHead text={UPDATES.otherComputers} className="" level={2} />
+            <div className="updates-others-actions">
+              {anyCheckable && (
+                <Button size="small" icon={anyChecking ? undefined : "refresh"} disabled={anyChecking} onClick={() => void checkAllOtherOctetUpdates(true)}>
+                  {anyChecking ? "Checking…" : "Check all"}
+                </Button>
+              )}
+              {updatableCount > 0 && (
+                <Button kind="primary" size="small" onClick={() => void updateAllOtherMachines()}>
+                  {updatableCount > 1 ? `Update all (${updatableCount})` : "Update"}
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="card">
+            {otherViews.map(({ machine, view }) => (
+              <div className="setting-row" key={machine.id}>
+                <div className="setting-text">
+                  <div className="setting-title">
+                    {view.name}
+                    {view.version !== "" && <code className="provider-version">{view.version}</code>}
+                  </div>
+                  <div className="setting-about">{view.summary}</div>
+                </div>
+                <div className="setting-control">
+                  {(view.action === "update" || view.action === "restart") && view.buttonLabel !== null && (
+                    <Button kind="primary" size="small" onClick={() => void updateMachineOctet(machine.id)}>
+                      {view.buttonLabel}
+                    </Button>
+                  )}
+                  {view.action === "check" && (
+                    <Button size="small" icon="refresh" onClick={() => void loadSelfUpdate(machine.id, true)}>
+                      Check
+                    </Button>
+                  )}
+                  {view.action === "busy" && view.buttonLabel !== null && (
+                    <Button size="small" disabled>
+                      <Spinner size={12} />
+                      {view.buttonLabel}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+          <p className="settings-note">{PHONE_UPDATES_NOTE}</p>
+        </>
+      )}
+
       <RemoveOctet />
     </section>
   );

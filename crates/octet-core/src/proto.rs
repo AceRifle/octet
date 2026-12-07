@@ -38,6 +38,11 @@ pub struct Hello {
     /// Set by a terminal's host: the terminal it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalInfo>,
+    /// True for a background helper (such as Connect's link) rather than a
+    /// person's interactive window: an automatic self-update does not wait for
+    /// it to disconnect before handing over.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +235,11 @@ pub struct Welcome {
 /// - `project_send`: a project folder can be copied here from another computer
 ///   of the person's, in pieces (`Request::ProjectTake`), and unpacked like a
 ///   clone
-pub const CAPABILITIES: [&str; 44] = [
+/// - `self_update`: Octet on this computer can check for signed releases of
+///   itself (`Request::OctetUpdateCheck`), install and hand over to a newer
+///   version (`Request::OctetUpdate`, `Notification::OctetUpdate`), and keep
+///   itself up to date automatically (`Settings::auto_update`)
+pub const CAPABILITIES: [&str; 45] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -275,6 +284,7 @@ pub const CAPABILITIES: [&str; 44] = [
     "secrets",
     "questions",
     "project_send",
+    "self_update",
 ];
 
 /// The longest a project's name may be, in characters (`Request::ProjectSet`).
@@ -434,6 +444,8 @@ impl Request {
             // The versions of the programs are only read (a look it may
             // start changes nothing either).
             | Request::ProviderVersions { .. }
+            // Checking for a newer Octet only reads and caches the answer.
+            | Request::OctetUpdateCheck { .. }
             // What deleting a thread would take with it is only read.
             | Request::ThreadDeleteLook { .. }
             // An agent, skill or command is only read; bringing one of
@@ -528,6 +540,8 @@ impl Request {
             // Sent again, it is answered as the first: one update, one install.
             | Request::ProviderUpdate { .. }
             | Request::ProviderInstall { .. }
+            // Sent again, it is answered as the first: one Octet self-update.
+            | Request::OctetUpdate {}
             // Unlike `Archive`, not remembered with the thread: what is
             // remembered with a thread goes with it, and its deletion's
             // answer must outlive it (sent again, it is answered as the
@@ -735,6 +749,8 @@ impl Request {
             | Request::PullRequests { .. }
             // Which version of each program is here, and the newest one.
             | Request::ProviderVersions { .. }
+            // Which version of Octet runs here, and whether a newer signed release is out.
+            | Request::OctetUpdateCheck { .. }
             // How many files a thread's own folder holds, and whether its
             // copy of the project is its alone (no names, no contents).
             | Request::ThreadDeleteLook { .. }
@@ -894,6 +910,9 @@ impl Request {
             | Request::ProviderUpdate { .. }
             | Request::ProviderInstall { .. }
             | Request::ProviderInstallCancel { .. }
+            // Downloading, verifying and installing a signed Octet release on
+            // this computer, then handing over to the new version.
+            | Request::OctetUpdate {}
             // It starts a program of the account's (and uses a little of its
             // allowance).
             | Request::Propose { .. } => Access::Act,
@@ -1894,6 +1913,21 @@ pub enum Request {
     ProviderInstallCancel {
         provider: ProviderId,
     },
+    /// Where Octet's own self-update stands on this computer
+    /// (`Response::OctetUpdate`). With `now: false`, answers at once with what
+    /// is known (and starts a quiet background check if due); with `now: true`,
+    /// asks GitHub right away and answers with the fresh status. Capability
+    /// `self_update`.
+    OctetUpdateCheck {
+        #[serde(default)]
+        now: bool,
+    },
+    /// Download, verify and install the newest signed Octet release on this
+    /// computer (or hand over immediately when it is already installed on
+    /// disk), without interrupting running threads (`Response::OctetUpdate`).
+    /// Progress and errors are also broadcast as `Notification::OctetUpdate`.
+    /// Capability `self_update`.
+    OctetUpdate {},
     /// Delete a thread for good, with its sub-agent threads: its whole
     /// record in Octet (history, queue, waits, terminals, browser tabs,
     /// kept worker), its copies on the person's other devices, and the own
@@ -3353,6 +3387,11 @@ pub struct Settings {
     /// is still shown. On unless switched off. Per machine, never shared.
     #[serde(default = "yes")]
     pub provider_updates: bool,
+    /// Octet checks for signed updates to itself in the background and
+    /// installs them without interrupting running threads. On unless switched
+    /// off. Per machine, never shared. Capability `self_update`.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
     /// Octet's own agents, skills and commands the person removed: gone
     /// from every list, thread and `/name`. Only the library requests
     /// change it (`Request::SetSettings` keeps it as it is). Per machine,
@@ -3447,6 +3486,7 @@ impl Default for Settings {
             claude_keeps_memory: false,
             codex_shared: true,
             provider_updates: true,
+            auto_update: true,
             removed_builtins: RemovedBuiltins::default(),
         }
     }
@@ -3678,6 +3718,46 @@ pub enum Response {
     /// This computer's secrets and their lock (`Request::Secrets` and every
     /// change of them). Never a value.
     Secrets(SecretList),
+    /// Where Octet's own self-update stands on this computer
+    /// (`Request::OctetUpdateCheck`, `Request::OctetUpdate`). Capability
+    /// `self_update`.
+    OctetUpdate(OctetUpdateStatus),
+}
+
+/// What Octet's own self-updater is doing right now (`OctetUpdateStatus::phase`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OctetUpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Updating,
+    Restarting,
+}
+
+/// Where Octet's own self-update stands on this computer (capability
+/// `self_update`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OctetUpdateStatus {
+    /// The version this engine is running right now.
+    #[serde(default)]
+    pub current: String,
+    /// A newer signed release available on GitHub, if one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<String>,
+    /// A newer version already downloaded, verified and installed on disk,
+    /// waiting for this engine to hand over to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    /// What is happening right now (`idle`, `checking`, `updating`, `restarting`).
+    #[serde(default)]
+    pub phase: OctetUpdatePhase,
+    /// Why the last check or install failed, in one plain sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// When GitHub was last checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// A subscription's program installed on this computer: its version, the
@@ -4294,6 +4374,9 @@ pub enum Notification {
     /// to the connections that asked for secrets (`Request::Secrets`): the
     /// whole list. Never a value. Capability `secrets`.
     Secrets(SecretList),
+    /// Octet's own self-update status changed on this computer (sent to every
+    /// window). Capability `self_update`.
+    OctetUpdate(OctetUpdateStatus),
 }
 
 // ───────────────────────── a thread's browser ─────────────────────────
@@ -6383,7 +6466,8 @@ mod tests {
                 "project_servers",
                 "secrets",
                 "questions",
-                "project_send"
+                "project_send",
+                "self_update"
             ])
         );
 
@@ -8041,6 +8125,38 @@ mod tests {
         let done_err =
             Notification::ProjectPackDone { id: "pk1".into(), about: None, error: Some("No.".into()) };
         assert_eq!(written(&done_err), json!({ "project_pack_done": { "id": "pk1", "error": "No." } }));
+
+        // Self-update: checking looks, updating acts (once per request id);
+        // auto_update defaults to true and stays per machine.
+        assert!(CAPABILITIES.contains(&"self_update"));
+        let check = json!({ "octet_update_check": { "now": true } });
+        assert_eq!(written(&read(check.clone())), check);
+        assert_eq!(
+            (read(check).access(), read(json!({ "octet_update_check": {} })).repeat()),
+            (Access::Look, Repeat::Again)
+        );
+        let run = json!({ "octet_update": {} });
+        assert_eq!(written(&read(run.clone())), run);
+        assert_eq!((read(run.clone()).access(), read(run).repeat()), (Access::Act, Repeat::Engine));
+        let status = OctetUpdateStatus {
+            current: "1.8.0".into(),
+            available: Some("1.9.0".into()),
+            installed: None,
+            phase: OctetUpdatePhase::Updating,
+            error: None,
+            checked_at: None,
+        };
+        assert_eq!(
+            written(&Response::OctetUpdate(status.clone())),
+            json!({ "octet_update": { "current": "1.8.0", "available": "1.9.0", "phase": "updating" } })
+        );
+        assert_eq!(
+            written(&Notification::OctetUpdate(status)),
+            json!({ "octet_update": { "current": "1.8.0", "available": "1.9.0", "phase": "updating" } })
+        );
+        let old_settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert!(old_settings.auto_update);
+        assert!(!crate::shared::SETTINGS.contains(&"auto_update"));
     }
 
     #[test]

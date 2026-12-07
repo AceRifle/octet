@@ -89,6 +89,7 @@ async fn window_with_a_sign_in_terminal(h: &Harness, provider: &str) -> (octet_c
         protocol: octet_core::PROTOCOL,
         thread: None,
         terminal: None,
+        background: false,
     };
     conn.writer.write(&hello).await.unwrap();
     conn.reader.read::<Welcome>().await.unwrap().unwrap().unwrap();

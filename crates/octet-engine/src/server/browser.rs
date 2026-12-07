@@ -1030,7 +1030,7 @@ mod tests {
 
     fn window(engine: &mut Engine, conn: u64) -> Lines {
         let (tx, rx) = mpsc::unbounded_channel();
-        engine.uis.insert(conn, super::super::Ui { tx, subscriptions: HashSet::new() });
+        engine.uis.insert(conn, super::super::Ui { tx, subscriptions: HashSet::new(), background: false });
         rx
     }
 

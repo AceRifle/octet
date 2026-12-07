@@ -241,6 +241,18 @@ pub async fn run(paths: &Paths, action: ConnectAction) -> Result<()> {
 
 // ───────────────────────── the two hidden programs ─────────────────────────
 
+/// How often `octet __hub` checks whether a newer Octet binary was installed
+/// on disk so it can hand over cleanly to the new version.
+const HUB_UPDATE_POLL: Duration = Duration::from_secs(30);
+
+fn hub_update_poll() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("OCTET_HUB_UPDATE_POLL_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_secs(secs.max(1));
+    }
+    HUB_UPDATE_POLL
+}
+
 /// `octet __hub`: Connect itself, until it is told to stop.
 pub async fn hub(paths: &Paths) -> Result<()> {
     let key = stored_key(paths, "hub")?.ok_or_else(|| {
@@ -249,13 +261,73 @@ pub async fn hub(paths: &Paths) -> Result<()> {
     // Beside the hub: the newest phone app, fetched and checked for the
     // phones (the hub hands it out from `connect/app/`).
     let keeper = tokio::spawn(crate::phone_app::keep(paths.clone()));
+    // Watch for a newer Octet installed side by side (by auto-update or
+    // remote update) and hand over cleanly once one lands on disk.
+    let restart_for_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_paths = paths.clone();
+    let watch_flag = Arc::clone(&restart_for_update);
+    let watcher = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(hub_update_poll());
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(installed) = proc::current_version(&watch_paths) else { continue };
+            if !octet_update::is_newer(&installed, octet_core::version()) {
+                continue;
+            }
+            if !watch_paths.version_dir(&installed).join(proc::binary_name()).is_file() {
+                continue;
+            }
+            eprintln!("[{}] Connect hub switching to Octet {installed}", chrono::Utc::now());
+            watch_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = admin::ask(&watch_paths, &Question::Stop).await;
+            break;
+        }
+    });
     let mut options = HubOptions::new(paths.clone(), key);
     // The tunnel in front of it while it is published (`octet connect
     // publish`): Cloudflare's program, run by the hub.
     options.tunnel = Some(Arc::new(crate::cloudflared::Runner::new(paths.clone())));
     let served = octet_connect::hub::serve(options).await;
     keeper.abort();
+    watcher.abort();
+    let _ = watcher.await;
+    if restart_for_update.load(std::sync::atomic::Ordering::SeqCst)
+        && octet_engine::connect_service(paths) != ConnectService::BySystem
+    {
+        // Wait briefly for the tunnel (if any) to release before spawning the
+        // new version. Where systemd/LaunchAgent keeps Connect (`BySystem`),
+        // the system starts `~/.octet/bin/octet __hub` again by itself.
+        crate::publish::tunnel_ended(&crate::cloudflared::Place::of(paths)).await;
+        let exe = proc::current_binary(paths);
+        let log = paths.logs_dir().join("hub.log");
+        let home = paths.root().to_string_lossy().into_owned();
+        if let Err(err) = proc::spawn_detached(&exe, &["__hub"], &[("OCTET_HOME", &home)], &log) {
+            eprintln!(
+                "[{}] could not start updated Connect hub ({}): {err}",
+                chrono::Utc::now(),
+                exe.display()
+            );
+        }
+    }
     served
+}
+
+/// Restart a locally running Connect hub onto the current version (called
+/// after `octet update` finishes on disk). Does nothing if Connect is not
+/// running on this computer.
+pub(crate) async fn restart_if_running(paths: &Paths) -> Result<()> {
+    if !admin::is_running(paths).await {
+        return Ok(());
+    }
+    if octet_engine::connect_service(paths) == ConnectService::BySystem {
+        let _ = stop_loose(paths).await;
+        return Ok(());
+    }
+    if stop_loose(paths).await? {
+        let _ = start_loose(paths).await;
+    }
+    Ok(())
 }
 
 /// `octet __link`: connects this computer outward to its Connect, for as

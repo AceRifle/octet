@@ -122,6 +122,7 @@ async fn try_connect(addr: &str, thread: &str, delay: Duration) -> std::io::Resu
             protocol: octet_core::PROTOCOL,
             thread: Some(thread.to_string()),
             terminal: None,
+            background: false,
         })
         .await?;
     let welcome = tokio::time::timeout(Duration::from_secs(5), conn.reader.read::<Welcome>()).await;

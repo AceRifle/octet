@@ -556,6 +556,7 @@ async fn connect(addr: &str) -> std::io::Result<ipc::Conn> {
             protocol: octet_core::PROTOCOL,
             thread: None,
             terminal: None,
+            background: false,
         })
         .await?;
     match tokio::time::timeout(Duration::from_secs(5), conn.reader.read::<Welcome>()).await {

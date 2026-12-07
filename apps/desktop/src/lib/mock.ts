@@ -44,6 +44,7 @@ import type {
   Notification,
   NotificationTap,
   OctetEvent,
+  OctetUpdateStatus,
   Profile,
   MergedAll,
   ProjectInfo,
@@ -395,6 +396,7 @@ let settings: Settings = {
   claude_keeps_memory: false,
   codex_shared: true,
   provider_updates: true,
+  auto_update: true,
 };
 
 /** The speech models of the preview: a handful from the real list, none of them downloaded, as on a new computer. */
@@ -2360,6 +2362,8 @@ const SERVER_CAPABILITIES = [
   PROVIDER_INSTALL,
   // Its own secrets (see SERVER_SECRETS_START).
   SECRETS_KEPT,
+  // Checking for and installing Octet's own updates on Server.
+  "self_update",
 ];
 const CONNECT_ADDRESS = "wss://server.tail7c21.ts.net";
 const NOT_JOINED = "This computer has not joined a Connect.";
@@ -2495,6 +2499,7 @@ const LOOKS = new Set([
   "cloud_speech_models",
   "provider_versions",
   "secrets",
+  "octet_update_check",
 ]);
 
 const serverAccounts: Account[] = [
@@ -2551,6 +2556,7 @@ const serverSettings: Settings = {
   voice: { words: [] },
   connect: "everything",
   projects_dir: "/home/sam/projects",
+  auto_update: true,
 };
 
 /** What Server remembers for its projects. */
@@ -2899,6 +2905,24 @@ export function mockBackend(): Backend {
   const serverKnown = () => devices.some((device) => device.id === MOCK_SERVER);
   const serverUnreachable = "Server cannot be reached right now.";
   const serverOff = "Server is not connected right now.";
+  let serverOctetVersion = SERVER_VERSION;
+  let localSelfUpdate: OctetUpdateStatus = {
+    current: "0.3.0",
+    available: new URLSearchParams(location.search).has("update") ? "0.4.0" : null,
+    installed: null,
+    phase: "idle",
+    error: null,
+    checked_at: null,
+  };
+  let serverSelfUpdate: OctetUpdateStatus = {
+    current: SERVER_VERSION,
+    available: new URLSearchParams(location.search).has("update") ? "0.4.0" : null,
+    installed: null,
+    phase: "idle",
+    error: null,
+    checked_at: null,
+  };
+  let selfUpdateError: string | null = null;
   const connectNow = (): ConnectInfo => {
     if (joinedAs === null) {
       return {
@@ -2958,7 +2982,7 @@ export function mockBackend(): Backend {
         id: MOCK_SERVER,
         name: "Server",
         online: on,
-        version: SERVER_VERSION,
+        version: serverOctetVersion,
         capabilities: serverCapabilities(),
         last_seen: on ? null : minutesAgo(4),
         here: false,
@@ -3057,7 +3081,7 @@ export function mockBackend(): Backend {
       // A line that reaches something else now goes down, then up again.
       if (was !== null) setTimeout(() => handlers?.remoteDisconnected(id, whyOf[id] ?? why), 0);
       if (now !== null) {
-        setTimeout(() => handlers?.remoteConnected(id, SERVER_VERSION, now === "copy"), 0);
+        setTimeout(() => handlers?.remoteConnected(id, id === MOCK_SERVER ? serverOctetVersion : SERVER_VERSION, now === "copy"), 0);
       }
     });
     tellConnect();
@@ -3118,6 +3142,24 @@ export function mockBackend(): Backend {
       const why = to === "on" ? "Laptop is on again." : "Laptop is not connected right now.";
       connectChanges(() => (laptopIs = to), why);
       return `Laptop is ${to}.`;
+    },
+    selfUpdate: (target: "local" | "server", patch: Partial<OctetUpdateStatus>) => {
+      if (target === "local") {
+        localSelfUpdate = { ...localSelfUpdate, ...patch };
+        tell({ octet_update: { ...localSelfUpdate } });
+        return localSelfUpdate;
+      }
+      serverSelfUpdate = { ...serverSelfUpdate, ...patch };
+      if (patch.current) {
+        serverOctetVersion = patch.current;
+        tellConnect();
+      }
+      serverTell({ octet_update: { ...serverSelfUpdate } });
+      return serverSelfUpdate;
+    },
+    selfUpdateFails: (reason: string | null) => {
+      selfUpdateError = reason;
+      return reason ? `Next Octet self-update fails: ${reason}` : "Octet self-updates succeed.";
     },
     workshop: (to: "open" | "closed") => {
       if (to !== "open" && to !== "closed") return 'Say "open" or "closed".';
@@ -3453,6 +3495,48 @@ export function mockBackend(): Backend {
     if ("provider_install" in req) return serverInstaller.install(req.provider_install.provider);
     if ("provider_install_cancel" in req) return serverInstaller.cancel(req.provider_install_cancel.provider);
     if ("provider_update" in req) return serverInstaller.update(req.provider_update.provider);
+    if ("octet_update_check" in req) {
+      if (!serverCapabilities().includes("self_update")) throw new Error("unknown variant `octet_update_check`");
+      if (req.octet_update_check.now && selfUpdateError !== null) throw new Error(selfUpdateError);
+      if (req.octet_update_check.now) {
+        serverSelfUpdate = { ...serverSelfUpdate, checked_at: new Date().toISOString(), error: null };
+        serverTell({ octet_update: { ...serverSelfUpdate } });
+      }
+      return { octet_update: { ...serverSelfUpdate } };
+    }
+    if ("octet_update" in req) {
+      if (!serverCapabilities().includes("self_update")) throw new Error("unknown variant `octet_update`");
+      if (selfUpdateError !== null) throw new Error(selfUpdateError);
+      const nextVer = serverSelfUpdate.installed ?? serverSelfUpdate.available;
+      if (nextVer === null || nextVer === undefined) {
+        serverSelfUpdate = { ...serverSelfUpdate, phase: "idle", error: null, checked_at: new Date().toISOString() };
+        serverTell({ octet_update: { ...serverSelfUpdate } });
+        return { octet_update: { ...serverSelfUpdate } };
+      }
+      serverSelfUpdate = {
+        ...serverSelfUpdate,
+        available: nextVer,
+        installed: nextVer,
+        phase: "restarting",
+        error: null,
+        checked_at: new Date().toISOString(),
+      };
+      serverTell({ octet_update: { ...serverSelfUpdate } });
+      setTimeout(() => {
+        serverOctetVersion = nextVer;
+        serverSelfUpdate = {
+          current: nextVer,
+          available: null,
+          installed: null,
+          phase: "idle",
+          error: null,
+          checked_at: new Date().toISOString(),
+        };
+        tellConnect();
+        serverTell({ octet_update: { ...serverSelfUpdate } });
+      }, 150);
+      return { octet_update: { ...serverSelfUpdate } };
+    }
     if ("thread_list" in req) return { threads: [...serverThreads.values()] };
     if ("pull_requests" in req) {
       const found = [...new Set(req.pull_requests.threads)].filter((id) => serverThreads.has(id));
@@ -5055,6 +5139,35 @@ export function mockBackend(): Backend {
       updateProgram(known);
       return "ok";
     }
+    if ("octet_update_check" in req) {
+      if (!capable("self_update")) throw new Error("unknown variant `octet_update_check`");
+      if (req.octet_update_check.now && selfUpdateError !== null) throw new Error(selfUpdateError);
+      if (req.octet_update_check.now) {
+        localSelfUpdate = { ...localSelfUpdate, checked_at: new Date().toISOString(), error: null };
+        tell({ octet_update: { ...localSelfUpdate } });
+      }
+      return { octet_update: { ...localSelfUpdate } };
+    }
+    if ("octet_update" in req) {
+      if (!capable("self_update")) throw new Error("unknown variant `octet_update`");
+      if (selfUpdateError !== null) throw new Error(selfUpdateError);
+      const nextVer = localSelfUpdate.installed ?? localSelfUpdate.available;
+      if (nextVer === null || nextVer === undefined) {
+        localSelfUpdate = { ...localSelfUpdate, phase: "idle", error: null, checked_at: new Date().toISOString() };
+        tell({ octet_update: { ...localSelfUpdate } });
+        return { octet_update: { ...localSelfUpdate } };
+      }
+      localSelfUpdate = {
+        ...localSelfUpdate,
+        available: nextVer,
+        installed: nextVer,
+        phase: "restarting",
+        error: null,
+        checked_at: new Date().toISOString(),
+      };
+      tell({ octet_update: { ...localSelfUpdate } });
+      return { octet_update: { ...localSelfUpdate } };
+    }
     if ("pull_requests" in req) {
       if (!capable("pull_requests")) throw new Error("unknown variant `pull_requests`");
       const found = [...new Set(req.pull_requests.threads)].filter((id) => threads.has(id));
@@ -6528,7 +6641,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "pull_requests", "provider_updates", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "pull_requests", "provider_updates", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];

@@ -150,6 +150,10 @@ impl Takes {
     fn queue(&self, job: impl FnOnce() + Send + 'static) {
         let _ = self.jobs.send(Box::new(job));
     }
+
+    pub(super) fn under_way(&self) -> bool {
+        self.state.lock().map(|state| !state.open.is_empty()).unwrap_or(false)
+    }
 }
 
 /// Take one piece of a project copy.

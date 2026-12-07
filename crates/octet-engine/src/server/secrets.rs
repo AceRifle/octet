@@ -1399,7 +1399,7 @@ mod tests {
     /// A window that sees what the engine says to it.
     fn window(engine: &mut Engine, conn: u64) -> mpsc::UnboundedReceiver<String> {
         let (tx, rx) = mpsc::unbounded_channel();
-        engine.uis.insert(conn, Ui { tx, subscriptions: HashSet::new() });
+        engine.uis.insert(conn, Ui { tx, subscriptions: HashSet::new(), background: false });
         rx
     }
 

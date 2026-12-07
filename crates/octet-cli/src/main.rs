@@ -180,6 +180,11 @@ enum Command {
         /// leaving.
         #[arg(long)]
         stay: bool,
+        /// Started by an earlier engine handing over after a self-update:
+        /// wait briefly for the previous engine to release its socket, then
+        /// serve normally.
+        #[arg(long)]
+        wait: bool,
     },
     /// The background worker for one thread (started automatically).
     #[command(name = "__runner", hide = true)]
@@ -417,7 +422,8 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
         Command::Connect { .. } => Some("connect"),
         Command::Machines => Some("machines"),
         Command::Engine { .. } => Some("engine"),
-        Command::Update(_) => Some("update"),
+        Command::Update(args) if args.is_local_only() => Some("update"),
+        Command::Update(_) => None,
         Command::Install(_) => Some("install"),
         Command::Uninstall(_) => Some("uninstall"),
         Command::Version => Some("version"),
@@ -549,10 +555,13 @@ fn dispatch(paths: &Paths, cli: Cli) -> Result<Outcome> {
                     }
                     Some(Command::Update(args)) => done(update::run(paths, args).await),
                     Some(Command::Uninstall(args)) => done(uninstall::run(paths, args).await),
-                    Some(Command::EngineProcess { stay: false }) => {
+                    Some(Command::EngineProcess { stay: false, wait: false }) => {
                         done(octet_engine::serve(paths.clone()).await)
                     }
-                    Some(Command::EngineProcess { stay: true }) => {
+                    Some(Command::EngineProcess { stay: false, wait: true }) => {
+                        done(octet_engine::serve_waiting(paths.clone()).await)
+                    }
+                    Some(Command::EngineProcess { stay: true, .. }) => {
                         done(octet_engine::serve_staying(paths.clone()).await)
                     }
                     Some(Command::RunnerProcess { thread }) => {

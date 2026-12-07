@@ -176,6 +176,7 @@ async fn handshake(conn: Conn) -> Result<(Client, Notifications)> {
             protocol: octet_core::PROTOCOL,
             thread: None,
             terminal: None,
+            background: false,
         })
         .await?;
     let welcome = tokio::time::timeout(Duration::from_secs(10), reader.read::<Welcome>())
@@ -1515,6 +1516,24 @@ impl Client {
     pub async fn provider_install_cancel(&self, provider: &str) -> Result<()> {
         match self.request(Request::ProviderInstallCancel { provider: provider.to_string() }).await? {
             Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Check where Octet's own self-update stands on the reached computer
+    /// (see `Request::OctetUpdateCheck`).
+    pub async fn octet_update_check(&self, now: bool) -> Result<octet_core::proto::OctetUpdateStatus> {
+        match self.request(Request::OctetUpdateCheck { now }).await? {
+            Response::OctetUpdate(status) => Ok(status),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Install the newest signed Octet release on the reached computer and
+    /// hand over to it (see `Request::OctetUpdate`).
+    pub async fn octet_update(&self) -> Result<octet_core::proto::OctetUpdateStatus> {
+        match self.request(Request::OctetUpdate {}).await? {
+            Response::OctetUpdate(status) => Ok(status),
             other => Err(unexpected(&other)),
         }
     }

@@ -47,14 +47,17 @@ import {
   leaveConnect,
   loadDevices,
   loadGate,
+  loadSelfUpdate,
   loadShared,
   pairDevice,
   pairingShown,
   putAskAside,
   removeDevice,
   chooseKeptVersion,
+  updateMachineOctet,
   useStore,
 } from "../lib/store";
+import { machineUpdateView, newestKnownVersion } from "../lib/selfupdate";
 import type { ConnectAccess, ConnectDevice, ConnectGate, ConnectInfo, MachineInfo, SharedOverview } from "../lib/types";
 import { atTheComputer } from "../lib/phone";
 import { MissingList, SetUpCard } from "./Elsewhere";
@@ -229,6 +232,7 @@ function Joined({ connect, joined }: { connect: ConnectInfo; joined: NonNullable
               </p>
               {/* (Once the connection has stopped for good, what was last known is not said to be on or off.) */}
               <p className="account-who">{machineWords(machine, connect.state === "stopped")}</p>
+              <OctetThere machine={machine} connect={connect} />
               <SignedInThere machine={machine} connect={connect} />
             </div>
           </MarkedBox>
@@ -274,6 +278,67 @@ function useGate(connect: ConnectInfo): ConnectGate | null {
     };
   }, [connect.state, connect.rights, connect.hub, connect.asking, connect.letting_in?.approval, connect.letting_in?.public]);
   return gate;
+}
+
+/**
+ * Octet's own version on a Connect computer, with an inline Update / Restart
+ * button when a newer signed version is available (shown for every other
+ * computer on desktop, and for all computers including the stand-in on phone).
+ */
+function OctetThere({ machine, connect }: { machine: MachineInfo; connect: ConnectInfo }) {
+  const phone = !atTheComputer();
+  const there = useStore((state) => state.machines[machine.id]);
+  const selfUpdates = useStore((state) => state.selfUpdates);
+  const localVersion = useStore((state) => state.info?.version ?? "");
+  const localAvailable = useStore((state) => state.update.available);
+  const status = selfUpdates[machine.here ? "" : machine.id];
+
+  useEffect(() => {
+    if (machine.here && !phone) return;
+    if (connect.state !== "up") return;
+    void loadSelfUpdate(machine.here ? null : machine.id, false);
+  }, [connect.state, machine.id, machine.here, phone]);
+
+  if (machine.here && !phone) return null;
+  if (connect.state === "stopped") return null;
+
+  const newest = newestKnownVersion(localVersion, localAvailable, selfUpdates, connect.machines);
+  const view = machineUpdateView(machine, there, status, connect.rights, newest);
+  if (view.version === "" && status === undefined) return null;
+
+  const target = machine.here ? null : machine.id;
+  return (
+    <div className="octet-there">
+      <div className="program-there-head">
+        <span className="elsewhere-what">Octet</span>
+        {view.version !== "" && <code className="provider-version">{view.version}</code>}
+        {(view.action === "update" || view.action === "restart") && view.buttonLabel !== null && (
+          <span className="program-there-button">
+            <Button
+              kind="primary"
+              size="small"
+              className="button-xs"
+              icon="download"
+              onClick={() => void updateMachineOctet(target)}
+            >
+              {view.buttonLabel}
+            </Button>
+          </span>
+        )}
+        {view.action === "busy" && view.buttonLabel !== null && (
+          <span className="program-there-button">
+            <Button size="small" className="button-xs" disabled>
+              <Spinner size={12} />
+              {view.buttonLabel}
+            </Button>
+          </span>
+        )}
+      </div>
+      {(view.tooOld && view.available !== null) || view.error !== null ? (
+        <p className="setting-about">{view.error ?? view.summary}</p>
+      ) : null}
+    </div>
+  );
 }
 
 /**

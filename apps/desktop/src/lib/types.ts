@@ -421,6 +421,8 @@ export interface Settings {
   codex_shared?: boolean;
   /** Octet looks for new versions of the AI programs (capability `provider_updates`). Per machine, never shared. Missing from an older engine: on. */
   provider_updates?: boolean;
+  /** Keep Octet itself up to date automatically on this computer (capability `self_update`). Per machine, never shared. Missing from an older engine: on. */
+  auto_update?: boolean;
 }
 
 /** What a suggestion is for: a commit message, or a pull request's title and text. */
@@ -1213,7 +1215,11 @@ export type Request =
   /** Stop the download under way; nothing of it stays. Answers `ok`. */
   | { browser_install_cancel: Record<string, never> }
   /** Delete the browser Octet downloaded (never an installed one, never sign-ins). Answers with `browser_status`. */
-  | { browser_remove: Record<string, never> };
+  | { browser_remove: Record<string, never> }
+  /** Check whether a newer signed Octet release is out for that computer (capability `self_update`). Answers with `octet_update`. */
+  | { octet_update_check: { now?: boolean } }
+  /** Download, verify, install side-by-side and hand over to the newest signed Octet release on that computer (capability `self_update`). Answers with `octet_update`. */
+  | { octet_update: Record<string, never> };
 
 // ───────────────────────── a thread's browser (`proto.rs`: BrowserTab, BrowserState, …) ─────────────────────────
 
@@ -1411,6 +1417,8 @@ export type Capability =
   | "questions"
   /** Copying a project folder here from another computer in pieces (`project_take`). */
   | "project_send"
+  /** Checking for and installing Octet's own updates on that computer (`octet_update_check`, `octet_update`). */
+  | "self_update"
   | "guard"
   | "carry_on"
   | "written_texts"
@@ -1705,7 +1713,27 @@ export type Response =
   /** What is known of the threads' branches and pull requests (`pull_requests`): one per thread asked about that exists. */
   | { pull_requests: { found?: ThreadGit[] } }
   /** The subscriptions' programs on that computer (`provider_versions`). */
-  | { provider_versions: { found?: ProviderVersion[] } };
+  | { provider_versions: { found?: ProviderVersion[] } }
+  /** Octet's own update status on that computer (`octet_update_check`, `octet_update`). */
+  | { octet_update: OctetUpdateStatus };
+
+/** What a computer's Octet self-updater is doing right now (`proto.rs`: OctetUpdatePhase). */
+export type OctetUpdatePhase = "idle" | "checking" | "updating" | "restarting";
+
+/** Octet's own update status on one computer (`proto.rs`: OctetUpdateStatus). */
+export interface OctetUpdateStatus {
+  /** The Octet version running right now. */
+  current: string;
+  /** Newer signed release found on GitHub, if any. */
+  available?: string | null;
+  /** Newer signed release already installed on disk, waiting to restart into it. */
+  installed?: string | null;
+  phase: OctetUpdatePhase;
+  /** Plain-language reason if the last explicit check or update failed. */
+  error?: string | null;
+  /** When this computer last checked for updates (RFC 3339). */
+  checked_at?: string | null;
+}
 
 /** How one install of a program is updated: what runs, word for word, and the kind of install. */
 export interface UpdateWay {
@@ -2072,7 +2100,9 @@ export type Notification =
   /** What the engine knows of a program changed: its version, the newest, whether it is being updated or can be (to every window). */
   | { provider_version: ProviderVersion }
   /** How an update goes, to the window that asked. */
-  | { provider_update: ProviderUpdateProgress };
+  | { provider_update: ProviderUpdateProgress }
+  /** Octet's own update status changed on that computer (capability `self_update`, to every window). */
+  | { octet_update: OctetUpdateStatus };
 
 // ───────────────────────── Octet Connect (see `src-tauri/src/connect.rs`) ─────────────────────────
 
