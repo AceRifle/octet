@@ -116,18 +116,36 @@ fn command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
     line
 }
 
-/// This process's environment, without Octet's own variables (nothing of
-/// them is the browser's business), with `set` put in.
-fn environment(set: &[(OsString, OsString)]) -> Vec<u16> {
-    let mut block = Vec::new();
-    let replaced = |key: &OsStr| set.iter().any(|(name, _)| name.eq_ignore_ascii_case(key));
-    let own = std::env::vars_os().filter(|(key, _)| {
-        !key.to_string_lossy().to_ascii_uppercase().starts_with("OCTET_") && !replaced(key)
+/// Whether an environment variable of this process is kept from the browser.
+///
+/// - `OCTET_*`: nothing of Octet's own settings is the browser's business.
+/// - `__COMPAT_LAYER`: Windows' Program Compatibility Assistant attaches shims
+///   such as `DetectorsAppHealth` when an app is launched from a browser's
+///   downloads or an installer; Chromium/Edge exits immediately with code 0
+///   when it inherits one.
+fn stripped(key: &OsStr) -> bool {
+    key.to_string_lossy().to_ascii_uppercase().starts_with("OCTET_")
+        || key.eq_ignore_ascii_case(OsStr::new("__COMPAT_LAYER"))
+}
+
+/// Build a Windows `CREATE_UNICODE_ENVIRONMENT` block from `entries`, sorted
+/// by variable name (case-insensitive Unicode order, as `CreateProcessW`
+/// requires).
+fn build_environment(entries: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<u16> {
+    let mut pairs: Vec<(Vec<u16>, Vec<u16>)> = entries
+        .into_iter()
+        .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect()))
+        .collect();
+    pairs.sort_by(|(a, _), (b, _)| {
+        a.iter()
+            .map(|&c| if c <= 0x7f { (c as u8).to_ascii_uppercase() as u16 } else { c })
+            .cmp(b.iter().map(|&c| if c <= 0x7f { (c as u8).to_ascii_uppercase() as u16 } else { c }))
     });
-    for (key, value) in own.chain(set.iter().cloned()) {
-        block.extend(key.encode_wide());
+    let mut block = Vec::new();
+    for (key, value) in pairs {
+        block.extend_from_slice(&key);
         block.push(b'=' as u16);
-        block.extend(value.encode_wide());
+        block.extend_from_slice(&value);
         block.push(0);
     }
     if block.is_empty() {
@@ -135,6 +153,14 @@ fn environment(set: &[(OsString, OsString)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+/// This process's environment, without Octet's own variables or inherited
+/// Windows compatibility shims, with `set` put in.
+fn environment(set: &[(OsString, OsString)]) -> Vec<u16> {
+    let replaced = |key: &OsStr| set.iter().any(|(name, _)| name.eq_ignore_ascii_case(key));
+    let own = std::env::vars_os().filter(|(key, _)| !stripped(key) && !replaced(key));
+    build_environment(own.chain(set.iter().cloned()))
 }
 
 /// Start `program` with `args` and the two pipe flags added at the end.
@@ -370,5 +396,27 @@ mod tests {
         assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quoted(r#"a\"b c"#), r#""a\\\"b c""#);
         assert_eq!(quoted(r"no\space"), r"no\space");
+    }
+
+    #[test]
+    fn environment_block_is_sorted_and_strips_octet_and_compat_shims() {
+        assert!(stripped(OsStr::new("OCTET_HOME")));
+        assert!(stripped(OsStr::new("octet_secret_store")));
+        assert!(stripped(OsStr::new("__COMPAT_LAYER")));
+        assert!(stripped(OsStr::new("__compat_layer")));
+        assert!(!stripped(OsStr::new("TEMP")));
+
+        let block = build_environment([
+            (OsString::from("windir"), OsString::from(r"C:\Windows")),
+            (OsString::from("TEMP"), OsString::from(r"C:\tmp")),
+            (OsString::from("AppData"), OsString::from(r"C:\app")),
+        ]);
+        let entries: Vec<String> = block
+            .split(|&c| c == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf16(part).unwrap())
+            .collect();
+        assert_eq!(entries, [r"AppData=C:\app", r"TEMP=C:\tmp", r"windir=C:\Windows"]);
+        assert!(block.ends_with(&[0, 0]));
     }
 }

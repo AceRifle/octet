@@ -121,12 +121,14 @@ fn is_leak(name: &str) -> bool {
     if is_secret_var(name) {
         return true;
     }
-    const PREFIXES: [&str; 12] = [
+    const PREFIXES: [&str; 14] = [
         "CLAUDE",
         "ANTHROPIC_",
         "CODEX_",
         "OPENAI_",
         "GEMINI_",
+        "AGY_",
+        "ANTIGRAVITY_",
         "CURSOR_",
         "COPILOT_",
         "KIMI_",
@@ -385,6 +387,8 @@ mod tests {
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "OPENAI_API_KEY",
+            "AGY_CLI_DISABLE_AUTO_UPDATE",
+            "ANTIGRAVITY_HOME",
             "OCTET_SECRET_VALUE_API_TOKEN",
             "octet_secret_value_db",
             "OCTET_SECRET_VALUE_STORE",

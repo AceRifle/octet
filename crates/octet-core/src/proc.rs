@@ -21,6 +21,12 @@ pub fn spawn_detached(exe: &Path, args: &[&str], envs: &[(&str, &str)], log: &Pa
         let err = out.try_clone()?;
         let mut cmd = Command::new(exe);
         cmd.args(args).stdin(Stdio::null()).stdout(out).stderr(err);
+        // Do not pass Windows compatibility shims (e.g. `DetectorsAppHealth`,
+        // attached when an app is launched from a browser's downloads) into
+        // Octet's long-lived background processes: Chromium/Edge exits with
+        // code 0 when it inherits one.
+        #[cfg(windows)]
+        cmd.env_remove("__COMPAT_LAYER");
         for (key, value) in envs {
             cmd.env(key, value);
         }
