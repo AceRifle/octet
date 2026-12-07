@@ -76,7 +76,10 @@ impl StandIn {
                         let sig_path = sig_path.clone();
                         let sig_bytes = sig_bytes.clone();
                         std::thread::spawn(move || {
+                            // On macOS/BSD, accepted streams inherit non-blocking mode from the listener.
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                             let mut buf = [0u8; 4096];
                             let n = stream.read(&mut buf).unwrap_or(0);
                             let req = String::from_utf8_lossy(&buf[..n]);
@@ -464,7 +467,9 @@ async fn desktop_auto_update_waits_for_open_window_to_close() {
     let mut guard = Guard::new(vec![paths.root().to_path_buf()]);
 
     // Mark the desktop app as installed on this computer.
-    std::fs::create_dir_all(paths.app_dir()).unwrap();
+    if let Some(parent) = paths.app_exe().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     std::fs::write(paths.app_exe(), b"pretend-desktop-app").unwrap();
 
     // Start the old engine first (before writing versions/current), then
