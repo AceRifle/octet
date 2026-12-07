@@ -30,6 +30,7 @@ use anyhow::{anyhow, bail, Context, Result};
 mod bring;
 mod clone;
 pub mod github;
+pub mod send;
 pub mod together;
 
 pub use github::AsAccount;
@@ -39,6 +40,7 @@ pub use clone::{
     check_address, check_branch, clone, gh_status, git_version, is_clone_of, origin, project_name, Cloned,
     Cloning, GhStatus, SAID_EVERY, STOPPED,
 };
+pub use send::{check_place, pack, unpack, Packing, Unpacking, EXCLUDE_MOST, SEND_STOPPED};
 
 /// Where checkpoint refs live.
 pub const CHECKPOINT_REFS: &str = "refs/octet/checkpoints";

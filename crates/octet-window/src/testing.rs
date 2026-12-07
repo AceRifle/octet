@@ -21,7 +21,7 @@ use octet_connect::{hub, Hub, HubOptions, Invite, Kind, PrivateKey, Session, Ses
 use octet_core::event::{Event, EventKind};
 use octet_core::paths::Paths;
 use octet_core::proto::{
-    EngineFrame, Notification, Request, Response, UiFrame, Welcome, ATTACHMENT_GET_PIECE,
+    EngineFrame, Notification, ProjectSent, Request, Response, UiFrame, Welcome, ATTACHMENT_GET_PIECE,
 };
 use serde_json::value::RawValue;
 use tokio::task::JoinHandle;
@@ -148,7 +148,13 @@ pub fn welcome_with(protocol: u32) -> Welcome {
         version: "9.9.9".into(),
         protocol,
         pid: 42,
-        capabilities: vec!["request_ids".into(), "folders".into(), "terminals".into(), "attachments".into()],
+        capabilities: vec![
+            "request_ids".into(),
+            "folders".into(),
+            "terminals".into(),
+            "attachments".into(),
+            "project_send".into(),
+        ],
     }
 }
 
@@ -171,6 +177,9 @@ impl Member {
     }
 }
 
+/// Called after a `ProjectTake` piece is taken and before it is answered.
+pub type OnTake = Arc<dyn Fn(&str, u32) + Send + Sync>;
+
 /// What a pretend machine's engine holds and heard: files put on it, the
 /// pictures it hands out, every request it was asked.
 #[derive(Default)]
@@ -184,6 +193,16 @@ pub struct Engine {
     pub arrived: HashMap<(String, u32), u32>,
     /// Finished files, by their path there.
     pub files: HashMap<PathBuf, Vec<u8>>,
+    /// Finished projects copied here, by their take id: (about, into, bytes).
+    pub projects: HashMap<String, (ProjectSent, Option<PathBuf>, Vec<u8>)>,
+    /// Copies whose `ProjectCloneCancel` arrived, in order.
+    pub cancelled: Vec<String>,
+    /// Refuse `ProjectTake` with this sentence when set.
+    pub refuse: Option<String>,
+    /// Called after a `ProjectTake` piece is taken and before it is answered.
+    pub on_take: Option<OnTake>,
+    /// Project copies under way: (about, into, destination path).
+    taking: HashMap<String, (ProjectSent, Option<PathBuf>, PathBuf)>,
     /// The pictures its threads name, by path.
     pub pictures: HashMap<PathBuf, Vec<u8>>,
     /// Cut the line (once) when this piece of an upload first arrives,
@@ -241,6 +260,53 @@ fn answer(engine: &Mutex<Engine>, request: &Request) -> Option<Result<Response, 
                 last: end == bytes.len(),
             }))
         }
+        Request::ProjectTake { id, index, last, data, about, into } => {
+            if let Some(why) = &engine.refuse {
+                return Some(Err(why.clone()));
+            }
+            *engine.arrived.entry((id.clone(), *index)).or_default() += 1;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            if *index == 0 {
+                if !engine.taking.contains_key(id) {
+                    let Some(about) = about.clone() else {
+                        return Some(Err("Piece 0 must say what the project is.".into()));
+                    };
+                    let path = into
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(format!("/srv/projects/{}", about.name)));
+                    engine.taking.insert(id.clone(), (about, into.clone(), path));
+                }
+            } else if !engine.taking.contains_key(id) {
+                return Some(Err("No such copy is under way.".into()));
+            }
+            let pieces = engine.uploads.entry(id.clone()).or_default();
+            // A piece that was taken already changes nothing.
+            if pieces.len() == *index as usize {
+                pieces.push(bytes);
+                *engine.taken.entry((id.clone(), *index)).or_default() += 1;
+            }
+            if engine.cut_at == Some(*index) {
+                engine.cut_at = None;
+                return None;
+            }
+            let (about, into, path) = engine.taking.get(id).unwrap().clone();
+            if *last {
+                let whole = engine.uploads.get(id).unwrap().concat();
+                engine.projects.insert(id.clone(), (about, into, whole));
+            }
+            let hook = engine.on_take.clone();
+            drop(engine);
+            if let Some(hook) = hook {
+                hook(id, *index);
+            }
+            Some(Ok(Response::ProjectTake { path }))
+        }
+        Request::ProjectCloneCancel { id } => {
+            engine.cancelled.push(id.clone());
+            engine.uploads.remove(id);
+            engine.taking.remove(id);
+            Some(Ok(Response::Ok))
+        }
         _ => Some(Ok(Response::Done { text: "Server did it".into() })),
     }
 }
@@ -266,6 +332,8 @@ pub struct Pretend {
     running: Option<JoinHandle<()>>,
     /// The protocol number its engine says it speaks.
     pub protocol: u32,
+    /// Capabilities its engine says it has (`None`: [`welcome_with`]'s).
+    pub capabilities: Option<Vec<String>>,
     /// It sends Connect a copy of one thread ("Plans for the garden").
     pub mirrored: bool,
     engine: Arc<Mutex<Engine>>,
@@ -286,6 +354,7 @@ impl Pretend {
             member: Member::join(server, name, true).await,
             running: None,
             protocol: octet_core::PROTOCOL,
+            capabilities: None,
             mirrored,
             engine: Arc::default(),
         };
@@ -306,7 +375,10 @@ impl Pretend {
         quick(&mut options);
         options.version = "9.9.9".into();
         options.capabilities = vec!["folders".into()];
-        let welcome = welcome_with(self.protocol);
+        let mut welcome = welcome_with(self.protocol);
+        if let Some(capabilities) = &self.capabilities {
+            welcome.capabilities = capabilities.clone();
+        }
         let (mirrored, engine) = (self.mirrored, self.engine.clone());
         self.running = Some(tokio::spawn(async move {
             let mut session = Session::start(options).unwrap();

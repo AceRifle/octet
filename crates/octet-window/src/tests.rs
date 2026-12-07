@@ -1881,3 +1881,305 @@ async fn a_listening_line_hands_on_every_alert_and_says_when_it_stops() {
     drop((phone_line, tablet_line, session));
     server.end().await;
 }
+
+// ───────────────────────── copying a project to another machine ─────────────────────────
+
+#[tokio::test]
+async fn a_project_goes_to_another_machine_in_pieces_and_a_cut_line_sends_none_twice() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::elsewhere::{send_project, PIECE_BYTES};
+    use octet_core::proto::ProjectSent;
+
+    let server = Server::start("project-send-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    machine.engine().cut_at = Some(1);
+    let app = open(scratch("project-send"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let bytes: Vec<u8> =
+        (0..(2 * PIECE_BYTES + 1000) as u32).map(|n| (n.wrapping_mul(13) % 251) as u8).collect();
+    let file = app.paths.root().join("pack-1");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let about = ProjectSent {
+        name: "garden".into(),
+        git: true,
+        branch: Some("main".into()),
+        size: bytes.len() as u64,
+        ..Default::default()
+    };
+    let into = Some(PathBuf::from("/srv/work/garden"));
+    let stop = AtomicBool::new(false);
+    let dest = send_project(&app.connect, &to, "take1", &about, into.clone(), &file, &stop).await.unwrap();
+    assert_eq!(dest, PathBuf::from("/srv/work/garden"));
+
+    {
+        let engine = machine.engine();
+        let (got_about, got_into, got_bytes) = engine.projects.get("take1").expect("project arrived");
+        assert_eq!(got_about, &about);
+        assert_eq!(got_into, &into);
+        assert_eq!(got_bytes, &bytes);
+
+        let pieces = bytes.len().div_ceil(PIECE_BYTES);
+        assert_eq!(pieces, 3);
+        assert_eq!(engine.taken.len(), pieces);
+        assert!(engine.taken.values().all(|times| *times == 1), "{:?}", engine.taken);
+        let again: Vec<u32> =
+            engine.arrived.iter().filter(|(_, times)| **times > 1).map(|((_, index), _)| *index).collect();
+        assert_eq!(again, [1], "only the piece the line was cut at was sent again");
+
+        let takes: Vec<_> = engine
+            .asked
+            .iter()
+            .filter_map(|req| match req {
+                Request::ProjectTake { index, about, into, .. } => {
+                    Some((*index, about.is_some(), into.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!takes.is_empty());
+        for (index, has_about, has_into) in takes {
+            assert_eq!(has_about, index == 0, "only piece 0 carries about (index {index})");
+            assert_eq!(has_into, index == 0, "only piece 0 carries into (index {index})");
+        }
+    }
+
+    let told = app.seen.uploads();
+    let progress: Vec<_> = told.iter().filter(|(id, ..)| id == "take1").collect();
+    assert!(progress.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    let size = bytes.len() as u64;
+    assert_eq!(progress.last().map(|(_, sent, of)| (*sent, *of)), Some((size, size)));
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn a_copy_that_is_stopped_is_given_up_there() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::elsewhere::{send_project, PIECE_BYTES, SEND_STOPPED};
+    use octet_core::proto::ProjectSent;
+
+    let server = Server::start("project-stop-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    let app = open(scratch("project-stop"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let bytes: Vec<u8> = (0..(2 * PIECE_BYTES + 1000) as u32).map(|n| (n % 241) as u8).collect();
+    let file = app.paths.root().join("pack-stop");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let about = ProjectSent { name: "garden".into(), size: bytes.len() as u64, ..Default::default() };
+
+    // Stopped before the first piece: cancelled there, no ProjectTake sent.
+    let stop_before = AtomicBool::new(true);
+    let err = send_project(&app.connect, &to, "stop0", &about, None, &file, &stop_before).await.unwrap_err();
+    assert_eq!(err, SEND_STOPPED);
+    {
+        let engine = machine.engine();
+        assert_eq!(engine.cancelled, ["stop0"]);
+        assert!(!engine.asked.iter().any(|req| matches!(req, Request::ProjectTake { .. })));
+    }
+
+    // Stopped after piece 0: cancelled there, no piece after piece 0 sent.
+    let stop_mid = Arc::new(AtomicBool::new(false));
+    let trigger = stop_mid.clone();
+    machine.engine().on_take = Some(Arc::new(move |id, index| {
+        if id == "stop1" && index == 0 {
+            trigger.store(true, Ordering::Release);
+        }
+    }));
+    let err = send_project(&app.connect, &to, "stop1", &about, None, &file, &stop_mid).await.unwrap_err();
+    assert_eq!(err, SEND_STOPPED);
+    {
+        let engine = machine.engine();
+        assert!(engine.cancelled.iter().any(|id| id == "stop1"));
+        assert!(!engine.projects.contains_key("stop1"));
+        let sent_indices: Vec<u32> = engine
+            .asked
+            .iter()
+            .filter_map(|req| match req {
+                Request::ProjectTake { id, index, .. } if id == "stop1" => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_indices, [0], "no piece after the stop was sent");
+    }
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn a_pack_that_is_not_as_it_was_made_is_not_sent() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::elsewhere::send_project;
+    use octet_core::proto::ProjectSent;
+
+    let server = Server::start("project-mismatch-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    let app = open(scratch("project-mismatch"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let file = app.paths.root().join("pack-short");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"short").unwrap();
+
+    let stop = AtomicBool::new(false);
+    let about = ProjectSent { name: "garden".into(), size: 999, ..Default::default() };
+    let expected = "The packed copy of garden is no longer as it was made, so it was not sent. Try again.";
+    let asked = machine.engine().asked.len();
+
+    let err = send_project(&app.connect, &to, "t1", &about, None, &file, &stop).await.unwrap_err();
+    assert_eq!(err, expected);
+
+    let missing = app.paths.root().join("pack-missing");
+    let err = send_project(&app.connect, &to, "t2", &about, None, &missing, &stop).await.unwrap_err();
+    assert_eq!(err, expected);
+    assert_eq!(machine.engine().asked.len(), asked, "nothing went to the machine");
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn what_is_too_big_is_not_sent() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::elsewhere::send_project;
+    use octet_core::proto::{ProjectSent, PROJECT_SEND_MOST};
+
+    let server = Server::start("project-big-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    let app = open(scratch("project-big"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let file = app.paths.root().join("pack-big");
+    let stop = AtomicBool::new(false);
+    let about = ProjectSent { name: "giant".into(), size: PROJECT_SEND_MOST + 1, ..Default::default() };
+    let asked = machine.engine().asked.len();
+
+    let err = send_project(&app.connect, &to, "t1", &about, None, &file, &stop).await.unwrap_err();
+    assert_eq!(err, "giant is larger than 2 GB, which is the most that can be copied to another computer.");
+    assert_eq!(machine.engine().asked.len(), asked, "nothing went to the machine");
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn the_engines_refusal_comes_back_as_it_is() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::elsewhere::send_project;
+    use octet_core::proto::ProjectSent;
+
+    let server = Server::start("project-refuse-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    machine.engine().refuse = Some("There is already a folder called garden there.".into());
+    let app = open(scratch("project-refuse"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let file = app.paths.root().join("pack-refuse");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"bundle").unwrap();
+    let about = ProjectSent { name: "garden".into(), size: 6, ..Default::default() };
+    let stop = AtomicBool::new(false);
+
+    let err = send_project(&app.connect, &to, "t1", &about, None, &file, &stop).await.unwrap_err();
+    assert_eq!(err, "There is already a folder called garden there.");
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[test]
+fn takes_projects_and_too_old_for_projects() {
+    use crate::elsewhere::{takes_projects, too_old_for_projects};
+
+    assert!(!takes_projects(&[]));
+    assert!(!takes_projects(&["attachments".into(), "folders".into()]));
+    assert!(takes_projects(&["attachments".into(), "project_send".into()]));
+    assert_eq!(
+        too_old_for_projects("Work PC"),
+        "Work PC runs an older Octet that cannot take a project from another computer. Update Octet there."
+    );
+}
+
+#[tokio::test]
+async fn a_stop_is_heard_while_a_piece_waits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::elsewhere::{send_project, SEND_STOPPED};
+    use octet_core::proto::ProjectSent;
+
+    let server = Server::start("project-silent-stop-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    machine.engine().silent = true;
+    let app = open(scratch("project-silent-stop"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let to = app.connect.elsewhere(Some(machine.id())).await.unwrap().expect("another computer");
+    let file = app.paths.root().join("pack-silent");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"bundle-bytes").unwrap();
+    let about = ProjectSent { name: "garden".into(), size: 12, ..Default::default() };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let connect = app.connect.clone();
+    let flag = stop.clone();
+    let task =
+        tokio::spawn(async move { send_project(&connect, &to, "silent1", &about, None, &file, &flag).await });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.store(true, Ordering::Release);
+
+    let err = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .expect("stopped copy returns within 8 s")
+        .expect("task did not panic")
+        .unwrap_err();
+    assert_eq!(err, SEND_STOPPED);
+
+    {
+        let engine = machine.engine();
+        assert!(
+            engine
+                .asked
+                .iter()
+                .any(|req| matches!(req, Request::ProjectTake { id, index: 0, .. } if id == "silent1")),
+            "piece 0 reached the silent engine"
+        );
+        assert!(
+            engine
+                .asked
+                .iter()
+                .any(|req| matches!(req, Request::ProjectCloneCancel { id } if id == "silent1")),
+            "cancel reached the silent engine"
+        );
+    }
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}

@@ -789,6 +789,8 @@ impl App {
             Notification::SignInSaid { .. } | Notification::SignInDone { .. } => {}
             // A clone is followed by the window that started it.
             Notification::ProjectCloneSaid { .. } | Notification::ProjectCloneDone { .. } => {}
+            // Packing a project is followed by the window that asked for it.
+            Notification::ProjectPackSaid { .. } | Notification::ProjectPackDone { .. } => {}
             // For the link to Octet Connect; this screen has nothing to carry.
             Notification::SharedChanged {} => {}
             // What is signed in on the other machines is offered in the app

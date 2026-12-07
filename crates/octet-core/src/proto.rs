@@ -227,7 +227,10 @@ pub struct Welcome {
 ///   `QuestionResolved`, `ThreadMeta::asks_question`), answered or closed
 ///   by a window (`Request::Answer`); Octet's own tool `ask` reaches the
 ///   engine as `Request::AskTool`
-pub const CAPABILITIES: [&str; 43] = [
+/// - `project_send`: a project folder can be copied here from another computer
+///   of the person's, in pieces (`Request::ProjectTake`), and unpacked like a
+///   clone
+pub const CAPABILITIES: [&str; 44] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -271,6 +274,7 @@ pub const CAPABILITIES: [&str; 43] = [
     "project_servers",
     "secrets",
     "questions",
+    "project_send",
 ];
 
 /// The longest a project's name may be, in characters (`Request::ProjectSet`).
@@ -375,6 +379,11 @@ impl Request {
             | Request::ProjectOrigin { .. }
             // A clone that is no longer under way is not stopped again.
             | Request::ProjectCloneCancel { .. }
+            // Dropping a pack twice changes nothing.
+            | Request::ProjectPackDrop { .. }
+            // A piece that was taken already is taken again as nothing: the
+            // copy knows by its own id and the piece's number.
+            | Request::ProjectTake { .. }
             // A piece that was taken already is taken again as nothing: the
             // upload knows by its own id and the piece's number.
             | Request::AttachmentPut { .. }
@@ -509,6 +518,8 @@ impl Request {
             | Request::AutomationRun { .. }
             // Sent again, it is answered with the first clone's id: one clone.
             | Request::ProjectClone { .. }
+            // Sent again, it is answered with the first pack's id: one pack.
+            | Request::ProjectPack { .. }
             // Sent again, it is answered with the first thread: one thread.
             | Request::ThreadAdopt { .. }
             // Sent again, it is answered as the first: one download (a
@@ -668,6 +679,10 @@ impl Request {
             // Octet's own tool `ask`, as its server tools: asked by the
             // thread's own tool server on this computer.
             Request::AskTool { .. } => Access::Here,
+            // Packing reads a folder of this computer into a file here that
+            // only a window at this computer reads, and dropping it cleans
+            // that file up.
+            Request::ProjectPack { .. } | Request::ProjectPackDrop { .. } => Access::Here,
 
             Request::ThreadList { .. }
             | Request::ThreadSubscribe { .. }
@@ -842,6 +857,8 @@ impl Request {
             // It starts git and writes a folder.
             | Request::ProjectClone { .. }
             | Request::ProjectCloneCancel { .. }
+            // It writes a folder onto this computer.
+            | Request::ProjectTake { .. }
             // It writes a file onto this computer.
             | Request::AttachmentPut { .. }
             // It makes a thread.
@@ -1461,6 +1478,52 @@ pub enum Request {
     /// putting it on another machine (`Response::ProjectOrigin`).
     ProjectOrigin {
         cwd: PathBuf,
+    },
+    /// One piece of a project that a window elsewhere copies onto this
+    /// computer (capability `project_send`). Pieces come in order from 0,
+    /// each sent once the one before was answered; a piece taken already is
+    /// answered again and changes nothing, so a piece can always be sent
+    /// again, also over another connection. The first piece says what the
+    /// project is (`about`) and where it goes (`into`); with the last one it
+    /// is unpacked, shown and stopped as a clone is:
+    /// `Notification::ProjectCloneSaid` and `ProjectCloneDone` with this
+    /// `id`, and `Request::ProjectCloneCancel`.
+    ProjectTake {
+        /// The copy's own name, made up by the window: 1 to 64 letters,
+        /// digits, `-` and `_`.
+        id: String,
+        #[serde(default)]
+        index: u32,
+        /// This is the last piece.
+        #[serde(default)]
+        last: bool,
+        /// The piece, in base64: at most [`ATTACHMENT_PUT_PIECE`] characters.
+        #[serde(default)]
+        data: String,
+        /// What the project is. Needed with piece 0, ignored with the others.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<ProjectSent>,
+        /// The whole path of a folder of this computer that is not there yet
+        /// or is empty. Left out: `<projects folder>/<the project's name>`.
+        /// Read with piece 0 only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        into: Option<PathBuf>,
+    },
+    /// Pack the project in a folder of this computer into one file, to copy it
+    /// to another computer (capability `project_send`). Answered at once with
+    /// the pack's id (`Response::ProjectPack`); what is said while it is packed
+    /// follows as `Notification::ProjectPackSaid` and the end as
+    /// `Notification::ProjectPackDone`. The file is kept under Octet's home
+    /// until it is dropped (`Request::ProjectPackDrop`), for an hour at most. A
+    /// folder that is being packed already is not packed twice. Only asked at
+    /// the computer itself.
+    ProjectPack {
+        cwd: PathBuf,
+    },
+    /// Give a pack up or away: packing stops if it is under way, and the file
+    /// is deleted.
+    ProjectPackDrop {
+        id: String,
     },
     /// One piece of a file a window elsewhere puts on this computer, to
     /// attach it to a message here. Pieces come in order from 0, each sent
@@ -2839,6 +2902,42 @@ pub struct Origin {
     pub setup: Option<String>,
 }
 
+/// The most a project sent from another computer may be, as it travels (2 GiB).
+pub const PROJECT_SEND_MOST: u64 = 2 * 1024 * 1024 * 1024;
+
+/// What a project that travels from one computer to another is, besides its
+/// files (made by `octet_workspace::send::pack`, read by `unpack`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectSent {
+    /// The folder's own name.
+    #[serde(default)]
+    pub name: String,
+    /// It is a git project (its top folder). `false`: plain files; no
+    /// repository is made there.
+    #[serde(default)]
+    pub git: bool,
+    /// The branch that is checked out; `None` when none is (or it is not a git
+    /// project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit it is on, 40 or 64 hex digits; `None` without commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The address of its remote `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The branch of `origin` its branch follows (`main`, not `origin/main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    /// The text of its `.git/info/exclude` (files kept out of git on that
+    /// computer only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<String>,
+    /// How many bytes the file that carries it has.
+    #[serde(default)]
+    pub size: u64,
+}
+
 /// Which item of the shared set: its kind (`profile`, `setting`, `rules`,
 /// `skill`, `agent`, `command`, … — text, so that a machine can meet a
 /// kind it does not know) and its name within that kind.
@@ -3439,6 +3538,15 @@ pub enum Response {
     },
     /// Where a project came from (`Request::ProjectOrigin`).
     ProjectOrigin(Origin),
+    /// A piece of a project was taken (`Request::ProjectTake`): where the
+    /// project goes.
+    ProjectTake {
+        path: PathBuf,
+    },
+    /// Packing has begun (`Request::ProjectPack`): the id its notices carry.
+    ProjectPack {
+        id: String,
+    },
     /// A piece of a file was taken (`Request::AttachmentPut`); with the
     /// last one, where the whole file now is on this computer.
     AttachmentPut {
@@ -4071,6 +4179,22 @@ pub enum Notification {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// What is said while a project is packed (`Request::ProjectPack`):
+    /// Octet's own lines, and what was left out.
+    ProjectPackSaid {
+        id: String,
+        text: String,
+    },
+    /// Packing has ended: with what the project is (the file is
+    /// `<home>/project-send/out/<id>`), or with one sentence saying why it was
+    /// not packed.
+    ProjectPackDone {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<ProjectSent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -5232,6 +5356,35 @@ mod tests {
         serde_json::to_value(value).unwrap()
     }
 
+    #[test]
+    fn project_sent_keeps_its_shape() {
+        assert_eq!(serde_json::from_value::<ProjectSent>(json!({})).unwrap(), ProjectSent::default());
+        let plain = ProjectSent { name: "notes".into(), size: 42, ..Default::default() };
+        assert_eq!(written(&plain), json!({ "name": "notes", "git": false, "size": 42 }));
+        let full = ProjectSent {
+            name: "octet".into(),
+            git: true,
+            branch: Some("main".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            origin: Some("https://github.com/AceRifle/octet.git".into()),
+            upstream: Some("main".into()),
+            exclude: Some("AGENTS.md\n".into()),
+            size: 12_345,
+        };
+        let shape = json!({
+            "name": "octet",
+            "git": true,
+            "branch": "main",
+            "head": "0123456789abcdef0123456789abcdef01234567",
+            "origin": "https://github.com/AceRifle/octet.git",
+            "upstream": "main",
+            "exclude": "AGENTS.md\n",
+            "size": 12_345,
+        });
+        assert_eq!(written(&full), shape);
+        assert_eq!(serde_json::from_value::<ProjectSent>(shape).unwrap(), full);
+    }
+
     /// A project's servers (capability `project_servers`): no request or
     /// answer holds a private key; the passphrase is never written down nor
     /// printed, and comes from this computer only.
@@ -6229,7 +6382,8 @@ mod tests {
                 "github_accounts",
                 "project_servers",
                 "secrets",
-                "questions"
+                "questions",
+                "project_send"
             ])
         );
 
@@ -7814,6 +7968,79 @@ mod tests {
         let services =
             Response::CloudSpeechModels(vec![CloudSpeechModel { id: "a/b".into(), name: "B".into() }]);
         assert_eq!(written(&services), json!({ "cloud_speech_models": [{ "id": "a/b", "name": "B" }] }));
+    }
+
+    #[test]
+    fn the_request_for_sending_a_project_keeps_its_shape_and_is_sorted() {
+        let read = |value: Value| serde_json::from_value::<Request>(value).unwrap();
+        let full = json!({
+            "project_take": {
+                "id": "c1",
+                "index": 2,
+                "last": true,
+                "data": "aGk=",
+                "about": {
+                    "name": "app",
+                    "git": true,
+                    "branch": "main",
+                    "size": 1024
+                },
+                "into": "/srv/app"
+            }
+        });
+        assert_eq!(written(&read(full.clone())), full);
+        let bare = read(json!({ "project_take": { "id": "c1" } }));
+        assert_eq!(
+            written(&bare),
+            json!({ "project_take": { "id": "c1", "index": 0, "last": false, "data": "" } })
+        );
+        assert!(matches!(
+            bare,
+            Request::ProjectTake {
+                id,
+                index: 0,
+                last: false,
+                data,
+                about: None,
+                into: None,
+            } if id == "c1" && data.is_empty()
+        ));
+
+        assert_eq!(read(full.clone()).access(), Access::Act);
+        assert_eq!(read(full).repeat(), Repeat::Again);
+        assert!(CAPABILITIES.contains(&"project_send"));
+
+        let answer = Response::ProjectTake { path: "/home/me/projects/app".into() };
+        assert_eq!(written(&answer), json!({ "project_take": { "path": "/home/me/projects/app" } }));
+
+        let pack = json!({ "project_pack": { "cwd": "/work/app" } });
+        assert_eq!(written(&read(pack.clone())), pack);
+        assert_eq!(read(pack.clone()).access(), Access::Here);
+        assert_eq!(read(pack).repeat(), Repeat::Engine);
+
+        let drop_pack = json!({ "project_pack_drop": { "id": "pk1" } });
+        assert_eq!(written(&read(drop_pack.clone())), drop_pack);
+        assert_eq!(read(drop_pack.clone()).access(), Access::Here);
+        assert_eq!(read(drop_pack).repeat(), Repeat::Again);
+
+        let pack_answer = Response::ProjectPack { id: "pk1".into() };
+        assert_eq!(written(&pack_answer), json!({ "project_pack": { "id": "pk1" } }));
+
+        let said = Notification::ProjectPackSaid { id: "pk1".into(), text: "Packing…".into() };
+        assert_eq!(written(&said), json!({ "project_pack_said": { "id": "pk1", "text": "Packing…" } }));
+
+        let done_ok = Notification::ProjectPackDone {
+            id: "pk1".into(),
+            about: Some(ProjectSent { name: "app".into(), git: true, size: 1024, ..Default::default() }),
+            error: None,
+        };
+        assert_eq!(
+            written(&done_ok),
+            json!({ "project_pack_done": { "id": "pk1", "about": { "name": "app", "git": true, "size": 1024 } } })
+        );
+        let done_err =
+            Notification::ProjectPackDone { id: "pk1".into(), about: None, error: Some("No.".into()) };
+        assert_eq!(written(&done_err), json!({ "project_pack_done": { "id": "pk1", "error": "No." } }));
     }
 
     #[test]

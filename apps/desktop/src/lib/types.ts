@@ -1091,6 +1091,26 @@ export type Request =
   /** Where the project in a folder of that computer came from, for putting it on another machine (answers with `project_origin`). */
   | { project_origin: { cwd: string } }
   /**
+   * One piece of a project copied onto this computer from another (capability
+   * `project_send`). Pieces come in order from 0, at most `ATTACHMENT_PUT_PIECE`
+   * characters of base64 each; piece 0 carries `about` (and optional `into`).
+   * With the last piece, unpacking begins and is followed/stopped like a clone.
+   */
+  | {
+      project_take: {
+        id: string;
+        index: number;
+        last: boolean;
+        data: string;
+        about?: ProjectSent | null;
+        into?: string | null;
+      };
+    }
+  /** Pack the project in a folder of this computer into one file to copy elsewhere (answers with `project_pack`; progress/end come as notices). */
+  | { project_pack: { cwd: string } }
+  /** Give a pack up or away: stop packing if under way and delete the file. */
+  | { project_pack_drop: { id: string } }
+  /**
    * One piece of a file put on the computer to attach it there (capability
    * `attachments`). The app's program does this for the page (`attachTo`).
    * Pieces go in order from 0, at most `ATTACHMENT_PUT_PIECE` characters
@@ -1389,6 +1409,8 @@ export type Capability =
   | "secrets"
   /** The AI's questions with choices (`question_request`, `question_resolved`, `answer`). */
   | "questions"
+  /** Copying a project folder here from another computer in pieces (`project_take`). */
+  | "project_send"
   | "guard"
   | "carry_on"
   | "written_texts"
@@ -1411,6 +1433,8 @@ export const ATTACHMENT_PUT_PIECE = 256 * 1024;
 export const ATTACHMENT_GET_PIECE = 192 * 1024;
 /** The largest file that can be put on, or fetched from, another computer (25 MiB). */
 export const ATTACHMENT_MOST = 25 * 1024 * 1024;
+/** The largest packed project that can be copied to another computer (2 GiB). */
+export const PROJECT_SEND_MOST = 2 * 1024 * 1024 * 1024;
 /** The most messages `thread_adopt` brings in. */
 export const ADOPT_MESSAGES = 5_000;
 /** The most text (bytes of UTF-8) those messages may be together. */
@@ -1422,6 +1446,18 @@ export interface AdoptedMessage {
   role: "user" | "assistant";
   text: string;
   ts?: string | null;
+}
+
+/** What a packed project folder is (`project_take`). */
+export interface ProjectSent {
+  name: string;
+  git: boolean;
+  branch?: string | null;
+  head?: string | null;
+  origin?: string | null;
+  upstream?: string | null;
+  exclude?: string | null;
+  size: number;
 }
 
 /** Where a project came from (the answer to `project_origin`). */
@@ -1633,6 +1669,10 @@ export type Response =
   /** A clone has begun: the id its notices carry, and the folder it goes into. */
   | { project_clone: { id: string; path: string } }
   | { project_origin: Origin }
+  /** A piece of a project was taken (`project_take`): where the project goes. */
+  | { project_take: { path: string } }
+  /** Packing has begun (`project_pack`): the id its notices carry. */
+  | { project_pack: { id: string } }
   | { github_accounts: GithubAccount[] }
   | { github_account: GithubAccount }
   | { github_logins: GithubLogin[] }
@@ -2006,6 +2046,10 @@ export type Notification =
   | { secrets: SecretList }
   /** A clone has ended: with the folder the project is in now, or with why it is not. */
   | { project_clone_done: { id: string; path?: string | null; error?: string | null } }
+  /** What is said while a project is packed (`project_pack`): Octet's own lines, and what was left out. */
+  | { project_pack_said: { id: string; text: string } }
+  /** Packing has ended: with what the project is, or with why it was not packed. */
+  | { project_pack_done: { id: string; about?: ProjectSent | null; error?: string | null } }
   /**
    * A picture of a tab this window follows (`jpeg`: base64). The next one comes only
    * after this one was acknowledged (`browser_ack` with this `seq`). `sharp`: the still

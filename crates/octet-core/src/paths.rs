@@ -157,6 +157,26 @@ impl Paths {
     pub fn attachments_incoming_dir(&self) -> PathBuf {
         self.attachments_dir().join(".incoming")
     }
+    /// Where projects copied between the person's computers are held while
+    /// they travel (`Request::ProjectTake`).
+    pub fn project_send_dir(&self) -> PathBuf {
+        self.root.join("project-send")
+    }
+    /// Where a project sent from another computer arrives, piece by piece,
+    /// before it is unpacked (one file per copy, named by its id).
+    pub fn project_send_in_dir(&self) -> PathBuf {
+        self.project_send_dir().join("in")
+    }
+    /// Where projects packed on this computer wait to be read and sent to
+    /// another computer (`Request::ProjectPack`).
+    pub fn project_send_out_dir(&self) -> PathBuf {
+        self.project_send_dir().join("out")
+    }
+    /// The file holding one packed project (`Request::ProjectPack`). The
+    /// caller checks that `id` is plain (`octet_core::attachments::is_plain`).
+    pub fn project_pack_file(&self, id: &str) -> PathBuf {
+        self.project_send_out_dir().join(id)
+    }
     /// The speech models downloaded for dictation (see `octet-speech`).
     pub fn speech_dir(&self) -> PathBuf {
         self.root.join("speech")

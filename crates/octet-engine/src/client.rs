@@ -1848,6 +1848,44 @@ impl Client {
         }
     }
 
+    /// Put one piece of a project on the engine's computer; where the project goes.
+    pub async fn project_take(
+        &self,
+        id: &str,
+        index: u32,
+        last: bool,
+        data: String,
+        about: Option<&octet_core::proto::ProjectSent>,
+        into: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let request = Request::ProjectTake {
+            id: id.to_string(),
+            index,
+            last,
+            data,
+            about: about.cloned(),
+            into: into.map(Path::to_path_buf),
+        };
+        match self.request(request).await? {
+            Response::ProjectTake { path } => Ok(path),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Start packing the project in `cwd` on the engine's computer: the pack's id. What is said and the
+    /// end come as notices (`ProjectPackSaid`, `ProjectPackDone`).
+    pub async fn project_pack(&self, cwd: &Path) -> Result<String> {
+        match self.request(Request::ProjectPack { cwd: cwd.to_path_buf() }).await? {
+            Response::ProjectPack { id } => Ok(id),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Give a pack up or away: packing stops if it is under way, and the file is deleted.
+    pub async fn project_pack_drop(&self, id: &str) -> Result<()> {
+        self.expect_ok(Request::ProjectPackDrop { id: id.to_string() }).await
+    }
+
     /// Put one piece of a file on the engine's computer (`data`: its bytes
     /// in base64). With the last piece, where the whole file now is.
     pub async fn attachment_put(

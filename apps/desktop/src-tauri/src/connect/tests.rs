@@ -11,12 +11,14 @@ use octet_accounts::connect::CANNOT_LEAVE_ITSELF;
 use octet_accounts::secrets;
 use octet_connect::files::{self, Joined};
 use octet_connect::link::{self, LinkStatus};
-use octet_window::elsewhere::PIECE_BYTES;
+use octet_core::proto::ProjectSent;
+use octet_window::elsewhere::{too_old_for_projects, PIECE_BYTES, SEND_STOPPED};
 use octet_window::testing::{b64, done, png, scratch, status, until, App, Pretend, Server};
 use octet_window::{ConnectInfo, Membership, Reading};
 
 use super::Disk;
 use crate::attach::{send_files, AttachSource, Handed};
+use crate::project_send::{send_pack, Sending};
 
 /// A window on a scratch home, its place kept as the app keeps it.
 fn open(paths: octet_core::paths::Paths) -> App {
@@ -182,6 +184,153 @@ async fn a_file_is_not_sent_to_connects_copy_of_a_machine() {
     let refused =
         send_files(&app.paths, &handed, &app.connect, Some(machine.id()), vec![pasted]).await.unwrap_err();
     assert_eq!(refused, "Server is off. Connect's copy of its conversations can only be read.");
+
+    app.close();
+    drop(machine);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn a_pack_is_sent_to_another_computer_and_only_a_pack() {
+    let server = Server::start("desktop-send-pack-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    let mut old = Pretend::join(&server, "Old PC").await;
+    old.off();
+    old.capabilities = Some(vec!["attachments".into()]);
+    old.on();
+
+    let app = open(scratch("desktop-send-pack"));
+    let joined = app.connect.join(server.link(false).await, None).await.unwrap().joined.unwrap();
+    app.reaches(&machine.id()).await;
+    app.reaches(&old.id()).await;
+
+    let bytes: Vec<u8> = (0..(PIECE_BYTES + 500) as u32).map(|n| (n.wrapping_mul(5) % 251) as u8).collect();
+    let pack_file = app.paths.project_pack_file("pk1");
+    std::fs::create_dir_all(pack_file.parent().unwrap()).unwrap();
+    std::fs::write(&pack_file, &bytes).unwrap();
+    let about =
+        ProjectSent { name: "notes".into(), git: true, size: bytes.len() as u64, ..Default::default() };
+    let sending = Arc::new(Sending::default());
+
+    let dest = send_pack(
+        &app.paths,
+        &sending,
+        &app.connect,
+        machine.id(),
+        "pk1".into(),
+        "take1".into(),
+        about.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dest, std::path::PathBuf::from("/srv/projects/notes"));
+    {
+        let engine = machine.engine();
+        let (got_about, got_into, got_bytes) = engine.projects.get("take1").expect("project arrived");
+        assert_eq!(got_about, &about);
+        assert_eq!(got_into, &None);
+        assert_eq!(got_bytes, &bytes);
+    }
+
+    // Only plain ids are accepted.
+    for (pack, take) in [("../x", "take2"), ("pk1", "a/b")] {
+        let err = send_pack(
+            &app.paths,
+            &sending,
+            &app.connect,
+            machine.id(),
+            pack.into(),
+            take.into(),
+            about.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "That is not a copy this window can send.");
+    }
+
+    // This computer itself is refused.
+    let err = send_pack(
+        &app.paths,
+        &sending,
+        &app.connect,
+        joined.device,
+        "pk1".into(),
+        "take3".into(),
+        about.clone(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "A project is copied to another computer of yours, not to this one.");
+
+    // A machine without `project_send` gets `too_old_for_projects`.
+    let err =
+        send_pack(&app.paths, &sending, &app.connect, old.id(), "pk1".into(), "take4".into(), about, None)
+            .await
+            .unwrap_err();
+    assert_eq!(err, too_old_for_projects("Old PC"));
+
+    app.close();
+    drop((machine, old));
+    server.end().await;
+}
+
+#[tokio::test]
+async fn stopping_a_copy_this_window_sends() {
+    let server = Server::start("desktop-send-stop-hub").await;
+    let machine = Pretend::join(&server, "Server").await;
+    let app = open(scratch("desktop-send-stop"));
+    app.connect.join(server.link(false).await, None).await.unwrap();
+    app.reaches(&machine.id()).await;
+
+    let bytes: Vec<u8> =
+        (0..(2 * PIECE_BYTES + 500) as u32).map(|n| (n.wrapping_mul(11) % 251) as u8).collect();
+    let pack_file = app.paths.project_pack_file("pk1");
+    std::fs::create_dir_all(pack_file.parent().unwrap()).unwrap();
+    std::fs::write(&pack_file, &bytes).unwrap();
+    let about = ProjectSent { name: "notes".into(), size: bytes.len() as u64, ..Default::default() };
+
+    let sending = Arc::new(Sending::default());
+    let stopper = sending.clone();
+    machine.engine().on_take = Some(Arc::new(move |id, index| {
+        if id == "take1" && index == 0 {
+            stopper.stop("take1");
+        }
+    }));
+
+    let err = send_pack(
+        &app.paths,
+        &sending,
+        &app.connect,
+        machine.id(),
+        "pk1".into(),
+        "take1".into(),
+        about.clone(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, SEND_STOPPED);
+    assert!(machine.engine().cancelled.iter().any(|id| id == "take1"));
+
+    // The flag was taken out when sending ended, so the same `take` can be sent again.
+    machine.engine().on_take = None;
+    let dest = send_pack(
+        &app.paths,
+        &sending,
+        &app.connect,
+        machine.id(),
+        "pk1".into(),
+        "take1".into(),
+        about,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dest, std::path::PathBuf::from("/srv/projects/notes"));
+    assert_eq!(machine.engine().projects.get("take1").map(|(_, _, b)| b.as_slice()), Some(bytes.as_slice()));
 
     app.close();
     drop(machine);

@@ -11,24 +11,43 @@ import type { MachineState } from "../lib/machines";
 import { atTheComputer } from "../lib/phone";
 import { projectIn } from "../lib/projectpages";
 import {
+  besideChoices,
+  besideTicked,
   branchOf,
   canPutOn,
   CLONE_TITLE,
   cloneAddressFor,
   cloneLead,
+  COPY_BESIDE_OPEN,
+  COPY_INSTEAD,
+  COPY_TITLE,
+  copyBesideNote,
+  copyButton,
+  copyLead,
+  copyTravels,
   leftBehind,
   matchingGithubAccounts,
+  onlyHereAbout,
+  onlyHereWords,
+  orFetchTitle,
+  parentOf,
   putOnLead,
   putOnWords,
   resolveRemoteMatch,
+  sendTitle,
+  sentWords,
   SETUP_ABOUT,
   setupLine,
+  thenWords,
 } from "../lib/projects";
 import {
   allowSetup,
+  besideRemembered,
   can,
+  canSendTo,
   chooseProject,
   closeClone,
+  loadFoldersHere,
   loadOrigin,
   openProject,
   projectNameOf,
@@ -36,6 +55,7 @@ import {
   pushLocalForRemote,
   remoteLinksOf,
   startClone,
+  startSend,
   stopAllowingSetup,
   stopClone,
   useStore,
@@ -45,7 +65,7 @@ import { useUsableGithub } from "./FromGithub";
 import { Button, Choice, Icon, IconButton, Spinner } from "./ui";
 
 /** The project of this window on this computer: the thread on screen's, else the next new thread's. */
-function useProjectHere(): string | null {
+export function useProjectHere(): string | null {
   return useStore((state) => {
     const selected = state.selected;
     if (selected !== null && !(selected in state.home)) {
@@ -91,6 +111,174 @@ export function PutOnRow({
   return <Choice title={words.title} detail={words.detail} onClick={onClick} />;
 }
 
+/** The folders beside `localDir` on this computer; empty while loading, on error, or when it has no parent. */
+function useBesideChoices(localDir: string | null): { name: string; dir: string }[] {
+  const [found, setFound] = useState<{ project: string; choices: { name: string; dir: string }[] } | null>(null);
+  useEffect(() => {
+    if (localDir === null) return;
+    const parent = parentOf(localDir);
+    if (parent === null) return;
+    let current = true;
+    loadFoldersHere(parent).then(
+      (list) => {
+        if (current) setFound({ project: localDir, choices: besideChoices(localDir, list) });
+      },
+      () => {
+        if (current) setFound({ project: localDir, choices: [] });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [localDir]);
+  if (localDir === null || found?.project !== localDir) return [];
+  return found.choices;
+}
+
+/**
+ * Copy a folder of this computer to another computer through Connect: what
+ * travels, optional folders beside it (remembered per project), and the button
+ * that starts `startSend`.
+ */
+export function CopyFromHere({
+  machine,
+  localDir,
+  forDraft,
+  onStart,
+  primary = false,
+}: {
+  machine: MachineState;
+  /** The folder of this computer to copy. */
+  localDir: string;
+  forDraft: boolean;
+  /** Called as it starts (before `startSend`). */
+  onStart: () => void;
+  /** The button is the panel's main one. */
+  primary?: boolean;
+}) {
+  const name = useStore((state) => projectNameOf(state, localDir, null));
+  const canOrigin = useStore((state) => state.capabilities?.includes("projects") === true);
+  const [foundOrigin, setFoundOrigin] = useState<{ project: string; origin: Origin | null } | null>(null);
+  const [besideState, setBesideState] = useState<{
+    project: string;
+    choices: { name: string; dir: string }[];
+    ticked: string[];
+    open: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!canOrigin) return;
+    let current = true;
+    void loadOrigin(localDir).then((origin) => current && setFoundOrigin({ project: localDir, origin }));
+    return () => {
+      current = false;
+    };
+  }, [localDir, canOrigin]);
+
+  useEffect(() => {
+    const parent = parentOf(localDir);
+    if (parent === null) return;
+    let current = true;
+    loadFoldersHere(parent).then(
+      (list) => {
+        if (!current) return;
+        const choices = besideChoices(localDir, list);
+        const remembered = besideTicked(besideRemembered(localDir), choices);
+        setBesideState({
+          project: localDir,
+          choices,
+          ticked: remembered.map((entry) => entry.dir),
+          open: remembered.length > 0,
+        });
+      },
+      () => {
+        if (current) setBesideState({ project: localDir, choices: [], ticked: [], open: false });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [localDir]);
+
+  const origin = foundOrigin?.project === localDir ? foundOrigin.origin : null;
+  const activeBeside = besideState?.project === localDir ? besideState : null;
+  const choices = activeBeside?.choices ?? [];
+  const ticked = activeBeside?.ticked ?? [];
+  const besideOpen = activeBeside?.open ?? false;
+  const selected = choices.filter((entry) => ticked.includes(entry.dir));
+
+  const toggleChoice = (dir: string, checked: boolean) => {
+    setBesideState((prev) => {
+      if (prev === null || prev.project !== localDir) return prev;
+      const next = checked ? (prev.ticked.includes(dir) ? prev.ticked : [...prev.ticked, dir]) : prev.ticked.filter((item) => item !== dir);
+      return { ...prev, ticked: next };
+    });
+  };
+
+  return (
+    <>
+      <p className="panel-title">{COPY_TITLE}</p>
+      <p className="panel-note">{copyLead(machine.name)}</p>
+      <ul className="clone-left-behind">
+        {copyTravels(origin).map((line) => (
+          <li key={line}>{line}</li>
+        ))}
+      </ul>
+      {choices.length > 0 &&
+        (besideOpen ? (
+          <>
+            <div className="copy-beside">
+              {choices.map((choice) => (
+                <label key={choice.dir} className="check">
+                  <input
+                    type="checkbox"
+                    checked={ticked.includes(choice.dir)}
+                    onChange={(event) => toggleChoice(choice.dir, event.target.checked)}
+                  />
+                  <span>{choice.name}</span>
+                </label>
+              ))}
+            </div>
+            <p className="panel-note">{copyBesideNote(name, machine.name)}</p>
+          </>
+        ) : (
+          <div className="local-setup-alt">
+            <button
+              type="button"
+              className="link"
+              onClick={() =>
+                setBesideState((prev) => (prev !== null && prev.project === localDir ? { ...prev, open: true } : prev))
+              }
+            >
+              {COPY_BESIDE_OPEN}
+            </button>
+          </div>
+        ))}
+      <div className="local-setup-primary">
+        <Button
+          kind={primary ? "primary" : undefined}
+          size="small"
+          onClick={() => {
+            onStart();
+            void startSend(
+              machine.id,
+              localDir,
+              selected.map((entry) => entry.dir),
+              forDraft,
+            );
+          }}
+        >
+          {copyButton(
+            name,
+            machine.name,
+            selected.map((entry) => entry.name),
+          )}
+        </Button>
+      </div>
+    </>
+  );
+}
+
 /** Said before putting the project there: what will not be there, optional GitHub account, then the start. */
 export function PutOnConfirm({
   machine,
@@ -106,6 +294,8 @@ export function PutOnConfirm({
   onStart: () => void;
   onBack: () => void;
 }) {
+  const canSend = useStore((state) => canSendTo(state, machine.id));
+  const [copying, setCopying] = useState(false);
   const words = putOnWords(folderName(put.project), machine.name, put.origin);
   const branch = (put.origin.branch ?? "").trim();
   const githubAccounts = useUsableGithub(machine.id);
@@ -115,6 +305,19 @@ export function PutOnConfirm({
   const [pushing, setPushing] = useState(false);
   const [pushProblem, setPushProblem] = useState<string | null>(null);
   const id = useId();
+
+  if (copying && canSend) {
+    return (
+      <div className="clone-there">
+        <CopyFromHere machine={machine} localDir={put.project} forDraft={forDraft} onStart={onStart} primary />
+        <div className="panel-foot clone-actions">
+          <Button size="small" kind="quiet" onClick={() => setCopying(false)}>
+            Back
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   const launch = (pushFirst: boolean) => {
     setPushProblem(null);
@@ -192,6 +395,13 @@ export function PutOnConfirm({
           {pushing ? "Pushing…" : put.origin.unpushed === true ? `Push & put on ${machine.name}` : words.title}
         </Button>
       </div>
+      {canSend && (
+        <div className="local-setup-alt">
+          <button type="button" className="link" disabled={pushing} onClick={() => setCopying(true)}>
+            {COPY_INSTEAD}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -261,19 +471,35 @@ export function CloneForm({
   );
 }
 
-/** A clone under way on that computer: what git says, and Stop; or why it did not work. */
+/** A clone or copy under way on that computer: what git says, and Stop; or why it did not work. */
 export function CloneProgress() {
   const flow = useStore((state) => state.clone);
+  const home = useStore((state) => state.info?.home ?? null);
   if (flow === null) return null;
   const over = flow.problem !== null;
+  const send = flow.send ?? null;
+  const status = flow.stopping
+    ? "Stopping…"
+    : send !== null
+      ? send.phase === "sending"
+        ? sentWords(send.sent, send.size)
+        : "Working…"
+      : flow.id === null
+        ? `Asking ${flow.name}…`
+        : "Working…";
+  const waiting = send !== null && !over ? thenWords(send.waiting) : "";
   return (
     <div className="clone-there">
       <p className="panel-title">
-        {over ? `${flow.name} did not fetch the project` : `${flow.name} is fetching the project`}
+        {send !== null
+          ? sendTitle(flow)
+          : over
+            ? `${flow.name} did not fetch the project`
+            : `${flow.name} is fetching the project`}
       </p>
       <p className="panel-note clone-from mono" title={flow.address}>
-        {flow.address}
-        {flow.branch !== null && ` (branch ${flow.branch})`}
+        {send !== null ? shortPath(flow.address, home) : flow.address}
+        {send === null && flow.branch !== null && ` (branch ${flow.branch})`}
       </p>
       {flow.said.length > 0 && (
         <ul className="clone-said" aria-label={`What ${flow.name} says`}>
@@ -288,9 +514,10 @@ export function CloneProgress() {
         </p>
       ) : (
         <p className="panel-note clone-status" role="status">
-          <Spinner size={12} /> {flow.stopping ? "Stopping…" : flow.id === null ? `Asking ${flow.name}…` : "Working…"}
+          <Spinner size={12} /> {status}
         </p>
       )}
+      {waiting !== "" && <p className="panel-note">{waiting}</p>}
       <div className="panel-foot clone-actions">
         {over ? (
           <Button size="small" onClick={closeClone}>
@@ -330,6 +557,7 @@ export function LocalProjectSetup({
   const name = useStore((state) => projectNameOf(state, localDir, null));
   const canOrigin = useStore((state) => state.capabilities?.includes("projects") === true);
   const canFetch = useStore((state) => can(state, "projects", machine.id) && state.connect?.rights !== "look");
+  const canSend = useStore((state) => canSendTo(state, machine.id));
   const githubAccounts = useUsableGithub(machine.id);
   const [found, setFound] = useState<{ project: string; origin: Origin | null } | null>(null);
   const [chosenAccount, setChosenAccount] = useState<string>("");
@@ -384,12 +612,14 @@ export function LocalProjectSetup({
       <p className="panel-note clone-from" title={localDir}>
         {shortPath(localDir, home)}
       </p>
+      {canSend && <CopyFromHere machine={machine} localDir={localDir} forDraft={true} onStart={onStartClone} primary />}
       {checking ? (
         <p className="panel-note clone-status" role="status">
           <Spinner size={12} /> Checking folder…
         </p>
       ) : hasRemote ? (
         <>
+          {canSend && <p className="panel-title copy-or">{orFetchTitle(machine.name)}</p>}
           <p className="panel-note clone-from" title={origin.address}>
             {branch === "" ? `from ${origin.address}` : `from ${origin.address}, branch ${branch}`}
           </p>
@@ -433,7 +663,7 @@ export function LocalProjectSetup({
           <div className="local-setup-primary">
             {origin.unpushed === true ? (
               <>
-                <Button kind="primary" size="small" disabled={pushing} onClick={() => launch(true)}>
+                <Button kind={canSend ? undefined : "primary"} size="small" disabled={pushing} onClick={() => launch(true)}>
                   {pushing ? (
                     <>
                       <Spinner size={11} /> Pushing…
@@ -447,7 +677,7 @@ export function LocalProjectSetup({
                 </Button>
               </>
             ) : (
-              <Button kind="primary" size="small" disabled={pushing} onClick={() => launch(false)}>
+              <Button kind={canSend ? undefined : "primary"} size="small" disabled={pushing} onClick={() => launch(false)}>
                 Clone on {machine.name}
               </Button>
             )}
@@ -455,10 +685,12 @@ export function LocalProjectSetup({
         </>
       ) : (
         <>
-          <p className="panel-note">
-            {name} is not connected to a Git remote yet, so {machine.name} cannot clone it automatically. You can link
-            an existing folder on {machine.name}, or connect a GitHub repository in Project settings.
-          </p>
+          {!canSend && (
+            <p className="panel-note">
+              {name} is not connected to a Git remote yet, so {machine.name} cannot clone it automatically. You can link
+              an existing folder on {machine.name}, or connect a GitHub repository in Project settings.
+            </p>
+          )}
           {atTheComputer() && (
             <div className="local-setup-primary">
               <Button
@@ -502,6 +734,8 @@ export function LocalProjectOnRemoteBanner({ machine }: { machine: MachineState 
   const remoteLinks = useStore((state) => remoteLinksOf(state, machine.id));
   const canOrigin = useStore((state) => state.capabilities?.includes("projects") === true);
   const canFetch = useStore((state) => can(state, "projects", machine.id) && state.connect?.rights !== "look");
+  const canSend = useStore((state) => canSendTo(state, machine.id));
+  const beside = useBesideChoices(canSend ? localDir : null);
   const githubAccounts = useUsableGithub(machine.id);
   const clone = useStore((state) => (state.clone?.machine === machine.id ? state.clone : null));
   const [found, setFound] = useState<{ project: string; origin: Origin | null } | null>(null);
@@ -560,6 +794,10 @@ export function LocalProjectOnRemoteBanner({ machine }: { machine: MachineState 
 
   // Still checking the local folder's Git origin.
   if (canOrigin && found?.project !== localDir) return null;
+
+  const remembered = canSend ? besideTicked(besideRemembered(localDir), beside) : [];
+  const rememberedNames = remembered.map((entry) => entry.name);
+  const rememberedDirs = remembered.map((entry) => entry.dir);
 
   // Case B: Local project has a Git remote and the server can clone it.
   if (canFetch && canPutOn(origin)) {
@@ -626,13 +864,48 @@ export function LocalProjectOnRemoteBanner({ machine }: { machine: MachineState 
         >
           Put on {machine.name}
         </Button>
+        {canSend && (
+          <Button
+            size="small"
+            kind="quiet"
+            disabled={pushing}
+            title={copyButton(name, machine.name, rememberedNames)}
+            onClick={() => void startSend(machine.id, localDir, rememberedDirs, true)}
+          >
+            {COPY_TITLE}
+          </Button>
+        )}
         <IconButton icon="x" size={12} label="Dismiss" onClick={() => setDismissed(dismissKey)} />
       </div>
     );
   }
 
-  // Case C: Local project has no Git remote yet — point straight to Project settings to connect/create one on GitHub.
+  // Case C: Local project has no Git remote yet — offer copying from this PC (when able), else Project settings.
   if (canFetch) {
+    if (canSend) {
+      const hereWords = onlyHereWords(name);
+      return (
+        <div className="composer-note setup-line remote-project-line" role="status">
+          <Icon name="folder" size={14} />
+          <span className="setup-text">
+            <strong>{name}</strong>
+            {hereWords.startsWith(name) ? hereWords.slice(name.length) : ` ${hereWords}`}
+            <span className="setup-about">{onlyHereAbout(machine.name)}</span>
+          </span>
+          <Button
+            size="small"
+            kind="primary"
+            onClick={() => void startSend(machine.id, localDir, rememberedDirs, true)}
+          >
+            {copyButton(name, machine.name, rememberedNames)}
+          </Button>
+          <Button size="small" kind="quiet" onClick={() => openProject(localDir, null)}>
+            Project settings
+          </Button>
+          <IconButton icon="x" size={12} label="Dismiss" onClick={() => setDismissed(dismissKey)} />
+        </div>
+      );
+    }
     return (
       <div className="composer-note setup-line remote-project-line" role="status">
         <Icon name="folder" size={14} />

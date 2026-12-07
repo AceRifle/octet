@@ -25,6 +25,7 @@ import type {
   McpServerInfo,
   Notification,
   NotificationTap,
+  ProjectSent,
   StayConnected,
   Request,
   Response,
@@ -129,6 +130,15 @@ export interface Backend {
    * whose copy is read, one with an older Octet.
    */
   attachTo(machine: string, files: AttachSource[]): Promise<string[]>;
+  /**
+   * Send a project this computer's engine packed (`project_pack`) to `machine`, as the copy `take`.
+   * Resolves with the folder it goes into there once all of it was taken; what that computer then says
+   * comes as `project_clone_said` / `project_clone_done` with `take` as their id. How far it is:
+   * `Handlers.uploadProgress(take, sent, size)`. Rejects with a sentence.
+   */
+  sendProject(machine: string, pack: string, take: string, about: ProjectSent, into: string | null): Promise<string>;
+  /** Stop a copy this window is sending: its `sendProject` then rejects. */
+  stopSendingProject(take: string): Promise<void>;
   /** The page has drawn itself: show the window. */
   ready(): Promise<void>;
   /**
@@ -456,6 +466,8 @@ async function tauriBackend(): Promise<Backend> {
     connectSharedUse: (id) => call<SharedOverview>("connect_shared_use", { id }),
     connectSharedDrop: (id) => call<SharedOverview>("connect_shared_drop", { id }),
     attachTo: (machine, files) => call<string[]>("attach_to", { machine, files }),
+    sendProject: (machine, pack, take, about, into) => call<string>("send_project", { machine, pack, take, about, into }),
+    stopSendingProject: (take) => call<void>("send_project_stop", { take }),
     ready: () => call<void>("ready"),
     windowFrame: async () => {
       // (A program from before, or the phone's, does not know the question: no buttons.)

@@ -337,7 +337,7 @@ fn clone_as(job: &Cloning, stop: &AtomicBool, mut said: impl FnMut(&str)) -> Res
 
 /// What git writes, cut into lines at line ends and at the returns its
 /// progress uses.
-fn read_lines(mut from: impl Read, to: &mpsc::Sender<String>) {
+pub(crate) fn read_lines(mut from: impl Read, to: &mpsc::Sender<String>) {
     let mut buffer = [0u8; 4096];
     let mut line: Vec<u8> = Vec::new();
     loop {
@@ -363,14 +363,14 @@ fn read_lines(mut from: impl Read, to: &mpsc::Sender<String>) {
 }
 
 /// The step a line of progress is about (`Receiving objects`), if it is one.
-fn progress_of(line: &str) -> Option<&str> {
+pub(crate) fn progress_of(line: &str) -> Option<&str> {
     let (step, rest) = line.split_once(':')?;
     rest.trim_start().chars().next().filter(char::is_ascii_digit).map(|_| step)
 }
 
 /// Remove a folder that a clone made, also when git left files in it that
 /// may not be written to, and also when a program lets go of it late.
-fn remove_all(dir: &Path) {
+pub(crate) fn remove_all(dir: &Path) {
     for attempt in 0..40 {
         if std::fs::symlink_metadata(dir).is_err() || std::fs::remove_dir_all(dir).is_ok() {
             return;

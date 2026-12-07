@@ -466,6 +466,8 @@ export function phoneBackend(program: Backend, initialInfo?: AppInfo): PhoneLaye
       if (typeof path !== "string" || path === "") throw new Error(`${name} did not arrive.`);
       return path;
     },
+    sendProject: () => Promise.reject(new Error("A project is copied from a computer. This device has no project folders.")),
+    stopSendingProject: async () => undefined,
     appInfo: async (): Promise<AppInfo> => {
       const info = await program.appInfo();
       const known = standIn === null ? null : await services(standIn);

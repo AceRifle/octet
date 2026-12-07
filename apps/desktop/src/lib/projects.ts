@@ -4,7 +4,21 @@
 // screens so they can be tested.
 
 import { folderName } from "./format";
-import type { GithubAccount, GithubRepository, Origin } from "./types";
+import type { FolderList, GithubAccount, GithubRepository, Origin } from "./types";
+
+/** A copy of a folder of this computer to another one, while it is under way (inside `CloneFlow`). */
+export interface SendFlow {
+  phase: "packing" | "sending" | "unpacking";
+  /** The folder of this computer that travels now (whole path). */
+  folder: string;
+  /** How far the sending is, in bytes (both 0 outside "sending"). */
+  sent: number;
+  size: number;
+  /** The folders that come after this one (whole paths); the project itself is always the last. */
+  waiting: readonly string[];
+  /** The project all of this is for (whole path). */
+  project: string;
+}
 
 /** A clone under way in this window, on another computer (or, from GitHub, on this one). */
 export interface CloneFlow {
@@ -29,6 +43,8 @@ export interface CloneFlow {
   forDraft: boolean;
   /** The local folder on this PC being cloned onto another computer (for auto-linking when done). */
   localDir?: string | null;
+  /** Present when copying a folder from this computer instead of cloning from an address. */
+  send?: SendFlow | null;
 }
 
 /** How many of git's lines are shown. */
@@ -317,3 +333,171 @@ export function trustedWith(
 
 /** Said while the first message of a thread waits for its own copy (and the copy's set-up command). */
 export const GETTING_COPY_READY = "Getting this thread's copy ready…";
+
+// ───────────────────────── copying a folder from this PC to another computer ─────────────────────────
+
+export const COPY_TITLE = "Copy from this PC";
+
+export const COPY_INSTEAD = "Copy from this PC instead…";
+
+export const COPY_BESIDE_OPEN = "Also copy a folder beside it…";
+
+export const copyBesideNote = (name: string, machine: string): string =>
+  `Each one lands beside ${name} on ${machine}, so the two stay neighbours.`;
+
+export const orFetchTitle = (machine: string): string => `Or let ${machine} fetch it from GitHub`;
+
+export const COPY_ROW_DETAIL = "from this PC, as it is now";
+
+export const onlyHereWords = (name: string): string => `${name} is only on this PC (no Git remote yet).`;
+
+export const onlyHereAbout = (machine: string): string =>
+  ` Copy it to ${machine} as it is, or choose a folder there.`;
+
+export function thenWords(waiting: readonly string[]): string {
+  if (waiting.length === 0) return "";
+  return `Then: ${waiting.map(folderName).join(", ")}`;
+}
+
+export function copyAbout(hasRemote: boolean): string {
+  return hasRemote
+    ? "Start a thread on a connected computer so it keeps working even when this PC is off."
+    : "Copy this project to a connected computer so it keeps working even when this PC is off, or connect a GitHub repository above.";
+}
+
+export function besideTicked(
+  remembered: readonly string[],
+  choices: readonly { name: string; dir: string }[],
+): { name: string; dir: string }[] {
+  if (remembered.length === 0 || choices.length === 0) return [];
+  const wanted = new Set(remembered.map((name) => name.toLowerCase()));
+  return choices.filter((choice) => wanted.has(choice.name.toLowerCase()));
+}
+
+export const copyLead = (machine: string): string =>
+  `Octet sends the folder from this PC to ${machine} through Connect. Nothing needs to be on GitHub.`;
+
+export const NOT_SENT = "Not sent: what a .gitignore names, such as build folders and keys.";
+
+export function copyTravels(origin: Pick<Origin, "root"> | null | undefined): string[] {
+  if (typeof origin?.root === "string" && origin.root.trim() !== "") {
+    return [
+      "Its whole history, with every branch.",
+      "Changes you have not committed, and files that were never committed, such as notes.",
+      NOT_SENT,
+    ];
+  }
+  return ["Every file in the folder.", NOT_SENT];
+}
+
+export function copyButton(name: string, machine: string, beside: readonly string[]): string {
+  if (beside.length === 0) return `Copy ${name} to ${machine}`;
+  if (beside.length === 1) return `Copy ${name} and ${beside[0]} to ${machine}`;
+  return `Copy ${name} and ${beside.length} folders beside it to ${machine}`;
+}
+
+export function sendTitle(flow: Pick<CloneFlow, "name" | "problem" | "send">): string {
+  const send = flow.send;
+  if (send == null) return "";
+  if (flow.problem !== null) return `${folderName(send.project)} was not copied to ${flow.name}`;
+  if (send.phase === "packing") return `Getting ${folderName(send.folder)} ready to send`;
+  if (send.phase === "sending") return `Sending ${folderName(send.folder)} to ${flow.name}`;
+  return `${flow.name} is unpacking ${folderName(send.folder)}`;
+}
+
+const ONE_MB = 1024 * 1024;
+
+export function sentWords(sent: number, size: number): string {
+  const total = Math.max(0, size);
+  const done = Math.max(0, Math.min(sent, total));
+  if (total < ONE_MB) {
+    return `${Math.round(done / 1024)} of ${Math.round(total / 1024)} KB`;
+  }
+  return `${(done / ONE_MB).toFixed(1)} of ${(total / ONE_MB).toFixed(1)} MB`;
+}
+
+export const skippedLine = (name: string, machine: string): string =>
+  `${name} is already on ${machine}, so it was left as it is.`;
+
+export const alreadyThereWords = (name: string, where: string, machine: string): string =>
+  `${name} is already in ${where} on ${machine}. Choose that folder there, or rename it there first.`;
+
+export const besideProblem = (name: string, sentence: string): string =>
+  `${name} could not be copied: ${sentence}`;
+
+export const SEND_STOPPED = "The copy was stopped, and nothing of it was kept.";
+
+/** Whether a folder of that name is in the list (case-insensitive); `false` for `null`. */
+export function isThere(name: string, list: FolderList | null): boolean {
+  if (list === null) return false;
+  const want = name.trim().toLowerCase();
+  if (want === "") return false;
+  return (list.folders ?? []).some((entry) => entry.name.toLowerCase() === want);
+}
+
+/**
+ * The folders beside the project: every folder of the parent's list except the
+ * project itself and dot-folders, with whole paths built from `parentList.path`.
+ */
+export function besideChoices(project: string, parentList: FolderList | null): { name: string; dir: string }[] {
+  if (parentList === null) return [];
+  const base = parentList.path.trim();
+  if (base === "") return [];
+  const sep = base.includes("\\") || /^[a-zA-Z]:/.test(base) ? "\\" : "/";
+  const trimmedBase = base.replace(/[\\/]+$/, "");
+  const prefix = trimmedBase === "" ? sep : `${trimmedBase}${sep}`;
+  const projectKey = normalizeLocalPath(project);
+  const out: { name: string; dir: string }[] = [];
+  for (const entry of parentList.folders ?? []) {
+    if (entry.name.startsWith(".")) continue;
+    const dir = `${prefix}${entry.name}`;
+    if (projectKey !== "" && normalizeLocalPath(dir) === projectKey) continue;
+    out.push({ name: entry.name, dir });
+  }
+  return out;
+}
+
+/** The folder a folder is in, or `null` for a root. */
+export function parentOf(dir: string): string | null {
+  const trimmed = dir.trim();
+  if (trimmed === "") return null;
+  const windows = /^[a-zA-Z]:/.test(trimmed) || trimmed.includes("\\");
+  const sep = windows ? "\\" : "/";
+  const withoutTrailing = trimmed.replace(/[\\/]+$/, "");
+  if (withoutTrailing === "") return null;
+  if (windows && /^[a-zA-Z]:$/.test(withoutTrailing)) return null;
+  const cut = Math.max(withoutTrailing.lastIndexOf("/"), withoutTrailing.lastIndexOf("\\"));
+  if (cut < 0) return null;
+  if (cut === 0) return sep;
+  const up = withoutTrailing.slice(0, cut);
+  if (windows && /^[a-zA-Z]:$/.test(up)) return `${up}${sep}`;
+  return up;
+}
+
+const TAKE_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/** A fresh take id: `tk` followed by 22 characters of `a–z0–9`. */
+export function takeId(random: () => number = Math.random): string {
+  let id = "tk";
+  for (let i = 0; i < 22; i += 1) {
+    const at = Math.floor(Math.max(0, Math.min(0.999999999, random())) * TAKE_CHARS.length);
+    id += TAKE_CHARS[at]!;
+  }
+  return id;
+}
+
+/** The neighbours in the order given, without doubles and without the project, then the project. */
+export function sendQueue(project: string, beside: readonly string[]): string[] {
+  const projectKey = normalizeLocalPath(project);
+  const seen = new Set<string>();
+  if (projectKey !== "") seen.add(projectKey);
+  const out: string[] = [];
+  for (const dir of beside) {
+    const key = normalizeLocalPath(dir);
+    if (key === "" || seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  out.push(project);
+  return out;
+}

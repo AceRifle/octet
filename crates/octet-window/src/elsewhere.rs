@@ -14,12 +14,17 @@
 //! [`ATTACHMENT_MOST`]); a refusal comes back as its sentence.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use octet_core::model::{AttachmentKind, MAX_IMAGE_BYTES};
-use octet_core::proto::{Request, Response, ATTACHMENT_MOST, ATTACHMENT_PUT_PIECE};
+use octet_core::proto::{
+    ProjectSent, Request, Response, ATTACHMENT_MOST, ATTACHMENT_PUT_PIECE, PROJECT_SEND_MOST,
+};
 
 use super::{Connect, Elsewhere};
 
@@ -31,6 +36,13 @@ pub const PIECE_BYTES: usize = ATTACHMENT_PUT_PIECE / 4 * 3;
 pub const KEPT_MOST: u64 = 64 * 1024 * 1024;
 
 const UNEXPECTED: &str = "That computer gave an answer Octet did not expect.";
+/// How often `send_project` checks its stop flag while waiting for a piece's answer.
+const STOP_POLL: Duration = Duration::from_millis(100);
+/// How long `send_project` waits for the other machine to answer `ProjectCloneCancel`.
+const GIVE_UP_WAIT: Duration = Duration::from_secs(3);
+
+/// What a copy that was stopped ends with.
+pub const SEND_STOPPED: &str = "The copy was stopped, and nothing of it was kept.";
 
 /// Whether a machine can take files from another computer, by what it
 /// said it can do.
@@ -41,6 +53,20 @@ pub fn takes_files(capabilities: &[String]) -> bool {
 /// Said when a machine's Octet is from before files could be sent to it.
 pub fn too_old(name: &str) -> String {
     format!("{name} runs an older Octet that cannot take files from another computer. Update Octet there.")
+}
+
+/// Whether a machine can take a project copied from another computer, by
+/// what it said it can do.
+pub fn takes_projects(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|name| name == "project_send")
+}
+
+/// Said when a machine's Octet is from before projects could be copied to
+/// it.
+pub fn too_old_for_projects(name: &str) -> String {
+    format!(
+        "{name} runs an older Octet that cannot take a project from another computer. Update Octet there."
+    )
 }
 
 /// Said for a file that is larger than an engine takes this way.
@@ -89,6 +115,113 @@ pub async fn upload(
             return path.ok_or_else(|| UNEXPECTED.to_string());
         }
         from = end;
+        index += 1;
+    }
+}
+
+fn read_piece(path: &Path, offset: u64, want: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; want];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+async fn wait_stopped(stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+async fn give_up(connect: &Connect, to: &Elsewhere, take: &str) -> Result<PathBuf, String> {
+    let _ = tokio::time::timeout(
+        GIVE_UP_WAIT,
+        connect.request(Request::ProjectCloneCancel { id: take.to_string() }, Some(to.id.clone())),
+    )
+    .await;
+    Err(SEND_STOPPED.to_string())
+}
+
+/// Send the packed project in `file` to `to` in pieces, as the copy `take`
+/// (the id its notices there carry). `about` is what the engine that packed
+/// it said; `into`: a folder there, or none for that computer's projects
+/// folder. Tells the page how far it is after every piece (`tell_upload`,
+/// by `take`). Answers with where the project goes there. Setting `stop`
+/// gives the copy up there and ends with [`SEND_STOPPED`].
+pub async fn send_project(
+    connect: &Connect,
+    to: &Elsewhere,
+    take: &str,
+    about: &ProjectSent,
+    into: Option<PathBuf>,
+    file: &Path,
+    stop: &AtomicBool,
+) -> Result<PathBuf, String> {
+    if about.size > PROJECT_SEND_MOST {
+        return Err(format!(
+            "{} is larger than 2 GB, which is the most that can be copied to another computer.",
+            about.name
+        ));
+    }
+    let changed = || {
+        format!(
+            "The packed copy of {} is no longer as it was made, so it was not sent. Try again.",
+            about.name
+        )
+    };
+    let check_path = file.to_path_buf();
+    let expected_len = about.size;
+    let meta_ok = tokio::task::spawn_blocking(move || {
+        std::fs::metadata(&check_path).ok().is_some_and(|meta| meta.is_file() && meta.len() == expected_len)
+    })
+    .await
+    .unwrap_or(false);
+    if !meta_ok {
+        return Err(changed());
+    }
+
+    let mut index: u32 = 0;
+    let mut offset: u64 = 0;
+    let mut into = into;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return give_up(connect, to, take).await;
+        }
+        let want = (about.size - offset).min(PIECE_BYTES as u64) as usize;
+        let end = offset + want as u64;
+        let last = end == about.size;
+        let chunk = if want == 0 {
+            Vec::new()
+        } else {
+            let read_path = file.to_path_buf();
+            tokio::task::spawn_blocking(move || read_piece(&read_path, offset, want))
+                .await
+                .map_err(|_| changed())?
+                .map_err(|_| changed())?
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
+        let piece = Request::ProjectTake {
+            id: take.to_string(),
+            index,
+            last,
+            data,
+            about: (index == 0).then(|| about.clone()),
+            into: if index == 0 { into.take() } else { None },
+        };
+        let answered = tokio::select! {
+            biased;
+            answered = connect.request(piece, Some(to.id.clone())) => answered,
+            () = wait_stopped(stop) => return give_up(connect, to, take).await,
+        };
+        let path = match answered? {
+            Response::ProjectTake { path } => path,
+            _ => return Err(UNEXPECTED.to_string()),
+        };
+        connect.tell_upload(take, end, about.size);
+        if last {
+            return Ok(path);
+        }
+        offset = end;
         index += 1;
     }
 }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use octet_core::paths::Paths;
 
 /// What belongs to the program: removed on every uninstall.
-const PROGRAM: [&str; 23] = [
+const PROGRAM: [&str; 24] = [
     "bin",
     "versions",
     "app",
@@ -48,6 +48,8 @@ const PROGRAM: [&str; 23] = [
     // what publishing wrote (`octet connect publish`): the uninstall has
     // already unpublished, and it can all be made again.
     "connect/cloudflare",
+    // Scratch files of projects being copied between machines.
+    "project-send",
 ];
 
 /// What the user made: removed only when everything is to go.

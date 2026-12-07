@@ -8922,6 +8922,17 @@ button.detail-head:hover {
 .local-setup-alt {
   padding: 4px 8px 2px;
 }
+.copy-beside {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 4px 8px 2px;
+}
+.copy-or {
+  margin-top: 8px;
+}
 
 /* ───────────── the phone layout (lib/narrow.ts) ─────────────
    Below 720 px wide: one thing on screen at a time, worked with a thumb,

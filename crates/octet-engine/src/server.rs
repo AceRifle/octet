@@ -55,6 +55,7 @@ mod library;
 mod library_edit;
 mod project_merge;
 mod project_pages;
+mod project_send;
 mod project_servers;
 mod projects;
 mod provider_updates;
@@ -220,6 +221,8 @@ pub async fn serve(paths: Paths) -> Result<()> {
     engine.sign_in_terminals_stop();
     // No clone is left half made.
     engine.clones_stop().await;
+    // No pack is left half made.
+    engine.packs_stop().await;
     // Let the last answers reach their windows before the process ends.
     tokio::time::sleep(Duration::from_millis(200)).await;
     eprintln!("[{}] engine stopped", Utc::now());
@@ -492,6 +495,11 @@ struct Engine {
     keys: shared_secrets::KeyWork,
     /// Files being put here from another machine, piece by piece.
     uploads: attachments::Uploads,
+    /// Projects being copied here from another machine, piece by piece.
+    takes: project_send::Takes,
+    /// Projects being packed on this computer, or finished packs waiting to be
+    /// read and dropped (`Request::ProjectPack`).
+    packs: HashMap<String, project_send::Pack>,
     /// Recordings a phone hands here to have them written down, held in
     /// memory only (see dictation).
     dictation: dictation::Dictation,
@@ -606,6 +614,7 @@ impl Engine {
         // (Before the loop runs: a small file.)
         let joined = connect::read_joined(&paths.connect_dir());
         let uploads = attachments::Uploads::start(&paths);
+        let takes = project_send::Takes::start(&paths);
         // What one-off runs of an earlier engine left (a small folder).
         let _ = std::fs::remove_dir_all(paths.one_answer_dir());
         let dictation = dictation::Dictation::start(&paths);
@@ -651,6 +660,8 @@ impl Engine {
 
             keys: shared_secrets::KeyWork::start(),
             uploads,
+            takes,
+            packs: HashMap::new(),
             dictation,
             written: written::Written::default(),
             codex_shared,
@@ -832,6 +843,8 @@ impl Engine {
         self.check_secrets(now);
         self.check_link(now);
         self.check_uploads(now);
+        self.check_takes(now);
+        self.check_packs(now);
         self.check_dictations(now);
         self.check_codex_shared(now);
         self.deletions_go_on();
@@ -856,6 +869,7 @@ impl Engine {
             || self.has_terminals()
             || !self.sign_ins.is_empty()
             || !self.clones.is_empty()
+            || self.packs_under_way()
             || self.updates_under_way()
             || self.deletions_under_way()
             || self.settings.stay_on
@@ -1029,6 +1043,9 @@ impl Engine {
             Request::ProviderInstall { provider } => self.provider_install(reply, &provider),
             Request::Folders { path } => self.folders(reply, path),
             Request::ProjectOrigin { cwd } => self.project_origin(reply, cwd),
+            Request::ProjectTake { id, index, last, data, about, into } => {
+                self.project_take(reply, project_send::Piece { id, index, last, data, about, into })
+            }
             Request::SharedList {} => self.shared_list(reply),
             Request::SharedGet { keys } => self.shared_get(reply, keys),
             Request::SharedApply { items } => self.shared_apply(reply, items),
@@ -1557,6 +1574,8 @@ impl Engine {
                 self.project_clone(address, branch, into, account)
             }
             Request::ProjectCloneCancel { id } => Ok(self.project_clone_cancel(&id)),
+            Request::ProjectPack { cwd } => self.project_pack(cwd),
+            Request::ProjectPackDrop { id } => Ok(self.project_pack_drop(&id)),
             Request::Shutdown { for_update } => {
                 self.broadcast(&Notification::Stopping { for_update });
                 self.stop_upkeep();
@@ -1653,6 +1672,7 @@ impl Engine {
             | Request::AccountRemove { .. }
             | Request::Folders { .. }
             | Request::ProjectOrigin { .. }
+            | Request::ProjectTake { .. }
             | Request::SharedList {}
             | Request::SharedGet { .. }
             | Request::SharedApply { .. }

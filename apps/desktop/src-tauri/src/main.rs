@@ -12,6 +12,7 @@ mod attach;
 mod bridge;
 mod commands;
 mod connect;
+mod project_send;
 mod setup;
 mod typed;
 mod voice;
@@ -92,6 +93,7 @@ fn main() {
         .manage(bridge.clone())
         .manage(Arc::new(attach::Handed::default()))
         .manage(Arc::new(octet_window::elsewhere::Pictures::default()))
+        .manage(Arc::new(project_send::Sending::default()))
         .manage(voice)
         // Files dropped on the window: the page is told about them by the
         // window itself; here they are remembered as handed over, so that
@@ -150,6 +152,8 @@ fn main() {
             attach::read_image,
             attach::open_attached,
             attach::attach_to,
+            project_send::send_project,
+            project_send::send_project_stop,
             attach::save_mcp_server,
             attach::remove_mcp_server,
             voice::voice_models,

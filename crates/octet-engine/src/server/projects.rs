@@ -20,25 +20,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
-use octet_core::paths::safe_file_name;
+use octet_core::paths::{safe_file_name, Paths};
 use octet_core::proto::{GithubRepository, Notification, Response};
 use octet_workspace as git;
 
 use super::{ready, Engine, Msg, Reply};
 
-/// A clone that is under way.
+/// A clone (or an unpacking project copy) that is under way.
 pub(super) struct Clone {
-    address: String,
-    path: PathBuf,
+    pub(super) address: String,
+    pub(super) path: PathBuf,
     /// Set to stop git.
-    stop: Arc<AtomicBool>,
+    pub(super) stop: Arc<AtomicBool>,
     /// Set once git has gone and its folder is tidied away.
-    over: Arc<AtomicBool>,
+    pub(super) over: Arc<AtomicBool>,
     /// The note that names the folder git writes into.
-    note: PathBuf,
+    pub(super) note: PathBuf,
     /// Cloned as a GitHub account: the repository (when the address is on
     /// the account's GitHub) and the account's id, recorded once it is whole.
-    github: Option<(Option<GithubRepository>, String)>,
+    pub(super) github: Option<(Option<GithubRepository>, String)>,
 }
 
 /// `owner/name` alone, with no account to say which GitHub it is on.
@@ -49,6 +49,29 @@ const NEEDS_ACCOUNT: &str =
 const SCRATCH_MARK: &str = ".octet-clone-";
 /// How long clones get to stop when the engine leaves.
 const STOP_LIMIT: Duration = Duration::from_secs(10);
+
+/// Make the scratch folder path beside `path` (`.{name}.octet-clone-{last 8}`)
+/// and write the note at `<home>/clone/<note_id>` so the next engine removes it
+/// if this one ends without tidying up.
+pub(super) fn clone_scratch(
+    paths: &Paths,
+    path: &Path,
+    name: &str,
+    note_id: &str,
+    scratch_id: &str,
+) -> (PathBuf, PathBuf) {
+    let short = &scratch_id[scratch_id.len().saturating_sub(8)..];
+    let scratch = path.with_file_name(format!(".{name}{SCRATCH_MARK}{short}"));
+    // Should the engine end without tidying up, the next one finds here
+    // which folder was a clone's.
+    let note = paths.root().join("clone").join(note_id);
+    let noted = std::fs::create_dir_all(note.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| std::fs::write(&note, scratch.to_string_lossy().as_bytes()));
+    if let Err(err) = noted {
+        eprintln!("[{}] could not write down a clone: {err}", Utc::now());
+    }
+    (scratch, note)
+}
 
 impl Engine {
     /// The folder new projects go in.
@@ -111,16 +134,7 @@ impl Engine {
         }
 
         let id = octet_core::new_id();
-        let short = &id[id.len().saturating_sub(8)..];
-        let scratch = path.with_file_name(format!(".{name}{SCRATCH_MARK}{short}"));
-        // Should the engine end without tidying up, the next one finds here
-        // which folder was a clone's.
-        let note = self.paths.root().join("clone").join(&id);
-        let noted = std::fs::create_dir_all(note.parent().unwrap_or(Path::new(".")))
-            .and_then(|()| std::fs::write(&note, scratch.to_string_lossy().as_bytes()));
-        if let Err(err) = noted {
-            eprintln!("[{}] could not write down a clone: {err}", Utc::now());
-        }
+        let (scratch, note) = clone_scratch(&self.paths, &path, &name, &id, &id);
         let stop = Arc::new(AtomicBool::new(false));
         let over = Arc::new(AtomicBool::new(false));
         let inbox = self.inbox.clone();
@@ -168,7 +182,7 @@ impl Engine {
         Ok(Response::ProjectClone { id, path })
     }
 
-    fn clone_said(&mut self, id: &str, text: String) {
+    pub(super) fn clone_said(&mut self, id: &str, text: String) {
         let Some(clone) = self.clones.get(id) else { return };
         if clone.stop.load(Ordering::SeqCst) {
             return;
@@ -176,7 +190,7 @@ impl Engine {
         self.broadcast(&Notification::ProjectCloneSaid { id: id.to_string(), text });
     }
 
-    fn clone_ended(&mut self, id: &str, cloned: Result<git::Cloned>) {
+    pub(super) fn clone_ended(&mut self, id: &str, cloned: Result<git::Cloned>) {
         let Some(clone) = self.clones.remove(id) else { return };
         let _ = std::fs::remove_file(&clone.note);
         let (path, error) = match cloned {
@@ -196,10 +210,13 @@ impl Engine {
     }
 
     /// Stop a clone: git is stopped, and what it made is removed. The end
-    /// is told as for any clone (`ProjectCloneDone`, with why).
+    /// is told as for any clone (`ProjectCloneDone`, with why). A project
+    /// copy still arriving in pieces is dropped without a notice.
     pub(super) fn project_clone_cancel(&mut self, id: &str) -> Response {
         if let Some(clone) = self.clones.get(id) {
             clone.stop.store(true, Ordering::SeqCst);
+        } else {
+            self.project_take_cancel(id);
         }
         Response::Ok
     }

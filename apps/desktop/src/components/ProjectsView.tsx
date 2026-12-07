@@ -54,10 +54,10 @@ import { dragRegion, useWindowFrame } from "../lib/windowframe";
 import { BackButton } from "./Back";
 import { MissingMark, ProjectBadge, ThreadCard } from "./Sidebar";
 import { Button, Dialog, Icon, IconButton, Switch } from "./ui";
-import { canPutOn, matchingProjectOn } from "../lib/projects";
-import { can, closeClone, loadOrigin } from "../lib/store";
+import { canPutOn, copyAbout, copyButton, matchingProjectOn } from "../lib/projects";
+import { can, canSendTo, closeClone, loadOrigin } from "../lib/store";
 import type { Origin } from "../lib/types";
-import { CloneProgress, PutOnConfirm } from "./ProjectsThere";
+import { CloneProgress, CopyFromHere, PutOnConfirm } from "./ProjectsThere";
 import { WorkSection } from "./WorkToMerge";
 import { FROM_GITHUB } from "../lib/github";
 import { FromGithubPanel, useUsableGithub } from "./FromGithub";
@@ -469,6 +469,7 @@ function WorkRemotelyRow({ project }: { project: Project }) {
   const [puttingOn, setPuttingOn] = useState<MachineState | null>(null);
   const [following, setFollowing] = useState(false);
   const clone = useStore((state) => (puttingOn !== null && state.clone?.machine === puttingOn.id ? state.clone : null));
+  const canSendAny = useStore((state) => targets.some((target) => canSendTo(state, target.id)));
 
   useEffect(() => {
     if (!canOrigin || targets.length === 0) return;
@@ -498,9 +499,11 @@ function WorkRemotelyRow({ project }: { project: Project }) {
         <div className="setting-text">
           <p className="setting-title">Work on another computer</p>
           <p className="setting-about">
-            {hasRemote
-              ? "Start a thread on a connected computer so it keeps working even when this PC is off."
-              : "Connect or create a GitHub repository above to put this project on another computer."}
+            {canSendAny
+              ? copyAbout(hasRemote)
+              : hasRemote
+                ? "Start a thread on a connected computer so it keeps working even when this PC is off."
+                : "Connect or create a GitHub repository above to put this project on another computer."}
           </p>
         </div>
         <div className="setting-control remote-project-actions">
@@ -514,26 +517,47 @@ function WorkRemotelyRow({ project }: { project: Project }) {
               );
             }
             const fetchable = can(getState(), "projects", target.id);
-            if (!hasRemote || !fetchable) return null;
-            return (
-              <Button
-                key={target.id}
-                size="small"
-                icon="git-branch"
-                onClick={() => {
-                  setFollowing(false);
-                  setPuttingOn(target);
-                }}
-              >
-                Put on {target.name}
-              </Button>
-            );
+            if (hasRemote && fetchable) {
+              return (
+                <Button
+                  key={target.id}
+                  size="small"
+                  icon="git-branch"
+                  onClick={() => {
+                    setFollowing(false);
+                    setPuttingOn(target);
+                  }}
+                >
+                  Put on {target.name}
+                </Button>
+              );
+            }
+            if (!hasRemote && canSendTo(getState(), target.id)) {
+              return (
+                <Button
+                  key={target.id}
+                  size="small"
+                  icon="folder"
+                  onClick={() => {
+                    setFollowing(false);
+                    setPuttingOn(target);
+                  }}
+                >
+                  Copy to {target.name}
+                </Button>
+              );
+            }
+            return null;
           })}
         </div>
       </div>
-      {puttingOn !== null && hasRemote && (
+      {puttingOn !== null && (hasRemote || canSendTo(getState(), puttingOn.id)) && (
         <Dialog
-          title={`Put ${projectName(project)} on ${puttingOn.name}`}
+          title={
+            hasRemote
+              ? `Put ${projectName(project)} on ${puttingOn.name}`
+              : copyButton(projectName(project), puttingOn.name, [])
+          }
           onClose={() => {
             if (following && clone !== null && clone.done === null && clone.problem === null) return;
             setFollowing(false);
@@ -545,7 +569,7 @@ function WorkRemotelyRow({ project }: { project: Project }) {
         >
           {following && clone !== null && clone.done === null ? (
             <CloneProgress />
-          ) : (
+          ) : hasRemote ? (
             <PutOnConfirm
               machine={puttingOn}
               put={{ project: project.dir, origin }}
@@ -556,6 +580,16 @@ function WorkRemotelyRow({ project }: { project: Project }) {
                 setPuttingOn(null);
               }}
             />
+          ) : (
+            <div className="clone-there">
+              <CopyFromHere
+                machine={puttingOn}
+                localDir={project.dir}
+                forDraft={false}
+                onStart={() => setFollowing(true)}
+                primary
+              />
+            </div>
           )}
         </Dialog>
       )}

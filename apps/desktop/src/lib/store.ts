@@ -76,9 +76,17 @@ import { WRITTEN_TEXTS, writtenOn } from "./written";
 import { mergeUsage, type MergedUsage, type NotCounted, type UsageFrom } from "./library";
 import { serversOf, type ServerInput } from "./mcp";
 import { localServersWith } from "./shared";
+import { folderName } from "./format";
 import {
+  alreadyThereWords,
+  besideProblem,
+  isThere,
   normalizeLocalPath,
   resolveRemoteMatch,
+  SEND_STOPPED,
+  sendQueue,
+  skippedLine,
+  takeId,
   trustedWith,
   withSaid,
   type CloneFlow,
@@ -221,6 +229,7 @@ import type {
   PermissionMode,
   Profile,
   ProjectInfo,
+  ProjectSent,
   ProjectWork,
   Proposal,
   ProviderCatalog,
@@ -1483,6 +1492,8 @@ function takeIn(): void {
       } else if (flow.step?.id === note.sign_in_said.id) set({ signIn: { ...flow, said: note.sign_in_said.text, sending: false } });
     } else if ("project_clone_said" in note || "project_clone_done" in note) {
       cloneHeard(machine, note);
+    } else if ("project_pack_said" in note || "project_pack_done" in note) {
+      if (machine === null) packHeard(note);
     } else if (machine !== null && ("settings" in note || "automations" in note)) {
       // Another computer's settings and automations have no screen here yet.
     } else if ("accounts" in note) {
@@ -2327,6 +2338,18 @@ function changeUpload(id: string, patch: Partial<Upload>): void {
 
 /** The program says how far a file on its way is. */
 function uploadMoved(id: string, moved: { sent: number; size: number }): void {
+  const flow = state.clone;
+  if (
+    flow !== null &&
+    flow.send != null &&
+    flow.send.phase === "sending" &&
+    flow.id === id &&
+    flow.done === null &&
+    flow.problem === null
+  ) {
+    set({ clone: { ...flow, send: { ...flow.send, sent: moved.sent, size: moved.size } } });
+    return;
+  }
   for (const list of [...Object.values(state.attached), ...Object.values(state.asides).map((aside) => aside.attachments)]) {
     const upload = list.find((entry) => entry.upload?.id === id)?.upload;
     // (Once it has arrived or was refused, what is said late changes nothing.)
@@ -4018,6 +4041,9 @@ function lineLost(machine: string, name: string): void {
   }
   const clone = state.clone;
   if (clone !== null && clone.machine === machine && clone.done === null && clone.problem === null) {
+    if (clone.send != null) {
+      abandonSend(`The connection to ${name} was lost.`);
+    }
     set({
       clone: {
         ...clone,
@@ -6459,6 +6485,7 @@ export async function startClone(
     ...(localDir !== null ? { localDir } : {}),
   };
   cloneEarly = [];
+  abandonSend();
   set({ clone: flow });
   try {
     const response = await ask(
@@ -6482,8 +6509,26 @@ export async function startClone(
 
 /** A notice about a clone: a line of git's, or its end. */
 function cloneHeard(machine: string | null, note: Notification): void {
+  if (unpackWaiting !== null && unpackWaiting.machine === machine) {
+    const id = "project_clone_said" in note ? note.project_clone_said.id : "project_clone_done" in note ? note.project_clone_done.id : null;
+    if (id === unpackWaiting.id) {
+      if ("project_clone_said" in note) {
+        const flow = state.clone;
+        if (sendSerial === unpackWaiting.serial && flow !== null && flow.done === null && flow.problem === null) {
+          set({ clone: { ...flow, said: withSaid(flow.said, note.project_clone_said.text) } });
+        }
+        return;
+      }
+      if ("project_clone_done" in note) {
+        const waiting = unpackWaiting;
+        unpackWaiting = null;
+        waiting.resolve(note.project_clone_done);
+        return;
+      }
+    }
+  }
   const flow = state.clone;
-  if (flow === null || flow.machine !== machine) return;
+  if (flow === null || flow.send != null || flow.machine !== machine) return;
   const id = "project_clone_said" in note ? note.project_clone_said.id : "project_clone_done" in note ? note.project_clone_done.id : null;
   if (id === null) return;
   if (flow.id === null) {
@@ -6536,6 +6581,66 @@ export function cloneFromGithub(machine: string | null, repo: Pick<GithubRepo, "
 export function stopClone(): void {
   const flow = state.clone;
   if (flow === null || flow.done !== null || flow.problem !== null) return;
+  if (flow.send != null) {
+    const serial = activeSend?.serial;
+    const phase = flow.send.phase;
+    set({ clone: { ...flow, stopping: true } });
+    if (activeSend !== null) activeSend.stopped = true;
+    if (phase === "packing") {
+      const packId = activeSend?.packId ?? null;
+      activeSend?.cancelPack?.(packId !== null);
+      if (packId !== null) {
+        ask({ project_pack_drop: { id: packId } }, null).then(
+          () => {
+            const now = state.clone;
+            if (sendSerial === serial && now?.send != null && now.done === null && now.problem === null) {
+              set({ clone: { ...now, stopping: false, problem: SEND_STOPPED } });
+            }
+          },
+          (err: unknown) => {
+            const now = state.clone;
+            if (sendSerial === serial && now?.send != null && now.done === null && now.problem === null) {
+              set({ clone: { ...now, stopping: false, problem: messageOf(err) } });
+            }
+          },
+        );
+      } else {
+        const now = state.clone;
+        if (sendSerial === serial && now?.send != null && now.done === null && now.problem === null) {
+          set({ clone: { ...now, stopping: false, problem: SEND_STOPPED } });
+        }
+      }
+      return;
+    }
+    const take = flow.id;
+    if (phase === "sending") {
+      if (take !== null) {
+        if (activeSend !== null) activeSend.cancelSent = true;
+        run(
+          backend()
+            .then((api) => api.stopSendingProject(take))
+            .catch((err: unknown) => {
+              const now = state.clone;
+              if (sendSerial === serial && now?.id === take && now.done === null && now.problem === null) {
+                set({ clone: { ...now, stopping: false, problem: messageOf(err) } });
+              }
+            }),
+        );
+      }
+      return;
+    }
+    // unpacking
+    if (take !== null) {
+      if (activeSend !== null) activeSend.cancelSent = true;
+      ask({ project_clone_cancel: { id: take } }, flow.machine).catch((err: unknown) => {
+        const now = state.clone;
+        if (sendSerial === serial && now?.id === take && now.done === null && now.problem === null) {
+          set({ clone: { ...now, stopping: false, problem: messageOf(err) } });
+        }
+      });
+    }
+    return;
+  }
   if (flow.id === null) {
     // Not started there yet: it is given up as soon as it is.
     set({ clone: null });
@@ -6552,9 +6657,445 @@ export function stopClone(): void {
 export function closeClone(): void {
   const flow = state.clone;
   if (flow === null) return;
+  if (flow.send != null) {
+    abandonSend();
+    set({ clone: null });
+    return;
+  }
   // One that still runs is given up: nobody would see it end.
   if (flow.done === null && flow.problem === null) stopClone();
   set({ clone: null });
+}
+
+// ───────────────────────── copying a folder from this PC to another computer ─────────────────────────
+
+const SEND_BESIDE_KEY = "octet.sendBeside";
+
+/** Whether this window can copy a folder of this computer to `machine`. */
+export function canSendTo(from: State, machine: string): boolean {
+  return (
+    atTheComputer() &&
+    can(from, "project_send") &&
+    can(from, "project_send", machine) &&
+    from.connect?.rights !== "look"
+  );
+}
+
+function readSendBeside(): Record<string, string[]> {
+  const raw = remembered(SEND_BESIDE_KEY);
+  if (raw === null || raw === "") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(value)) continue;
+      const names = value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+      const norm = normalizeLocalPath(key);
+      if (norm !== "" && names.length > 0) out[norm] = names;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** The neighbours ticked for a project the last time (folder names), newest choice. */
+export function besideRemembered(project: string): string[] {
+  const key = normalizeLocalPath(project);
+  if (key === "") return [];
+  return readSendBeside()[key] ?? [];
+}
+
+export function rememberBeside(project: string, names: readonly string[]): void {
+  const key = normalizeLocalPath(project);
+  if (key === "") return;
+  const map = readSendBeside();
+  const clean = names.filter((name) => name.trim() !== "");
+  if (clean.length === 0) delete map[key];
+  else map[key] = clean;
+  remember(SEND_BESIDE_KEY, JSON.stringify(map));
+}
+
+let sendSerial = 0;
+
+let activeSend: {
+  serial: number;
+  machine: string;
+  phase: "packing" | "sending" | "unpacking";
+  packId: string | null;
+  takeId: string | null;
+  stopped: boolean;
+  cancelSent: boolean;
+  cancelPack: ((dropped: boolean) => void) | null;
+} | null = null;
+
+let packWaiting: {
+  serial: number;
+  id: string | null;
+  early: Notification[];
+  resolve: (end: { about?: ProjectSent | null; error?: string | null }) => void;
+} | null = null;
+
+let unpackWaiting: {
+  serial: number;
+  machine: string;
+  id: string;
+  resolve: (end: { path?: string | null; error?: string | null }) => void;
+} | null = null;
+
+/**
+ * Give up any send currently under way: bump the serial so it never touches
+ * `state.clone` again, cancel any in-flight upload or unpack on the far side,
+ * and settle every waiter so the run unwinds and drops its pack in `finally`.
+ */
+function abandonSend(reason = SEND_STOPPED): void {
+  sendSerial += 1;
+  const prev = activeSend;
+  activeSend = null;
+  if (prev !== null) {
+    prev.stopped = true;
+    if (!prev.cancelSent && prev.takeId !== null) {
+      if (prev.phase === "sending") {
+        prev.cancelSent = true;
+        const take = prev.takeId;
+        run(
+          backend()
+            .then((api) => api.stopSendingProject(take))
+            .catch(() => undefined),
+        );
+      } else if (prev.phase === "unpacking") {
+        prev.cancelSent = true;
+        ask({ project_clone_cancel: { id: prev.takeId } }, prev.machine).catch(() => undefined);
+      }
+    }
+  }
+  const pw = packWaiting;
+  packWaiting = null;
+  pw?.resolve({ error: reason });
+  const uw = unpackWaiting;
+  unpackWaiting = null;
+  uw?.resolve({ error: reason });
+}
+
+function packHeard(note: Notification): void {
+  if (packWaiting === null) return;
+  const id = "project_pack_said" in note ? note.project_pack_said.id : "project_pack_done" in note ? note.project_pack_done.id : null;
+  if (id === null) return;
+  if (packWaiting.id === null) {
+    packWaiting.early.push(note);
+    return;
+  }
+  if (id !== packWaiting.id) return;
+  if ("project_pack_said" in note) {
+    const flow = state.clone;
+    if (sendSerial === packWaiting.serial && flow?.send != null && flow.done === null && flow.problem === null) {
+      set({ clone: { ...flow, said: withSaid(flow.said, note.project_pack_said.text) } });
+    }
+    return;
+  }
+  if ("project_pack_done" in note) {
+    const waiting = packWaiting;
+    packWaiting = null;
+    waiting.resolve(note.project_pack_done);
+  }
+}
+
+/**
+ * Copy `project` (a folder of this computer) to `machine`, the folders in `beside` (whole paths of
+ * this computer) first. Shown as `state.clone` with `send`; when the project is there its folder is
+ * chosen as the next thread's there unless `forDraft` is false, and the link between the two folders
+ * is remembered, exactly as after a clone.
+ */
+export async function startSend(
+  machine: string,
+  project: string,
+  beside: readonly string[] = [],
+  forDraft = true,
+): Promise<void> {
+  const there = state.machines[machine];
+  if (there === undefined) return;
+  const initialQueue = sendQueue(project, beside);
+  rememberBeside(
+    project,
+    initialQueue.slice(0, -1).map((dir) => folderName(dir)),
+  );
+  abandonSend();
+  const mySerial = sendSerial;
+  const mine = {
+    serial: mySerial,
+    machine,
+    phase: "packing" as "packing" | "sending" | "unpacking",
+    packId: null as string | null,
+    takeId: null as string | null,
+    stopped: false,
+    cancelSent: false,
+    cancelPack: null as ((dropped: boolean) => void) | null,
+  };
+  activeSend = mine;
+
+  const [first, ...rest] = initialQueue;
+  set({
+    clone: {
+      machine,
+      name: there.name,
+      address: project,
+      branch: null,
+      id: null,
+      path: null,
+      said: [],
+      done: null,
+      problem: null,
+      stopping: false,
+      forDraft,
+      localDir: project,
+      send: {
+        phase: "packing",
+        folder: first!,
+        sent: 0,
+        size: 0,
+        waiting: rest,
+        project,
+      },
+    },
+  });
+
+  const stillActive = () =>
+    sendSerial === mySerial && !mine.stopped && state.clone?.send != null && state.clone.done === null && state.clone.problem === null;
+
+  const fail = (sentence: string) => {
+    const flow = state.clone;
+    if (sendSerial === mySerial && flow?.send != null && flow.done === null && flow.problem === null) {
+      set({ clone: { ...flow, stopping: false, problem: sentence } });
+    }
+  };
+
+  const addSaid = (line: string) => {
+    const flow = state.clone;
+    if (sendSerial === mySerial && flow?.send != null && flow.done === null && flow.problem === null) {
+      set({ clone: { ...flow, said: withSaid(flow.said, line) } });
+    }
+  };
+
+  // Before anything is packed, ask the other computer once for its projects folder.
+  let queue = initialQueue;
+  try {
+    const response = await ask({ folders: { path: null } }, machine);
+    if (!stillActive()) return;
+    if (has(response, "folders")) {
+      const list = response.folders;
+      const projectName = folderName(project);
+      if (isThere(projectName, list)) {
+        fail(alreadyThereWords(projectName, list.path, there.name));
+        return;
+      }
+      const kept: string[] = [];
+      for (let i = 0; i < initialQueue.length; i += 1) {
+        const dir = initialQueue[i]!;
+        const isProject = i === initialQueue.length - 1;
+        if (!isProject && isThere(folderName(dir), list)) {
+          addSaid(skippedLine(folderName(dir), there.name));
+        } else {
+          kept.push(dir);
+        }
+      }
+      queue = kept;
+    }
+  } catch {
+    if (!stillActive()) return;
+  }
+
+  const api = await backend();
+  for (let i = 0; i < queue.length; i += 1) {
+    if (!stillActive()) return;
+    const folder = queue[i]!;
+    const waiting = queue.slice(i + 1);
+    const isProject = i === queue.length - 1;
+    const name = folderName(folder);
+    const problemFor = (sentence: string) => (isProject || mine.stopped ? sentence : besideProblem(name, sentence));
+
+    {
+      const flow = state.clone;
+      if (sendSerial !== mySerial || flow?.send == null) return;
+      set({
+        clone: {
+          ...flow,
+          id: null,
+          send: { phase: "packing", folder, sent: 0, size: 0, waiting, project },
+        },
+      });
+    }
+
+    let packId: string | null = null;
+    let packDropped = false;
+    const dropPack = () => {
+      if (packId === null || packDropped) return;
+      packDropped = true;
+      const idToDrop = packId;
+      if (mine.packId === idToDrop) mine.packId = null;
+      ask({ project_pack_drop: { id: idToDrop } }, null).catch(() => undefined);
+    };
+
+    try {
+      // 1. Packing
+      let resolvePack!: (end: { about?: ProjectSent | null; error?: string | null }) => void;
+      const packDone = new Promise<{ about?: ProjectSent | null; error?: string | null }>((resolve) => {
+        resolvePack = resolve;
+      });
+      packWaiting = { serial: mySerial, id: null, early: [], resolve: resolvePack };
+      mine.phase = "packing";
+      mine.cancelPack = (dropped) => {
+        if (dropped) packDropped = true;
+        const w = packWaiting?.serial === mySerial ? packWaiting : null;
+        if (w !== null) packWaiting = null;
+        w?.resolve({ error: SEND_STOPPED });
+      };
+
+      let packResp: Response;
+      try {
+        packResp = await ask({ project_pack: { cwd: folder } }, null);
+      } catch (err) {
+        if (packWaiting?.serial === mySerial) packWaiting = null;
+        mine.cancelPack = null;
+        if (stillActive()) fail(problemFor(messageOf(err)));
+        return;
+      }
+
+      if (!has(packResp, "project_pack")) {
+        if (packWaiting?.serial === mySerial) packWaiting = null;
+        mine.cancelPack = null;
+        if (stillActive()) fail(problemFor(needsNewer("Copying a project from this PC")));
+        return;
+      }
+
+      packId = packResp.project_pack.id;
+      mine.packId = packId;
+
+      if (!stillActive()) {
+        if (packWaiting?.serial === mySerial) packWaiting = null;
+        mine.cancelPack = null;
+        return;
+      }
+
+      if (packWaiting !== null && packWaiting.serial === mySerial) {
+        packWaiting.id = packId;
+        const early = packWaiting.early;
+        packWaiting.early = [];
+        for (const note of early) packHeard(note);
+      }
+
+      const packed = await packDone;
+      mine.cancelPack = null;
+      if (packWaiting?.serial === mySerial) packWaiting = null;
+
+      if (!stillActive()) return;
+
+      if (packed.about == null) {
+        const sentence = (packed.error ?? "").trim() || `${name} could not be packed.`;
+        fail(problemFor(sentence));
+        return;
+      }
+      const about = packed.about;
+
+      // 2. Sending
+      const take = takeId();
+      mine.phase = "sending";
+      mine.takeId = take;
+      mine.cancelSent = false;
+      let resolveUnpack!: (end: { path?: string | null; error?: string | null }) => void;
+      const unpackDone = new Promise<{ path?: string | null; error?: string | null }>((resolve) => {
+        resolveUnpack = resolve;
+      });
+      unpackWaiting = { serial: mySerial, machine, id: take, resolve: resolveUnpack };
+
+      {
+        const flow = state.clone;
+        if (sendSerial !== mySerial || flow?.send == null) return;
+        set({
+          clone: {
+            ...flow,
+            id: take,
+            send: { ...flow.send, phase: "sending", sent: 0, size: about.size },
+          },
+        });
+      }
+
+      let destPath: string;
+      try {
+        destPath = await api.sendProject(machine, packId, take, about, null);
+      } catch (err) {
+        if (unpackWaiting?.serial === mySerial) unpackWaiting = null;
+        mine.takeId = null;
+        const sentence = messageOf(err);
+        if (!isProject && !mine.stopped && sentence.includes("is already there and holds something")) {
+          if (stillActive()) addSaid(skippedLine(name, there.name));
+          continue;
+        }
+        if (sendSerial === mySerial) fail(problemFor(sentence));
+        return;
+      }
+
+      if (sendSerial !== mySerial) {
+        // Closed or replaced right as the last piece arrived: give up unpacking there.
+        if (!mine.cancelSent) {
+          mine.cancelSent = true;
+          ask({ project_clone_cancel: { id: take } }, machine).catch(() => undefined);
+        }
+        if (unpackWaiting?.serial === mySerial) unpackWaiting = null;
+        return;
+      }
+
+      // 3. Unpacking
+      mine.phase = "unpacking";
+      {
+        const flow = state.clone;
+        if (flow?.send == null) return;
+        set({
+          clone: {
+            ...flow,
+            path: destPath,
+            send: { ...flow.send, phase: "unpacking", sent: 0, size: 0 },
+          },
+        });
+      }
+
+      if (mine.stopped && !mine.cancelSent) {
+        mine.cancelSent = true;
+        ask({ project_clone_cancel: { id: take } }, machine).catch(() => undefined);
+      }
+
+      const unpacked = await unpackDone;
+      mine.takeId = null;
+      if (unpackWaiting?.serial === mySerial) unpackWaiting = null;
+
+      if (sendSerial !== mySerial) return;
+
+      const finalPath = typeof unpacked.path === "string" && unpacked.path !== "" ? unpacked.path : null;
+      if (finalPath === null) {
+        const sentence = (unpacked.error ?? "").trim() || "The project could not be unpacked.";
+        fail(problemFor(sentence));
+        return;
+      }
+
+      if (isProject) {
+        const flow = state.clone;
+        if (flow === null) return;
+        set({ clone: { ...flow, stopping: false, done: finalPath } });
+        if (flow.machine !== null && flow.localDir != null) {
+          linkLocalProjectToRemote(flow.machine, flow.localDir, finalPath);
+        }
+        if (flow.forDraft) {
+          queueMicrotask(() => (flow.machine === null || flow.machine in state.machines) && chooseProject(finalPath, flow.machine));
+        }
+        void loadProjects(machine);
+      }
+    } finally {
+      dropPack();
+      mine.cancelPack = null;
+      mine.takeId = null;
+    }
+  }
+  if (activeSend?.serial === mySerial) activeSend = null;
 }
 
 // ───────────────────────── a project's set-up command ─────────────────────────
@@ -6824,6 +7365,13 @@ export async function pairDevice(look: boolean): Promise<ConnectPairing> {
 export async function loadFolders(machine: string, path: string | null): Promise<FolderList> {
   const response = await ask({ folders: { path } }, machine);
   if (!has(response, "folders")) throw new Error("That computer did not list its folders.");
+  return response.folders;
+}
+
+/** The folders inside a folder of this computer (for the folders beside a project). Rejects with the engine's sentence. */
+export async function loadFoldersHere(path: string | null): Promise<FolderList> {
+  const response = await ask({ folders: { path } }, null);
+  if (!has(response, "folders")) throw new Error("This computer did not list its folders.");
   return response.folders;
 }
 

@@ -16,6 +16,9 @@ interface Switches {
   laptop(to: "on" | "off"): string;
   workshop(to: "open" | "closed"): string;
   oldConnect(old: boolean): string;
+  without(name: string | null, where?: "here" | "server"): string;
+  packFails(on?: boolean): string;
+  unpackFails(on?: boolean): string;
 }
 
 let mock: Mock;
@@ -801,5 +804,92 @@ describe("the stand-in's GitHub accounts", () => {
     const after = projects(await api.request({ project_list: {} }));
     expect(after.find((project) => project.dir === API)?.github_account).toBeUndefined();
     expect(after.find((project) => project.dir === API)?.repository?.name).toBe("billing-api");
+  });
+});
+
+describe("the stand-in's project_pack and sendProject", () => {
+  it("packs a folder with notices, drops a pack without an end notice, and sends to Server with progress and unpacking notices", async () => {
+    const { api, local, notes, uploads } = await open();
+    expect(await api.capabilities()).toContain("project_send");
+    expect(await api.capabilities(mock.MOCK_SERVER)).toContain("project_send");
+
+    // Pack and drop while packing: no project_pack_done notice arrives.
+    const dropped = await api.request({ project_pack: { cwd: "C:\\Users\\sam\\Projects\\early-drop" } });
+    if (typeof dropped === "string" || !("project_pack" in dropped)) throw new Error("not project_pack");
+    const dropId = dropped.project_pack.id;
+    expect(dropId.startsWith("pk")).toBe(true);
+    expect(await api.request({ project_pack_drop: { id: dropId } })).toBe("ok");
+    await tick(250);
+    expect(local.some((n) => "project_pack_done" in n && n.project_pack_done.id === dropId)).toBe(false);
+
+    // Pack whole project
+    const packed = await api.request({ project_pack: { cwd: "C:\\Users\\sam\\Projects\\octet" } });
+    if (typeof packed === "string" || !("project_pack" in packed)) throw new Error("not project_pack");
+    const packId = packed.project_pack.id;
+    await until(() => local.some((n) => "project_pack_done" in n && n.project_pack_done.id === packId), "pack never finished");
+    const saidLines = local
+      .filter((n): n is Extract<Notification, { project_pack_said: unknown }> => "project_pack_said" in n && n.project_pack_said.id === packId)
+      .map((n) => n.project_pack_said.text);
+    expect(saidLines).toEqual(["Taking the files as they are now…", "Packing…"]);
+    const doneNote = local.find(
+      (n): n is Extract<Notification, { project_pack_done: unknown }> => "project_pack_done" in n && n.project_pack_done.id === packId,
+    )!;
+    const about = doneNote.project_pack_done.about!;
+    expect(about).toEqual({ name: "octet", git: true, branch: "main", size: 3_400_000 });
+
+    // Send to Server
+    const dest = await api.sendProject(mock.MOCK_SERVER, packId, "tk1234567890abcdefghijkl", about, null);
+    expect(dest).toBe("/home/sam/projects/octet");
+    const sentSteps = uploads.filter(([id]) => id === "tk1234567890abcdefghijkl");
+    expect(sentSteps).toHaveLength(4);
+    expect(sentSteps.at(-1)).toEqual(["tk1234567890abcdefghijkl", 3_400_000, 3_400_000]);
+
+    await until(
+      () => notes.some((n) => "project_clone_done" in n && n.project_clone_done.id === "tk1234567890abcdefghijkl"),
+      "unpack never finished",
+    );
+    const unpackLines = notes
+      .filter((n): n is Extract<Notification, { project_clone_said: unknown }> => "project_clone_said" in n && n.project_clone_said.id === "tk1234567890abcdefghijkl")
+      .map((n) => n.project_clone_said.text);
+    expect(unpackLines).toEqual(["Unpacking…", "Putting the files in place…"]);
+    const foldersAfter = await api.request({ folders: { path: null } }, mock.MOCK_SERVER);
+    if (typeof foldersAfter === "string" || !("folders" in foldersAfter)) throw new Error("not folders");
+    expect(foldersAfter.folders.folders?.some((f) => f.name === "octet")).toBe(true);
+  });
+
+  it("refuses unknown packs, this computer, read-only copies, older engines, and existing folders", async () => {
+    const { api, local } = await open();
+    const about = { name: "octet", git: true, branch: "main", size: 1000 };
+
+    await expect(api.sendProject(mock.MOCK_SERVER, "pk-unknown", "tk1", about, null)).rejects.toThrow(
+      "That is not a copy this window can send.",
+    );
+
+    const packed = await api.request({ project_pack: { cwd: "C:\\Users\\sam\\Projects\\shop-site" } });
+    if (typeof packed === "string" || !("project_pack" in packed)) throw new Error("not project_pack");
+    const packId = packed.project_pack.id;
+    await until(() => local.some((n) => "project_pack_done" in n && n.project_pack_done.id === packId), "pack never finished");
+
+    await expect(api.sendProject(mock.MOCK_THIS_PC, packId, "tk2", { ...about, name: "shop-site" }, null)).rejects.toThrow(
+      "A project is copied to another computer of yours, not to this one.",
+    );
+
+    // Laptop is off (reads copy)
+    switches().others(true);
+    await expect(api.sendProject(mock.MOCK_LAPTOP, packId, "tk3", { ...about, name: "shop-site" }, null)).rejects.toThrow(
+      "Laptop is off",
+    );
+
+    // Existing folder on Server
+    await expect(api.sendProject(mock.MOCK_SERVER, packId, "tk4", { ...about, name: "shop-site" }, null)).rejects.toThrow(
+      "/home/sam/projects/shop-site is already there and holds something, so nothing was copied into it. Rename or remove that folder there first, or use it as it is.",
+    );
+
+    // Older Server without project_send
+    switches().without("project_send", "server");
+    await expect(api.sendProject(mock.MOCK_SERVER, packId, "tk5", about, null)).rejects.toThrow(
+      "Server runs an older Octet that cannot take a project from another computer. Update Octet there.",
+    );
+    switches().without(null);
   });
 });

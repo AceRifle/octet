@@ -6,6 +6,7 @@ import { attachmentKind, fileName, imageMime, MAX_ATTACHMENTS, MAX_SAVED_BYTES, 
 import { MIN_MINUTES, runTitle } from "./automations";
 import type { Backend, Handlers } from "./bridge";
 import { pageClipboard } from "./clipboard";
+import { folderName } from "./format";
 import { LIBRARY_EDIT, NAME_RULE, nameKeepsRule, nameTaken } from "./libraryedit";
 import { USAGE_CHECK } from "./usagecard";
 import { installWay, listedWithout, pretendInstaller } from "./mockinstall";
@@ -2349,6 +2350,7 @@ const SERVER_CAPABILITIES = [
   "shared",
   "accounts_elsewhere",
   "projects",
+  "project_send",
   "attachments",
   "adopt",
   "no_project",
@@ -2612,12 +2614,12 @@ const SERVER_FOLDERS = new Map<string, FolderEntry[]>([
 ]);
 
 /** The folders inside one of Server's folders; its projects folder when none is named. */
-function serverFolders(asked: string | null | undefined): FolderList {
+function serverFolders(asked: string | null | undefined, map: Map<string, FolderEntry[]> = SERVER_FOLDERS): FolderList {
   const path = asked == null || asked === "" ? `${SERVER_HOME}/projects` : asked.length > 1 ? asked.replace(/\/+$/, "") : asked;
   const up = path === "/" ? null : path.slice(0, path.lastIndexOf("/")) || "/";
-  const inside = SERVER_FOLDERS.get(path);
+  const inside = map.get(path);
   // A folder the preview knows only by name is there, and empty.
-  const named = up !== null && (SERVER_FOLDERS.get(up) ?? []).some((entry) => `${up === "/" ? "" : up}/${entry.name}` === path);
+  const named = up !== null && (map.get(up) ?? []).some((entry) => `${up === "/" ? "" : up}/${entry.name}` === path);
   if (inside === undefined && !named) throw new Error(`There is no folder ${path} on Server.`);
   return { path, parent: up, roots: ["/"], folders: (inside ?? []).map((entry) => ({ git: false, ...entry })) };
 }
@@ -2645,7 +2647,7 @@ const LAPTOP_GARDEN = "C:\\Users\\sam\\Documents\\garden";
 const LAPTOP_PICTURE = "C:\\Users\\sam\\Pictures\\garden-plan.png";
 const WORKSHOP_CNC = "/home/sam/cnc";
 /** What the two can do while their own engine answers. */
-const OTHER_CAPABILITIES = ["terminals", "request_ids", "sign_in", "folders", "connect", "shared", "projects", "attachments", "adopt"];
+const OTHER_CAPABILITIES = ["terminals", "request_ids", "sign_in", "folders", "connect", "shared", "projects", "project_send", "attachments", "adopt"];
 /** What Connect said when it is from before the shared set. */
 const SHARED_UNKNOWN =
   "Your Connect does not keep what your computers have in common yet. Update Octet on the computer Connect runs on, then try again.";
@@ -2957,7 +2959,7 @@ export function mockBackend(): Backend {
         name: "Server",
         online: on,
         version: SERVER_VERSION,
-        capabilities: SERVER_CAPABILITIES,
+        capabilities: serverCapabilities(),
         last_seen: on ? null : minutesAgo(4),
         here: false,
         reach: !on ? "off" : reached ? "up" : "down",
@@ -3458,7 +3460,7 @@ export function mockBackend(): Backend {
     }
     if ("folders" in req) {
       await pause(120);
-      return { folders: serverFolders(req.folders.path) };
+      return { folders: serverFolders(req.folders.path, serverFolderMap) };
     }
     if ("thread_subscribe" in req) {
       const id = req.thread_subscribe.thread;
@@ -4210,11 +4212,27 @@ export function mockBackend(): Backend {
   // longer usable); the billing API is acme/billing-api, from origin, as Work.
   //   octetMock.shopNoRemote(true)      the shop site's folder has no remote, so Create on GitHub… can make one
   //
+  // Copying a project from this PC (`project_send`):
+  //   octetMock.packFails(true)         the next pack on this computer fails with a locked-file error
+  //   octetMock.unpackFails(true)       the next copy unpacked on the other computer fails with a truncated-file error
+  //
   // "Why are invoices sent twice?" has three steps (the first changed
   // nothing); "Upgrade to the new payments library" has no records, so the
   // Changes pane says why there are no steps.
   /** The capabilities this engine leaves out (`octetMock.without`). */
   const lacking = new Set<string>();
+  /** The capabilities Server's engine leaves out (`octetMock.without`). */
+  const serverLacking = new Set<string>();
+  const serverCapabilities = () => SERVER_CAPABILITIES.filter((name) => !serverLacking.has(name));
+  const serverFolderMap = new Map<string, FolderEntry[]>(
+    [...SERVER_FOLDERS].map(([dir, entries]) => [dir, entries.map((entry) => ({ ...entry }))]),
+  );
+  let packSeq = 0;
+  let packFailsNext = false;
+  let unpackFailsNext = false;
+  const activePacks = new Map<string, { dropped: boolean; timers: ReturnType<typeof setTimeout>[] }>();
+  const readyPacks = new Set<string>();
+  const activeSends = new Map<string, () => void>();
   // The projects (`project_pages`): the folders the threads work for, and
   // those recorded by `project_set`; the spring sale's page was recorded
   // and its folder deleted since, so it is listed as not there.
@@ -4709,14 +4727,34 @@ export function mockBackend(): Backend {
       tellWork(projectKey(SHOP));
       return on === false ? "The shop site has its remote again." : "The shop site's folder has no remote now.";
     },
-    without: (name: string | null) => {
-      if (name === null) lacking.clear();
-      else lacking.add(name);
+    packFails: (on = true) => {
+      packFailsNext = on !== false;
+      return packFailsNext ? "The next project pack fails." : "Project packs succeed.";
+    },
+    unpackFails: (on = true) => {
+      unpackFailsNext = on !== false;
+      return unpackFailsNext ? "The next project unpack fails." : "Project unpacks succeed.";
+    },
+    without: (name: string | null, where?: "here" | "server") => {
+      if (name === null) {
+        lacking.clear();
+        serverLacking.clear();
+      } else if (where === "server") {
+        serverLacking.add(name);
+      } else {
+        lacking.add(name);
+      }
       // As an engine replaced by another: the window reads anew what it can do.
-      handlers?.disconnected();
-      setTimeout(() => handlers?.connected("0.3.0"), 50);
+      if (where !== "server") {
+        handlers?.disconnected();
+        setTimeout(() => handlers?.connected("0.3.0"), 50);
+      }
       tellConnect();
-      return lacking.size === 0 ? "The engine lists every capability." : `The engine does not list: ${[...lacking].join(", ")}.`;
+      if (where === "server" && serverIs === "on" && connectIs === "up") {
+        setTimeout(() => handlers?.remoteConnected(MOCK_SERVER, SERVER_VERSION, false), 50);
+      }
+      const missing = new Set([...lacking, ...serverLacking]);
+      return missing.size === 0 ? "The engine lists every capability." : `The engine does not list: ${[...missing].join(", ")}.`;
     },
   });
   /** A held queue goes on: its first message is sent now (the others wait their turn). */
@@ -4842,6 +4880,71 @@ export function mockBackend(): Backend {
       }
       if ("project_clone_cancel" in req) return cloneCancel(req.project_clone_cancel.id);
       if ("project_origin" in req) return { project_origin: originOf(req.project_origin.cwd) };
+      if ("folders" in req) {
+        const raw = req.folders.path;
+        const path = raw == null || raw === "" ? "C:\\Users\\sam\\Projects" : raw.replace(/[\\/]+$/, "");
+        const key = path.toLowerCase();
+        const folders: FolderEntry[] =
+          key === "c:\\users\\sam\\projects"
+            ? [
+                { name: "billing-api", git: true },
+                { name: "project-notes", git: true },
+                { name: "shop-site", git: true },
+              ]
+            : key === "c:\\users\\sam\\documents"
+              ? [
+                  { name: "meeting-notes", git: false },
+                  { name: "project-notes", git: false },
+                ]
+              : [];
+        const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+        const parent = cut > 2 ? path.slice(0, cut) : cut === 2 ? `${path.slice(0, 2)}\\` : null;
+        return { folders: { path, parent, roots: ["C:\\"], folders } };
+      }
+      if ("project_pack" in req) {
+        const cwd = req.project_pack.cwd;
+        const name = folderName(cwd);
+        const id = `pk${++packSeq}${Math.random().toString(36).slice(2, 8)}`;
+        const entry = { dropped: false, timers: [] as ReturnType<typeof setTimeout>[] };
+        activePacks.set(id, entry);
+        const shouldFail = packFailsNext;
+        packFailsNext = false;
+        const stepMs = 60;
+        entry.timers.push(
+          setTimeout(() => {
+            if (!entry.dropped) tell({ project_pack_said: { id, text: "Taking the files as they are now…" } });
+          }, stepMs),
+          setTimeout(() => {
+            if (!entry.dropped) tell({ project_pack_said: { id, text: "Packing…" } });
+          }, stepMs * 2),
+          setTimeout(() => {
+            if (entry.dropped) return;
+            activePacks.delete(id);
+            if (name.toLowerCase().includes("missing")) {
+              tell({ project_pack_done: { id, error: `The folder ${cwd} is not there.` } });
+              return;
+            }
+            if (shouldFail) {
+              tell({ project_pack_done: { id, error: `Octet could not pack ${name}: unable to index file 'locked.db' adding files failed` } });
+              return;
+            }
+            readyPacks.add(id);
+            tell({ project_pack_done: { id, about: { name, git: true, branch: "main", size: 3_400_000 } } });
+          }, stepMs * 3),
+        );
+        return { project_pack: { id } };
+      }
+      if ("project_pack_drop" in req) {
+        const { id } = req.project_pack_drop;
+        const active = activePacks.get(id);
+        if (active !== undefined) {
+          active.dropped = true;
+          for (const timer of active.timers) clearTimeout(timer);
+          activePacks.delete(id);
+        }
+        readyPacks.delete(id);
+        return "ok";
+      }
       if ("thread_adopt" in req) return adopt(req.thread_adopt, "here");
       // The link's own three: for completeness, the way the engine answers them.
       if ("shared_list" in req) {
@@ -6425,7 +6528,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "pull_requests", "provider_updates", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "pull_requests", "provider_updates", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send"].filter(
             (name) => !lacking.has(name),
           ),
         ];
@@ -6477,7 +6580,7 @@ export function mockBackend(): Backend {
         return lineTo(machine) === "copy" ? ["mirror"] : OTHER_CAPABILITIES;
       }
       if (machine !== MOCK_SERVER || !serverKnown()) throw new Error(NOT_PART);
-      return SERVER_CAPABILITIES;
+      return serverCapabilities();
     },
     connectInfo: async () => connectNow(),
     connectShared: async () => {
@@ -6536,6 +6639,94 @@ export function mockBackend(): Backend {
         paths.push(path);
       }
       return paths;
+    },
+    sendProject: async (machine, pack, take, about, into) => {
+      if (!readyPacks.has(pack)) throw new Error("That is not a copy this window can send.");
+      const there = await otherComputer(machine);
+      if (there === null) throw new Error("A project is copied to another computer of yours, not to this one.");
+      if (lineTo(there) === "copy") throw new Error(onlyRead(nameOf(there), there === MOCK_WORKSHOP));
+      const caps = there === MOCK_SERVER ? serverCapabilities() : OTHER_CAPABILITIES;
+      if (!caps.includes("project_send")) {
+        throw new Error(`${nameOf(there)} runs an older Octet that cannot take a project from another computer. Update Octet there.`);
+      }
+      const projectsDir = there === MOCK_LAPTOP ? "C:\\Users\\sam\\Projects" : `${SERVER_HOME}/projects`;
+      const sep = there === MOCK_LAPTOP ? "\\" : "/";
+      const dest = into?.trim() || `${projectsDir}${sep}${about.name}`;
+      if (there === MOCK_SERVER && (into == null || into.trim() === "")) {
+        const existing = serverFolderMap.get(`${SERVER_HOME}/projects`) ?? [];
+        if (existing.some((entry) => entry.name.toLowerCase() === about.name.toLowerCase())) {
+          throw new Error(
+            `${dest} is already there and holds something, so nothing was copied into it. Rename or remove that folder there first, or use it as it is.`,
+          );
+        }
+      }
+      let stopped = false;
+      let wakeStop: (() => void) | null = null;
+      activeSends.set(take, () => {
+        stopped = true;
+        wakeStop?.();
+      });
+      const size = about.size;
+      try {
+        for (let step = 1; step <= 4; step += 1) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 60);
+            wakeStop = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          wakeStop = null;
+          if (stopped) throw new Error("The copy was stopped, and nothing of it was kept.");
+          const sent = step === 4 ? size : Math.round((size * step) / 4);
+          handlers?.uploadProgress?.(take, sent, size);
+        }
+      } finally {
+        activeSends.delete(take);
+      }
+      const say = (note: Notification) => {
+        if (there === MOCK_SERVER) serverTell(note);
+        else handlers?.remoteNotify(there, [note]);
+      };
+      const shouldFailUnpack = unpackFailsNext;
+      unpackFailsNext = false;
+      let cancelled = false;
+      const timers: ReturnType<typeof setTimeout>[] = [];
+      clones.set(take, () => {
+        cancelled = true;
+        for (const timer of timers) clearTimeout(timer);
+        say({ project_clone_done: { id: take, error: "The copy was stopped, and nothing of it was kept." } });
+      });
+      const unpackLines = ["Unpacking…", "Putting the files in place…"];
+      unpackLines.forEach((text, at) => {
+        timers.push(
+          setTimeout(() => {
+            if (!cancelled) say({ project_clone_said: { id: take, text } });
+          }, 60 * (at + 1)),
+        );
+      });
+      timers.push(
+        setTimeout(() => {
+          if (cancelled) return;
+          clones.delete(take);
+          if (shouldFailUnpack) {
+            say({ project_clone_done: { id: take, error: `Octet could not unpack ${about.name}: the file did not arrive whole` } });
+            return;
+          }
+          if (there === MOCK_SERVER && (into == null || into.trim() === "")) {
+            const list = serverFolderMap.get(`${SERVER_HOME}/projects`) ?? [];
+            if (!list.some((entry) => entry.name.toLowerCase() === about.name.toLowerCase())) {
+              list.push({ name: about.name, git: about.git });
+              serverFolderMap.set(`${SERVER_HOME}/projects`, list);
+            }
+          }
+          say({ project_clone_done: { id: take, path: dest } });
+        }, 60 * (unpackLines.length + 1)),
+      );
+      return dest;
+    },
+    stopSendingProject: async (take) => {
+      activeSends.get(take)?.();
     },
     connectJoin: async (link, name) => {
       await pause(400);
@@ -7512,6 +7703,8 @@ export function mockBackend(): Backend {
       }
       return computer.attachTo(machine, files);
     },
+    sendProject: () => Promise.reject(new Error("A project is copied from a computer. This device has no project folders.")),
+    stopSendingProject: async () => undefined,
     readImage: async (thread, path, machine) => {
       if (machine == null || machine === "") throw new Error(PHONE_NO_THREADS);
       joinedFirst();

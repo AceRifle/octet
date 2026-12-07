@@ -26,6 +26,7 @@ import {
   askForFolder,
   askToRemoveProject,
   can,
+  canSendTo,
   changesProjects,
   projectNameOf,
   projectsOn,
@@ -55,10 +56,19 @@ import { hasNoProject, NO_PROJECT, NO_PROJECT_CAPABILITY, NO_PROJECT_CHOICE, NO_
 import { atTheComputer } from "../lib/phone";
 import { FOLDER_NOT_FOUND, pickerOrder, projectIn, projectName, sameFolder, type Project } from "../lib/projectpages";
 import type { FolderList, Isolation, PermissionMode, Target } from "../lib/types";
-import { CLONE_TITLE, localProjectsForRemote, resolveRemoteMatch } from "../lib/projects";
+import { CLONE_TITLE, COPY_ROW_DETAIL, copyButton, localProjectsForRemote, resolveRemoteMatch } from "../lib/projects";
 import { FROM_GITHUB } from "../lib/github";
 import { FromGithubPanel, useUsableGithub } from "./FromGithub";
-import { CloneForm, CloneProgress, LocalProjectSetup, PutOnConfirm, PutOnRow, usePutOn } from "./ProjectsThere";
+import {
+  CloneForm,
+  CloneProgress,
+  CopyFromHere,
+  LocalProjectSetup,
+  PutOnConfirm,
+  PutOnRow,
+  useProjectHere,
+  usePutOn,
+} from "./ProjectsThere";
 import { Button, Choice, Icon, type IconName, Popover, Spinner, Switch } from "./ui";
 
 /** How a picker's button looks: a pill, or a control of the strip under the message box (T3 Code's xs ComposerControl). */
@@ -665,12 +675,15 @@ export function FolderBrowser({
   const homes = useStore((state) => state.home);
   // Getting a project there: only an engine that can, and never from a device that may only look.
   const canFetch = useStore((state) => can(state, "projects", machine.id) && state.connect?.rights !== "look");
+  const canSend = useStore((state) => canSendTo(state, machine.id));
   const canNone = useStore((state) => can(state, NO_PROJECT_CAPABILITY, machine.id));
+  const projectHere = useProjectHere();
+  const projectHereName = useStore((state) => (projectHere === null ? "" : projectNameOf(state, projectHere, null)));
   const put = usePutOn();
   /** A clone under way on this computer, as this window follows it. */
   const clone = useStore((state) => (state.clone?.machine === machine.id ? state.clone : null));
-  /** What the panel shows besides the folders: the clone form, or what putting the project there leaves behind. */
-  const [view, setView] = useState<"folders" | "clone" | "put-on" | "github">("folders");
+  /** What the panel shows besides the folders: the clone form, or what putting/copying the project there leaves behind. */
+  const [view, setView] = useState<"folders" | "clone" | "put-on" | "copy" | "github">("folders");
   /** A clone was started in this panel: its end chooses the folder here. */
   const startedHere = useRef(false);
   /** The folder that is listed; `null` until the first answer. */
@@ -787,6 +800,20 @@ export function FolderBrowser({
       </div>
     );
   }
+  if (view === "copy" && canSend && projectHere !== null) {
+    return (
+      <div className="panel folder-browser">
+        <div className="clone-there">
+          <CopyFromHere machine={machine} localDir={projectHere} forDraft={forDraft} onStart={started} primary />
+          <div className="panel-foot clone-actions">
+            <Button size="small" kind="quiet" onClick={() => setView("folders")}>
+              Back
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="panel folder-browser">
@@ -844,6 +871,13 @@ export function FolderBrowser({
       )}
       <div className="panel-list folder-list" aria-label="Folders here">
         {canFetch && put !== null && <PutOnRow machine={machine} put={put} onClick={() => setView("put-on")} />}
+        {put === null && canSend && projectHere !== null && (
+          <Choice
+            title={copyButton(projectHereName, machine.name, [])}
+            detail={COPY_ROW_DETAIL}
+            onClick={() => setView("copy")}
+          />
+        )}
         {list !== null &&
           folders.map((entry) => (
             <Choice
