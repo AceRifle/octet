@@ -2787,8 +2787,53 @@ folder list of the server then offers:
   `git@github.com:you/project.git` or `file://…`). Git's progress is shown,
   and **Stop** ends the clone and removes what was made of it. A folder
   that is already a clone of the same address is not cloned again.
+- **Copy from this PC**, to send the project directly from this PC through
+  Connect, whether or not it is connected to GitHub. It appears in the
+  desktop app on this PC (not on a phone, and not from a device paired
+  with `--look`) in the server's folder picker (*Set up ‹project› on
+  ‹machine›* and the folder browser), in the banner over a new thread on
+  that computer, in the *Put ‹project› on ‹machine›* dialog (*Copy from
+  this PC instead…*), and on a project's page (*Work on another computer*,
+  *Copy to ‹machine›*). Both computers need an Octet that supports copying
+  projects; with an older Octet on either side the option does not appear.
 
-There is **no terminal command for cloning**: it is done from the app.
+There is **no terminal command for cloning or copying a project**: both
+are done from the app.
+
+**What travels when you copy from this PC.** For a git project, its whole
+history (every branch, tag and `origin` address, plus `.git/info/exclude`),
+uncommitted changes, and files never committed (such as `AGENTS.md` or
+local notes) travel, with line endings handled by git on the receiving
+computer. For a plain folder that is not a git repository, every file in
+the folder arrives byte for byte, with no repository created there. Your
+original folder on this PC is never written to. Anything a `.gitignore`
+names (such as `node_modules`, `target`, `dist` or `*.key`) stays behind,
+and any nested git repository inside the folder is left out with a
+progress line naming it. Note that any never-committed file not named in
+`.gitignore` travels too (sealed, only to your own computer).
+
+**Folders beside the project.** *Also copy a folder beside it…* lists
+neighbouring folders in the same parent folder (for example
+`project-notes`). Ticked folders are copied first and land beside the
+project in the other computer's projects folder, so relative paths such as
+`../project-notes/` still work. Your ticks are remembered per project on
+this PC, and reused by the banner's quick button.
+
+**Nothing is overwritten.** If a folder is already there and holds
+something on the other computer, Octet refuses to overwrite it. A ticked
+neighbouring folder that is already there is skipped with a sentence
+(*‹name› is already on ‹machine›, so it was left as it is.*), while the
+rest still go; if the project folder itself is already there, copying
+stops with a plain sentence so you can choose that folder or rename it
+there first.
+
+**One-time copy, size limit and Stop.** Copying is a one-time copy, not a
+sync: it does not update an existing copy (if the project keeps its GitHub
+`origin`, push and pull work on the server as before). Each folder can be
+up to **2 GB**, sent sealed through Connect in small pieces (about 190 KB
+each, safely repeated if the connection drops), unpacked into a hidden
+scratch folder and renamed into place only when whole. **Stop** cancels
+packing, sending or unpacking and leaves no half-made folder behind.
 
 **The projects folder** is `projects` in your home folder on that
 computer, unless you choose another: `octet settings projects-dir <folder>`
@@ -2800,14 +2845,16 @@ whether it is needed). Cloning never stops to ask for a password; when
 GitHub turns the server away, the clone ends with a sentence saying what
 to do.
 
-**Ready to work.** A fresh clone has what Git has, and no more.
-`.worktreeinclude` and the set-up command of
+**Ready to work.** A fresh GitHub clone has only what Git tracks, whereas
+*Copy from this PC* carries never-committed files except those a
+`.gitignore` names. `.worktreeinclude` and the set-up command of
 [a copy that is ready to work in](#its-own-copy-of-the-project) help with
 that for each thread's own copy, but `.worktreeinclude` copies from the
-project folder *on that computer*: a `.env` has to be put into the
-server's project folder by you once. The set-up command does not run at
-clone time; it runs in each new thread copy, once you have allowed it on
-that computer (the app offers *Allow* over a new thread there).
+project folder *on that computer*: a `.gitignore`d `.env` still has to be
+put into the server's project folder by you once. The set-up command does
+not run at clone or copy time; it runs in each new thread copy, once you
+have allowed it on that computer (the app offers *Allow* over a new thread
+there).
 
 ### Files for a thread on another computer
 
@@ -3062,6 +3109,11 @@ device of yours shows.
   On every joined computer it holds `joined.json`
   (which Connect, and as whom), two small files of the link, and
   `shared.json` (where this computer stands with the shared set).
+  Temporary files for *Copy from this PC* live under `.octet/project-send/`
+  (`out/` while packing, `in/` while receiving), are deleted once finished
+  (or after ten quiet minutes while receiving, one hour if left unfetched,
+  or on restart), and are removed by `octet uninstall`; Connect's mirror
+  keeps no copies of project files.
 - **The phone app**, on the computer Connect runs on: `.octet/connect/app/`
   holds the newest version Connect fetched, `Octet-<version>.apk`, with
   `Octet-<version>.json` beside it (its version, size, checksum and Octet's
@@ -3186,8 +3238,9 @@ do not need to drive it from elsewhere.
 - **A thread read from Connect's copy cannot be saved as a file**
   (`octet export` is refused there, and the app does not offer it), and
   it has no pin, no *Changes* and no terminal.
-- **There is no terminal command for cloning** a project onto another
-  computer, nor for *Continue on…*: both are done from the app.
+- **There is no terminal command for cloning or copying a project** from
+  this PC onto another computer, nor for *Continue on…*: they are done
+  from the app.
 - **An upload cannot be cancelled once it has started.** Removing its
   chip only hides it; the file still arrives on the other computer.
 - **The first message of a thread whose copy runs a set-up command waits
@@ -3206,9 +3259,16 @@ do not need to drive it from elsewhere.
 - **Signing in from the app or with `--account`** works for Claude Code
   and Codex only; for the others, sign in on that computer itself.
   `octet --on <machine> account add` is still refused.
-- **`.env` and other files Git does not keep are not carried** to a
-  project cloned onto another computer: put them into the project folder
-  there once yourself.
+- **GitHub cloning carries only what Git tracks; `.gitignore`d files such
+  as `.env` stay behind either way.** *Copy from this PC* carries
+  never-committed files not named in `.gitignore`, while `.gitignore`d
+  files such as `.env` still have to be put into the project folder there
+  once yourself.
+- **Copying a project from this PC has a few limits:** it is a one-time
+  copy, not a sync (it does not update an existing copy), up to 2 GB per
+  folder, nested git repositories inside the folder are left out, and
+  never-committed files not named in `.gitignore` travel (sealed, only to
+  your own computer).
 - **Not shared:** hooks, automations, `keep-awake`,
   `claude-keeps-memory`, the speech models, the dictation service and its
   languages, *Enter steers*, and the app's look (each stays
@@ -3761,6 +3821,8 @@ These are done at a computer, and the phone says where:
 - **Bringing in chats** from Claude Code or Codex, **dropping files** on the
   window, choosing a folder or files with the computer's own dialog,
   opening a folder, a file or an editor, and saving a file.
+- **Copying a project from this PC** (a phone holds no local projects;
+  cloning from GitHub or an address onto a computer still works).
 - **Updating or removing Octet on a computer.** (The phone's own updates
   are [below](#updates-of-the-phone-app).)
 
@@ -5025,6 +5087,14 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **Antigravity's own question:** in an Antigravity thread ask it to use its `ask_question` tool to ask you two things at once, one with a single choice and one where several can be picked. The thread should say *Needs your answer* with both questions, each titled *Question 1*, *Question 2*, and their choices. Pick one, pick two in the other and type a few words there too: Antigravity should go on with exactly those. Ask again and close it: it should go on by its own judgement. Ask again and stop the turn: the next message should work as usual. Please say if a question shows up as *Question 1* with no text, or if Antigravity says its question could not be shown.
 - **Codex's own question:** Codex asks its own questions only in its plan mode, which Octet does not start it in, so in a Codex thread ask it plainly to ask you something with its `request_user_input` tool. Please say what happens: a question in the thread (pick an answer and see that Codex goes on with it), a message from Codex that it cannot ask, or an error.
 
+**Copying a project from this PC to another computer** (tried in automated tests on scratch repositories, engine pack/take/unpack tests, window upload tests, and desktop app flow tests against the sample engine; never yet tried between a real PC and a real Linux server, and the desktop screens have not been inspected in a live browser yet)
+
+- **A local project with no Git remote, plus a folder beside it:** open *Run on* ▸ *Server* for a new thread with a local project that has uncommitted changes, a file excluded via `.git/info/exclude` (such as `AGENTS.md`), a `.gitignore`d build folder (`target` or `node_modules`), and a neighbouring folder (such as `project-notes`). Open *Also copy a folder beside it…*, tick the neighbouring folder, and press *Copy ‹project› and ‹neighbour› to Server*. Progress should run through packing, sending and unpacking, and the project should be chosen automatically when done. On the server, `git status` should match the PC (uncommitted changes present, `AGENTS.md` present and still ignored by `.git/info/exclude`), `.gitignore`d build folders should have stayed behind, `../project-notes` should have landed beside the project, and a thread started there should work.
+- **Copying when a folder already exists on the server:** copy again with the same ticked neighbouring folder. The neighbour should be skipped with *‹name› is already on Server, so it was left as it is.*, and the project itself should be refused without overwriting anything.
+- **Stopping mid-copy:** start copying a larger project and press **Stop**. It should end with *The copy was stopped, and nothing of it was kept.*, and no half-made folder (`.‹name›.octet-clone-…`) or scratch file under `.octet/project-send/` should remain on either computer.
+- **GitHub-connected project and project page:** on a project with a GitHub remote, *Put ‹project› on Server* should offer *Copy from this PC instead…*, and a local project's page should offer *Copy to Server* under *Work on another computer*.
+- **Look-only device and phone:** neither a device paired with `--look` nor the phone app should show *Copy from this PC* anywhere.
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5032,7 +5102,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.7.3.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.8.0.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
@@ -5362,14 +5432,17 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - On Windows the walls are Windows' own lower level of trust for programs.
   Octet marks the project folder, and the folder Git keeps the repository
   in, as open to such programs. The mark stays on the folder when Octet is
-  removed (`icacls <folder>` shows it as a *Mandatory Label*); it only
-  matters to programs that run with less trust than you, which ordinary
-  programs do not. Windows cannot tell one marked folder from another: a
-  command held to one project could change another folder that an API-key
-  thread of Octet has worked in. Some programs do not work with less trust
-  (anything that writes to the registry or to its own folder under your
-  home folder); that is what the question about running without the walls
-  is for.
+  removed (`icacls <folder>` shows it as a *Mandatory Label*). Programs
+  built inside a marked folder inherit that lower trust on Windows (so a
+  test or executable run from inside it may not be able to write to your
+  normal temporary folder); working in a thread's own copy leaves your main
+  project folder unmarked, and you can reset a folder's label at any time
+  with `icacls <folder> /setintegritylevel "(OI)(CI)M"`. Windows cannot tell
+  one marked folder from another: a command held to one project could change
+  another folder that an API-key thread of Octet has worked in. Some
+  programs do not work with less trust (anything that writes to the registry
+  or to its own folder under your home folder); that is what the question
+  about running without the walls is for.
 - On Linux the walls are Landlock. They hold back changes to what is in
   files and folders, not changes to a file's permissions and dates. Before
   Linux 6.2 there are no walls at all, and the thread says so.

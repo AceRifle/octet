@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "fake-agent"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "octet-core",
  "octet-speech",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "octet-accounts"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "octet-backend"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "octet-browser"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "octet-cli"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3901,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "octet-connect"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "octet-core"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "octet-desktop"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "octet-engine"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "octet-mobile"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "octet-routing"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "octet-runner"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "octet-accounts",
@@ -4052,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "octet-sandbox"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "landlock",
  "libc",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "octet-speech"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4075,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "octet-update"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "octet-window"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "octet-workspace"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
