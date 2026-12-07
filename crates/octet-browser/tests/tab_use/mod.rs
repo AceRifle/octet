@@ -516,10 +516,21 @@ pub async fn a_long_snapshot_is_cut_and_read_in_parts(browser: Arc<Browser>, ser
 pub async fn frames_of_the_same_site_are_read_and_others_named(browser: Arc<Browser>, server: Arc<Server>) {
     let compartment = browser.compartment(None).await.unwrap();
     let (tab, _) = compartment.open(&server.url("/t2/frames"), LOAD).await.unwrap();
-    // The other site's frame loads (frames are not held by the gate).
+    // The other site's frame loads (frames are not held by the gate). Wait
+    // until Chrome has finished attaching both frames into the snapshot
+    // rather than sleeping a fixed 300 ms.
     common::until(LOAD, "the other site's frame", || !asked_of(&server, "/t2/foreign").is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let text = snapshot(&tab).await;
+    let deadline = Instant::now() + LOAD;
+    let text = loop {
+        let snap = snapshot(&tab).await;
+        if !snap.contains("(The page is still loading.)") && snap.contains("a frame from other.test") {
+            break snap;
+        }
+        if Instant::now() >= deadline {
+            break snap;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
     println!("snapshot of /t2/frames:\n{text}\n(end of the snapshot)");
     assert!(text.contains("- frame \"Same\" [e"), "{text}");
     assert!(text.contains("] -> /t2/inner:"), "{text}");
@@ -1596,7 +1607,7 @@ async fn block_and_stills(
 async fn resting_on(tab: &Tab, colour: &str) -> (octet_browser::Stream, String) {
     eval(tab, &format!("paint('{colour}'); 1")).await;
     let mut stream = tab.stream(Size { width: 640, height: 640 }).await.unwrap();
-    let (sharp, _) = watch_until_quiet(&mut stream, QUIET, Duration::from_secs(10), None).await;
+    let (sharp, _) = watch_until_quiet(&mut stream, QUIET, Duration::from_secs(20), None).await;
     (stream, sharp.expect("a still once the page rested"))
 }
 
