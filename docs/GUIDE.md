@@ -346,12 +346,39 @@ missing Claude Code or Codex.
 
 ## Updates
 
-Octet tells you when a newer version exists. In the app a bar offers *Install
-now*; in the terminal it is `/update` (or `octet update` outside Octet).
-Nothing that is working is stopped: the window reopens on the new version and
-every thread carries on.
+Octet keeps itself up to date automatically by default. Every running Octet
+checks GitHub for a newer signed release every few hours, verifies the
+signature against Octet's release key, and installs the new version side by
+side:
 
-The phone app is updated differently: through your Connect. See
+- **On a headless server** (such as an Ubuntu server running Connect), Octet
+  restarts its background engine and Connect hub onto the new version by
+  itself once no short transfer or install is under way. Running threads and
+  terminals are never interrupted.
+- **On a computer with the desktop app**, Octet installs the new version in
+  the background and never closes an open window out from under you. The app
+  offers a one-click *Restart now* bar (and *Restart into ‹version›* in
+  *Settings → Updates*); if you close the app later, the background engine
+  switches over on its own.
+- **Switching automatic updates off** is per computer: *Settings → Updates →
+  Update Octet automatically* or `octet settings auto-update off`.
+
+You can also check or update any computer on demand: in the app via the update
+bar or *Settings → Updates*, or in a terminal with `/update` or `octet update`.
+
+**Updating your other computers through Connect.** *Settings → Updates* lists
+your other Connect computers under *Other computers*, with each computer's
+running Octet version, status, a per-computer *Update* / *Restart* button,
+*Check all*, and *Update all*. The same inline *Update* button also appears
+under each computer in *Settings → Connect → Computers* (including on the phone
+app). From a terminal: `octet --on <computer> update` (or `--check`). Older
+computers from before this feature show a plain line asking you to run
+`octet update` on that computer once; after that they update automatically and
+from Settings. A device paired with `--look` can check versions but cannot
+trigger updates.
+
+The phone app is updated differently: through your Connect (once the computer
+running Connect updates). See
 [Updates of the phone app](#updates-of-the-phone-app).
 
 **The AI programs.** *Settings → Accounts* shows the version of Claude Code
@@ -4776,6 +4803,7 @@ are there when you type `octet` again.
 | `claude-keeps-memory` | going back or forking at a point on Claude Code keeps Claude Code's own memory up to that point; to be tried, it rests on an option Claude Code does not document ([more](#going-back-and-forking)) | off |
 | `codex-shared` | the Codex accounts on this computer share their conversations, so a thread that moves to another one carries on in the same Codex conversation; off, no more accounts join, those that joined stay joined ([more](#codex-accounts-share-their-conversations)) | on |
 | `provider-updates` | look every few hours for a new version of Claude Code and Codex, and offer to update them from the app ([more](#updates)) | on |
+| `auto-update` | check for and install signed Octet updates automatically in the background ([more](#updates)) | on |
 
 **`stay-on`.** Octet's background engine normally leaves after half an
 hour with nothing to do and comes back when it is needed. With `stay-on` it
@@ -4792,7 +4820,7 @@ With [Octet Connect](#one-set-of-settings-for-all-your-computers),
 `failover`, `notifications`, `sub-agents`, `house-rules`, `guard`,
 `wait-for-reset` and `written-names` are one set for all your computers: changed on one, they
 change on the others. `keep-awake`, `start-with-computer`, `stay-on`,
-`claude-keeps-memory`, `codex-shared` and `provider-updates` stay with each computer.
+`claude-keeps-memory`, `codex-shared`, `provider-updates` and `auto-update` stay with each computer.
 
 `longest-wait` is not an on/off switch: it says how far away a limit's
 reset may be for Octet to wait for it, `6h`, `24h` (at first) or `none`
@@ -4920,6 +4948,8 @@ octet settings connect look     what other devices may do here: everything, look
 
 octet update                    install the newest version (running work continues)
 octet update --check            only say whether a newer version exists
+octet --on <machine> update     update Octet on another computer through Connect (--check to look only)
+octet settings auto-update off  turn automatic Octet updates off (or on) on this computer
 octet install --add-to-path     set Octet up on this computer (once, after downloading)
 octet uninstall                 remove Octet from this computer; chats, accounts and settings are kept
 octet uninstall --everything    remove those too (--yes skips the question)
@@ -5095,6 +5125,13 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **GitHub-connected project and project page:** on a project with a GitHub remote, *Put ‹project› on Server* should offer *Copy from this PC instead…*, and a local project's page should offer *Copy to Server* under *Work on another computer*.
 - **Look-only device and phone:** neither a device paired with `--look` nor the phone app should show *Copy from this PC* anywhere.
 
+**Automatic Octet updates and updating other computers** (tried in automated tests against a local stand-in release server with a test signing key, and in desktop flow tests against the sample engine; never yet tried against a real GitHub release between a real PC and Ubuntu server)
+
+- **One-time upgrade on an older server:** on a server still running 1.8.0 or earlier, *Settings → Updates → Other computers* should say it is too old to update from here and tell you to run `octet update` on that server once.
+- **Remote update from Windows Settings:** once both your PC and Ubuntu server run a version with `self_update`, when a newer signed release is published, click *Check all* and *Update* (or *Update all*) in *Settings → Updates → Other computers* (or *Settings → Connect*). The server should download, verify, restart its engine and Connect hub onto the new version, reconnect automatically, and show *Up to date* without interrupting any running thread.
+- **Automatic update on the server:** leave *Update Octet automatically* on (`octet settings auto-update on`) on the Ubuntu server. Within a few hours of a new signed release (or shortly after engine start), the server should update both its engine and Connect hub on its own without you logging into it.
+- **Desktop wait-to-restart:** when a new signed release arrives on your Windows PC while the desktop window is open and *Update Octet automatically* is on, the window should not close unexpectedly; instead it should offer *Restart now* / *Restart into ‹version›* and switch over immediately when clicked (or automatically after you close the app).
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5102,7 +5139,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.8.0.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.9.0.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
