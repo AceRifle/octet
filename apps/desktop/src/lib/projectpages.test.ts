@@ -18,6 +18,7 @@ import {
   projectMenu,
   projectName,
   projectOrder,
+  removeAbout,
   removeQuestion,
   sameFolder,
   showInLabel,
@@ -231,6 +232,33 @@ describe("removing", () => {
   });
   it("says the folder is gone already when it is", () => {
     expect(removeQuestion("Spring sale page", 0, false).body).toBe("It leaves Octet's lists. Its folder is already gone.");
+  });
+  it("offers the folder and its files in a tick box when they can go too, naming the folder and its computer", () => {
+    expect(removeQuestion("Shop", 3, true, { dir: "/home/me/projects/shop", computer: "Server" })).toEqual({
+      title: "Remove Shop?",
+      body: "Its 3 threads are deleted from Octet. The folder and its files stay unless you tick the box below.",
+      yes: "Remove project",
+      destroys: true,
+      check: {
+        label: "Also delete the folder and its files",
+        note: "/home/me/projects/shop on Server is deleted for good. This cannot be undone: anything in it that is not saved somewhere else is lost.",
+      },
+    });
+    const here = removeQuestion("Shop", 0, true, { dir: "C:\\Users\\sam\\Projects\\shop", computer: null });
+    expect(here.body).toBe("It leaves Octet's lists. The folder and its files stay unless you tick the box below.");
+    expect(here.check?.note).toBe(
+      "C:\\Users\\sam\\Projects\\shop on this computer is deleted for good. This cannot be undone: anything in it that is not saved somewhere else is lost.",
+    );
+    // Without it, the question is exactly as before.
+    expect(removeQuestion("Shop", 3, true, null)).toEqual(removeQuestion("Shop", 3, true));
+    expect(removeQuestion("Shop", 3, true).check).toBeUndefined();
+  });
+});
+
+describe("what the project's page says of removing it", () => {
+  it("says the files stay, unless its folder can go with it", () => {
+    expect(removeAbout(false)).toBe("Deletes the project entry and its threads. Files on disk are not touched.");
+    expect(removeAbout(true)).toBe("Deletes the project entry and its threads. You are asked whether its folder and files are deleted too.");
   });
 });
 

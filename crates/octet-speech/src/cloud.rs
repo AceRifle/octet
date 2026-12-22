@@ -1058,6 +1058,7 @@ mod tests {
             plan: None,
             spend: None,
             signed_out: false,
+            usage_check_failed: false,
         }
     }
 

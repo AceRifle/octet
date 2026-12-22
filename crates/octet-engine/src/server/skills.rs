@@ -139,6 +139,14 @@ impl Engine {
             instruction_files: skills::instruction_files(project),
         };
         parts.extend(files.text());
+        let extra_dirs = self.effective_extra_dirs(meta);
+        if !extra_dirs.is_empty() {
+            let list =
+                extra_dirs.iter().map(|dir| format!("- {}", dir.display())).collect::<Vec<_>>().join("\n");
+            parts.push(format!(
+                "Extra context folders linked by the user (you may read files in these folders for context; do not modify them unless the user explicitly asks):\n{list}"
+            ));
+        }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
@@ -278,12 +286,67 @@ impl Engine {
         if !self.has_history(thread) {
             bail!("There is no conversation to compact yet.");
         }
+        self.start_compact(thread)?;
+        Ok(Response::Ok)
+    }
+
+    /// Issue `RunnerCommand::Compact` for `thread` using the same internal path
+    /// as manual compaction.
+    pub(super) fn start_compact(&mut self, thread: &str) -> Result<()> {
         // As when going back: forgetting the vendors' sessions here as well
         // means no settings sent meanwhile can bring them back.
         self.thread_mut(thread)?.meta.backend_sessions.clear();
         self.saved(thread);
         self.command_runner(thread, RunnerCommand::Compact, true)?;
-        Ok(Response::Ok)
+        Ok(())
+    }
+
+    /// Trigger automatic compaction after a completed turn when context fullness
+    /// reaches the effective threshold for the thread's provider.
+    pub(super) fn maybe_auto_compact(
+        &mut self,
+        thread: &str,
+        stop: StopReason,
+        usage: Option<&octet_core::event::Usage>,
+    ) {
+        let was_compact_turn = self.saw_compacted.remove(thread);
+        if was_compact_turn || self.auto_compacting.contains(thread) {
+            return;
+        }
+        if stop != StopReason::Completed {
+            return;
+        }
+        let Some(usage) = usage else { return };
+        let (Some(used), Some(window)) = (usage.context_used, usage.context_window) else { return };
+        if window == 0 {
+            return;
+        }
+        let Some(snapshot) = self.threads.get(thread) else { return };
+        let child_busy = self
+            .threads
+            .values()
+            .any(|t| t.meta.parent.as_deref() == Some(thread) && t.meta.status.is_busy());
+        if snapshot.meta.archived
+            || snapshot.meta.read_only
+            || snapshot.meta.parent.is_some()
+            || snapshot.meta.side_of.is_some()
+            || !snapshot.queue.is_empty()
+            || child_busy
+            || self.preparing.contains_key(thread)
+        {
+            return;
+        }
+        let Some(threshold) = self.settings.auto_compact_for(&snapshot.meta.target.provider) else { return };
+        if used.saturating_mul(100) / window < u64::from(threshold) {
+            return;
+        }
+        if !self.has_history(thread) {
+            return;
+        }
+        self.auto_compacting.insert(thread.to_string());
+        if self.start_compact(thread).is_err() {
+            self.auto_compacting.remove(thread);
+        }
     }
 
     /// Check that the thread may start a new conversation, then tell its

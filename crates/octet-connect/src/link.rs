@@ -342,7 +342,7 @@ async fn serve(
     let (heard, hearing) = mpsc::unbounded_channel();
     // The engine's alerts (it says them to every window, this connection
     // too): passed to the hub, for the windows that asked.
-    let (alert, mut alerts) = mpsc::unbounded_channel::<(Option<String>, String, String)>();
+    let (alert, mut alerts) = mpsc::unbounded_channel::<(Option<String>, Option<String>, String, String)>();
     // Follows the switch and the threads for as long as the engine is there.
     let mut engine = tokio::spawn(async move {
         // (Held so that the connection stays open.)
@@ -365,8 +365,17 @@ async fn serve(
                 Ok(Some(Ok(EngineFrame::Notify(Notification::ThreadDeleted { thread })))) => {
                     let _ = heard.send(Heard::Deleted(thread));
                 }
-                Ok(Some(Ok(EngineFrame::Notify(Notification::Alert { thread, title, text })))) => {
-                    let _ = alert.send((thread, title, text));
+                Ok(Some(Ok(EngineFrame::Notify(Notification::Alert {
+                    id,
+                    thread,
+                    kind: _,
+                    quiet_phone,
+                    title,
+                    text,
+                })))) => {
+                    if !quiet_phone {
+                        let _ = alert.send((id, thread, title, text));
+                    }
                 }
                 Ok(Some(Ok(EngineFrame::Response { id: THREADS, ok, .. }))) => match ok {
                     Some(Response::Threads(threads)) => {
@@ -489,10 +498,10 @@ async fn serve(
             },
             Some(_) = channels.join_next(), if !channels.is_empty() => {}
             // (What it says is not logged: a thread's title is the user's.)
-            Some((thread, title, text)) = alerts.recv() => {
+            Some((id, thread, title, text)) = alerts.recv() => {
                 let passes = session.hub_capabilities().is_some_and(|can| can.iter().any(|it| it == ALERTS));
                 if passes {
-                    session.alert(thread, title, text);
+                    session.alert_with_id(id, thread, title, text);
                 }
             }
             _ = look.tick() => {

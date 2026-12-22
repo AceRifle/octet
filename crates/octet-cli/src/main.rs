@@ -391,6 +391,7 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
         Command::Account { action } => match action {
             // The key is stored, or the vendor's sign-in runs, where this is typed.
             Account::Add { .. } => Some("account add"),
+            Account::SignIn { .. } => Some("account sign-in"),
             Account::List
             | Account::Rename { .. }
             | Account::Remove { .. }
@@ -605,8 +606,21 @@ fn hand_over(program: &Path) -> ExitCode {
         // The program started here is handed this one's input and output;
         // nothing it starts in the background must get a copy of its own.
         octet_core::proc::keep_own_output_private();
+        extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // When the launcher has no attached console (started from the desktop
+        // app or a GUI), prevent a console window from flashing. When it DOES
+        // have a console (interactive CLI), keep inheriting that console.
+        let no_console = unsafe { GetConsoleWindow().is_null() };
         let wait = async {
-            let mut child = tokio::process::Command::new(program).args(&args).spawn()?;
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(&args);
+            if no_console {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn()?;
             loop {
                 tokio::select! {
                     status = child.wait() => return status,

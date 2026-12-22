@@ -9,6 +9,7 @@ import { answersOf, CANCEL, firstFocus, NO, Questions, type Answer, type Asked, 
 import { deleteQuestion as libraryDelete, restoreQuestion } from "./libraryedit";
 import { createQuestion, removeGithubQuestion } from "./github";
 import { removeQuestion } from "./projectpages";
+import { relocateQuestion } from "./projectrelocate";
 import { mergeAllQuestion, undoQuestion } from "./projectwork";
 import { removePassphraseQuestion, removeSecretQuestion } from "./secrets";
 import { forgetIdentityQuestion, removeServerQuestion } from "./servers";
@@ -181,6 +182,7 @@ describe("every question the app asks", () => {
     }
     expect(Object.fromEntries(askers)).toEqual({
       "lib/store.ts": [
+        "relocateQuestion",
         "deleteQuestion",
         "restoreQuestion",
         "removeQuestion",
@@ -210,6 +212,9 @@ describe("every question the app asks", () => {
       removeQuestion("shop-site", 3, true),
       removeQuestion("shop-site", 0, true),
       removeQuestion("Spring sale page", 0, false),
+      // …and with its folder and files offered, here and on another computer.
+      removeQuestion("shop-site", 3, true, { dir: "C:\\Users\\sam\\Projects\\shop-site", computer: null }),
+      removeQuestion("shop-site", 0, true, { dir: "/home/sam/projects/shop-site", computer: "Server" }),
       // A project's threads merged together (lib/projectwork.ts): Merge all, with and without a check; undoing a combining.
       mergeAllQuestion("main", [{ title: "Add dark mode", commitsFirst: true }], "cargo test"),
       mergeAllQuestion("main", [{ title: "One", commitsFirst: false }], null),
@@ -226,6 +231,9 @@ describe("every question the app asks", () => {
       removeSecretQuestion("api-token", null),
       removeSecretQuestion("api-token", "PC"),
       removePassphraseQuestion(),
+      // Re-pointing a moved project folder (lib/projectrelocate.ts).
+      relocateQuestion("/work/old", "/work/new", 0),
+      relocateQuestion("/work/old", "/work/new", 3),
     ];
     for (const question of asked) {
       expect(question.title, JSON.stringify(question)).toMatch(/\?$/);

@@ -286,6 +286,7 @@ impl Engine {
         // changed only by the library requests: a window sends the whole
         // settings back and may hold an older copy of that list.
         settings.removed_builtins = self.settings.removed_builtins.clone();
+        settings.project_extra_dirs = self.settings.project_extra_dirs.clone();
         if let Some(dir) = &settings.projects_dir {
             if !dir.is_absolute() {
                 bail!(
@@ -298,6 +299,7 @@ impl Engine {
         if let Some(folder) = settings.trusted_setup.keys().find(|folder| !folder.is_absolute()) {
             bail!("{} is not the whole path of a folder.", folder.display());
         }
+        settings.validate_auto_compact().map_err(|msg| anyhow!("{msg}"))?;
         self.store.set_setting("settings", &settings)?;
         // The guard's switch is a file every hook looks at for itself, so
         // it takes effect on the next command (one tiny file).

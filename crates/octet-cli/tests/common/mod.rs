@@ -74,6 +74,7 @@ pub fn setup(extra: &[(&str, &str)]) {
         std::env::set_var("OCTET_CLAUDE_BIN", &agent);
         std::env::set_var("OCTET_CODEX_BIN", &agent);
         std::env::set_var("OCTET_AGY_BIN", &agent);
+        std::env::set_var("OCTET_PI_BIN", &agent);
         // The programs behind the ACP adapter.
         for spec in octet_backend::provider::ACP_PROVIDERS {
             std::env::set_var(spec.bin_env, &agent);
@@ -529,7 +530,7 @@ impl Harness {
                         self.backlog.push((thread, event));
                     }
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 _ => {}
             }
         }
@@ -591,7 +592,7 @@ impl Harness {
                         self.backlog.push((thread, event));
                     }
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 _ => {}
             }
         }
@@ -615,7 +616,7 @@ impl Harness {
                         self.backlog.push((thread, event));
                     }
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 _ => {}
             }
         }
@@ -658,7 +659,7 @@ impl Harness {
                     }
                     self.backlog.push((from, event));
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 _ => {}
             }
         }
@@ -683,7 +684,7 @@ impl Harness {
                         self.backlog.push((thread, event));
                     }
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 other => told.push(other),
             }
         }
@@ -700,7 +701,7 @@ impl Harness {
                         self.backlog.push((thread, event));
                     }
                 }
-                Notification::Alert { thread, title, text } => self.alerts.push((thread, title, text)),
+                Notification::Alert { thread, title, text, .. } => self.alerts.push((thread, title, text)),
                 other => told.push(other),
             }
         }

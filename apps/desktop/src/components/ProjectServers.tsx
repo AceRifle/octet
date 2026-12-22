@@ -13,6 +13,7 @@
 import { useEffect, useId, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 
 import { copyText } from "../lib/clipboard";
+import { isImeEvent } from "../lib/ime";
 import {
   aboutTheFile,
   ADD_SERVER,
@@ -85,7 +86,7 @@ export const PRIVATE_FIELD = {
 /** Escape closes a form of the page, not the page. */
 export function escapeCloses(close: () => void, busy: boolean) {
   return (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (isImeEvent(event) || event.key !== "Escape") return;
     event.stopPropagation();
     if (!busy) close();
   };

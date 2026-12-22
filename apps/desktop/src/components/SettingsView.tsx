@@ -12,8 +12,10 @@ import {
   UNTRIED_TAG,
   type SubscriptionEntry,
 } from "../lib/accounts";
+import { alertPrefsOf } from "../lib/alertcontrols";
 import { LONGEST_CHOICES, LONGEST_TITLE, longestOf, WAIT_TITLE, waitOn } from "../lib/carryon";
 import { HERE_LEAD } from "../lib/elsewhere";
+import { isImeEvent } from "../lib/ime";
 import { accountsFoot } from "../lib/signin";
 import { GUARD_TITLE, guardOn } from "../lib/guard";
 import { WRITTEN_TITLE, writtenOn } from "../lib/written";
@@ -83,8 +85,16 @@ import {
   type SettingsTab,
 } from "../lib/store";
 import { ENTER_STEERS_TITLE } from "../lib/queue";
+import { finishSoundEnabled, playFinishSound, setFinishSoundEnabled } from "../lib/sound";
 import { API_KEYS_ON_A_COMPUTER, atTheComputer, NONE_ON, onIos, STAY_CONNECTED, STAY_CONNECTED_COST, UPDATES_ON_IOS, UPDATES_THROUGH_CONNECT } from "../lib/phone";
-import { ACCOUNTS, AGENTS, GENERAL, sectionLabel, SECTIONS, SKILLS, thingTarget, UPDATES } from "../lib/settingstexts";
+import { ACCOUNTS, AGENTS, AUTO_COMPACT_TEXTS, GENERAL, sectionLabel, SECTIONS, SKILLS, thingTarget, UPDATES } from "../lib/settingstexts";
+import {
+  AUTO_COMPACT_PERCENTS,
+  globalAutoCompactValue,
+  providerAutoCompactValue,
+  withGlobalAutoCompact,
+  withProviderAutoCompact,
+} from "../lib/autocompact";
 import { CHANGED_TAG, choiceWords, listChoiceAfter, modelInForce, PROJECT_CARRIES, rowOffers, sourceTag } from "../lib/libraryedit";
 import { BringBack, LibraryButtons, LibraryEditor, ModelOptions, NewButton, useLibraryEdits } from "./LibraryEditor";
 import { sayHere } from "../lib/words";
@@ -102,6 +112,7 @@ import type {
   Profile,
   ProviderCatalog,
   ProviderVersion,
+  Settings,
   SkillInfo,
   Target,
 } from "../lib/types";
@@ -110,13 +121,14 @@ import { ConnectSettings } from "./ConnectSettings";
 import { MissingList } from "./Elsewhere";
 import { LimitMeters } from "./Limits";
 import { canAsk } from "../lib/usagecard";
-import { CheckNow, SignedOutNotice, UsageAge, useUsageCheck } from "./UsageCard";
+import { CheckFailedNotice, CheckNow, SignedOutNotice, UsageAge, useUsageCheck } from "./UsageCard";
 import { InstallButton, NotInstalled, RunPanel, useInstallRow, VersionAndUpdate } from "./ProgramInstall";
 // (The update question's words live with the install question's; kept reachable here.)
 export { UpdateAsk } from "./ProgramInstall";
 import { PROVIDER_INSTALL } from "../lib/providerinstall";
 import { ToolServers } from "./ToolServers";
 import { SecretsSettings } from "./SecretsSettings";
+import { ShortcutsSettings } from "./ShortcutsSettings";
 import { GithubAccounts } from "./GithubAccounts";
 import { ProviderIcon } from "./ProviderIcon";
 import { Button, Dialog, Icon, IconButton, Spinner, Switch } from "./ui";
@@ -156,6 +168,7 @@ export function SettingsView() {
         ) : (
           <>
             {tab === "general" && <General />}
+            {tab === "shortcuts" && <ShortcutsSettings />}
             {tab === "voice" && <VoiceSettings />}
             {tab === "accounts" && <Accounts />}
             {tab === "usage" && <UsagePage />}
@@ -200,17 +213,21 @@ export function SettingsView() {
 
 function General() {
   const settings = useStore((state) => state.settings);
+  const [finishSound, setFinishSound] = useState(() => finishSoundEnabled());
   // Only an engine that knows the switch is offered it (the table says which).
   const canStayOn = useShown(GENERAL.stayOn);
   const canGuard = useShown(GENERAL.guard);
   const canCarryOn = useShown(GENERAL.wait);
   const canWrite = useShown(GENERAL.written);
+  const canAutoCompactSetting = useShown(GENERAL.autoCompact);
+  const canAlertControlsSetting = useShown(GENERAL.alertQuietAtDesktop);
   const canKeepMemory = useShown(GENERAL.keepsMemory);
   const canShareCodex = useShown(GENERAL.codexShared);
   // The programs' versions are this computer's own: not offered on a phone.
   const canLookForVersions = useShown(GENERAL.programUpdates);
   // (On a phone these are the switches of the computer that stands in, named.)
   const awake = useText(GENERAL.awake).title;
+  const quietAtDesktopLabel = useText(GENERAL.alertQuietAtDesktop).title;
   if (settings === null) {
     return (
       <>
@@ -263,6 +280,70 @@ function General() {
             onChange={(notifications) => changeSettings({ notifications })}
           />
         </Row>
+        {canAlertControlsSetting && (() => {
+          const prefs = alertPrefsOf(settings);
+          const setPref = (patch: Partial<typeof prefs>) =>
+            changeSettings({ alert_prefs: { ...prefs, ...patch } });
+          return (
+            <>
+              <Row text={GENERAL.alertQuietAtDesktop}>
+                <Switch
+                  label={quietAtDesktopLabel}
+                  checked={prefs.quiet_at_desktop}
+                  disabled={!settings.notifications}
+                  onChange={(quiet_at_desktop) => setPref({ quiet_at_desktop })}
+                />
+              </Row>
+              <Row text={GENERAL.alertFinished}>
+                <Switch
+                  label={GENERAL.alertFinished.title}
+                  checked={prefs.finished}
+                  disabled={!settings.notifications}
+                  onChange={(finished) => setPref({ finished })}
+                />
+              </Row>
+              <Row text={GENERAL.alertApproval}>
+                <Switch
+                  label={GENERAL.alertApproval.title}
+                  checked={prefs.approval}
+                  disabled={!settings.notifications}
+                  onChange={(approval) => setPref({ approval })}
+                />
+              </Row>
+              <Row text={GENERAL.alertFailed}>
+                <Switch
+                  label={GENERAL.alertFailed.title}
+                  checked={prefs.failed}
+                  disabled={!settings.notifications}
+                  onChange={(failed) => setPref({ failed })}
+                />
+              </Row>
+              <Row text={GENERAL.alertOutOfUsage}>
+                <Switch
+                  label={GENERAL.alertOutOfUsage.title}
+                  checked={prefs.out_of_usage}
+                  disabled={!settings.notifications}
+                  onChange={(out_of_usage) => setPref({ out_of_usage })}
+                />
+              </Row>
+            </>
+          );
+        })()}
+        <Row text={GENERAL.finish_sound}>
+          <div className="setting-inline">
+            <Button size="small" kind="quiet" onClick={() => playFinishSound()}>
+              Test
+            </Button>
+            <Switch
+              label={GENERAL.finish_sound.title}
+              checked={finishSound}
+              onChange={(on) => {
+                setFinishSound(on);
+                setFinishSoundEnabled(on);
+              }}
+            />
+          </div>
+        </Row>
         <Row text={GENERAL.awake}>
           <Switch
             label={awake}
@@ -286,6 +367,7 @@ function General() {
             />
           </Row>
         )}
+        {canAutoCompactSetting && <AutoCompactRows settings={settings} />}
         {canKeepMemory && (
           <Row text={GENERAL.keepsMemory}>
             <Switch
@@ -336,6 +418,91 @@ function General() {
   );
 }
 
+function AutoCompactRows({ settings }: { settings: Settings }) {
+  const accounts = useStore((state) => state.accounts);
+  const catalog = useStore((state) => state.catalog);
+  const providerVersions = useStore((state) => state.providerVersions);
+
+  // Connected or installed providers (plus any that already have an override).
+  const providers: string[] = [];
+  const add = (id: string) => {
+    if (id !== "" && !providers.includes(id)) providers.push(id);
+  };
+  for (const account of accounts) add(account.provider);
+  for (const [id, info] of Object.entries(providerVersions)) {
+    if (info.installed !== null) add(id);
+  }
+  for (const id of Object.keys(settings.auto_compact_by_provider ?? {})) add(id);
+
+  const globalVal = globalAutoCompactValue(settings);
+  const globalChoices = AUTO_COMPACT_PERCENTS.includes(Number(globalVal) as (typeof AUTO_COMPACT_PERCENTS)[number])
+    ? [...AUTO_COMPACT_PERCENTS]
+    : globalVal !== "off" && Number.isFinite(Number(globalVal))
+      ? [...AUTO_COMPACT_PERCENTS, Number(globalVal)].sort((a, b) => a - b)
+      : [...AUTO_COMPACT_PERCENTS];
+
+  return (
+    <>
+      <Row text={GENERAL.autoCompact}>
+        <select
+          className="select"
+          aria-label={GENERAL.autoCompact.title}
+          value={globalVal}
+          onChange={(event) => changeSettings(withGlobalAutoCompact(event.target.value))}
+        >
+          <option value="off">{AUTO_COMPACT_TEXTS.off}</option>
+          {globalChoices.map((percent) => (
+            <option key={percent} value={String(percent)}>
+              {AUTO_COMPACT_TEXTS.percent(percent)}
+            </option>
+          ))}
+        </select>
+      </Row>
+      {providers.length > 0 && (
+        <div className="setting-row">
+          <div className="setting-copy">
+            <div className="setting-title">{AUTO_COMPACT_TEXTS.byProgramHeading}</div>
+          </div>
+          <div className="setting-inline" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+            {providers.map((provider) => {
+              const label = providerName(catalog, provider);
+              const val = providerAutoCompactValue(settings, provider);
+              const choices =
+                val !== "default" &&
+                val !== "off" &&
+                Number.isFinite(Number(val)) &&
+                !AUTO_COMPACT_PERCENTS.includes(Number(val) as (typeof AUTO_COMPACT_PERCENTS)[number])
+                  ? [...AUTO_COMPACT_PERCENTS, Number(val)].sort((a, b) => a - b)
+                  : [...AUTO_COMPACT_PERCENTS];
+              return (
+                <label key={provider} className="setting-inline" style={{ gap: "0.35rem" }}>
+                  <span className="setting-about">{label}</span>
+                  <select
+                    className="select"
+                    aria-label={`${GENERAL.autoCompact.title} — ${label}`}
+                    value={val}
+                    onChange={(event) =>
+                      changeSettings(withProviderAutoCompact(settings, provider, event.target.value))
+                    }
+                  >
+                    <option value="default">{AUTO_COMPACT_TEXTS.followDefault}</option>
+                    <option value="off">{AUTO_COMPACT_TEXTS.off}</option>
+                    {choices.map((percent) => (
+                      <option key={percent} value={String(percent)}>
+                        {AUTO_COMPACT_TEXTS.percent(percent)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 /** What is chosen for this device only, kept in this window's storage rather than by the engine. */
 function OnThisDevice() {
   const enterSteers = useStore((state) => state.enterSteers);
@@ -363,6 +530,7 @@ function Loading() {
 
 function AccountCard({ account }: { account: Account }) {
   const say = useSay();
+  const catalog = useStore((state) => state.catalog);
   const [renaming, setRenaming] = useState(false);
   const [removing, setRemoving] = useState(false);
   const checks = useUsageCheck();
@@ -385,6 +553,7 @@ function AccountCard({ account }: { account: Account }) {
               setRenaming(false);
             }}
             onKeyDown={(event) => {
+              if (isImeEvent(event)) return;
               if (event.key === "Enter") event.currentTarget.blur();
               if (event.key === "Escape") setRenaming(false);
             }}
@@ -414,6 +583,7 @@ function AccountCard({ account }: { account: Account }) {
         )}
         {sharingText(account) !== null && <p className="account-who">{sharingText(account)}</p>}
         <SignedOutNotice account={account} />
+        <CheckFailedNotice account={account} program={providerName(catalog, account.provider)} />
         <LimitMeters account={account} />
         {checks && (account.usage_check === true || account.usage_checked_at !== undefined) && (
           <p className="account-checked">
@@ -515,7 +685,7 @@ function Subscription({ entry }: { entry: SubscriptionEntry }) {
             size="small"
             icon={full ? undefined : "plus"}
             title={full ? `${provider.name} has one sign-in for the whole computer. Sign in again when it has run out.` : undefined}
-            onClick={() => void signIn(provider.id)}
+            onClick={() => void (full ? signIn(provider.id, false, mine.length === 1 ? { again: mine[0]!.id } : {}) : signIn(provider.id))}
           >
             {full ? "Sign in again" : mine.length === 0 ? "Sign in" : "Add another"}
           </Button>
@@ -1260,7 +1430,7 @@ function WorkingRules() {
                 aria-label="The working rules"
                 onChange={(event) => setText(event.target.value)}
                 // Escape closes settings; not while there is something unsaved to lose.
-                onKeyDown={(event) => event.key === "Escape" && changed && event.preventDefault()}
+                onKeyDown={(event) => !isImeEvent(event) && event.key === "Escape" && changed && event.preventDefault()}
               />
               <div className="rules-actions">
                 {changed && <span className="editor-problem">Not saved yet.</span>}

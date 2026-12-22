@@ -9,6 +9,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { isImeEvent } from "../lib/ime";
+
 import {
   ACTION_LABEL,
   branchOf,
@@ -346,7 +348,7 @@ function CommitForm({
         void commitAndMerge(dir, machine, thread, text).then((committed) => committed && onClose());
       }}
       onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
+        if (isImeEvent(event) || event.key !== "Escape") return;
         // Escape closes this form, not the page.
         event.stopPropagation();
         if (!waits) onClose();
@@ -363,7 +365,7 @@ function CommitForm({
             disabled={waits || suggesting}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+              if (event.key !== "Enter" || event.shiftKey || isImeEvent(event)) return;
               event.preventDefault();
               form.current?.requestSubmit();
             }}
@@ -438,7 +440,7 @@ function CheckRow({ dir, machine }: { dir: string; machine: string | null }) {
           onChange={(event) => setTyped(event.target.value)}
           onBlur={save}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
+            if (isImeEvent(event)) return;
             if (event.key === "Enter") event.currentTarget.blur();
             else if (event.key === "Escape") {
               // (Not the page's Escape: the field lets go of what was typed.)

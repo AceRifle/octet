@@ -5,7 +5,16 @@
 import { type FormEvent, useEffect, useId, useState } from "react";
 
 import { signInTitle, signsItself } from "../lib/elsewhere";
-import { ownScreenLink, type SignInFlow, type SignInScreen as Screen, showsSignInScreen, signInScreenWords, signInWords } from "../lib/signin";
+import {
+  offersOwnSignIn,
+  ownScreenLink,
+  sameSignIn,
+  type SignInFlow,
+  type SignInScreen as Screen,
+  showsSignInScreen,
+  signInScreenWords,
+  signInWords,
+} from "../lib/signin";
 import { cancelSignIn, openLink, sendSignInCode, signIn, signInInTerminal, signInScreen, useStore } from "../lib/store";
 import { SignInScreen } from "./SignInScreen";
 import { Button, Dialog, Spinner } from "./ui";
@@ -94,7 +103,8 @@ export function SignInDialog() {
   const note = (flow.note ?? "").trim();
   const done = note !== "";
   const words = step === null ? null : signInWords(step, flow.name);
-  const again = () => void signIn(flow.provider, flow.device, { machine: flow.machine ?? null, account: flow.account ?? null });
+  const offerOwn = offersOwnSignIn(flow);
+  const tryAgain = () => void signIn(flow.provider, flow.device, sameSignIn(flow));
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (code.trim() === "" || flow.sending) return;
@@ -114,7 +124,7 @@ export function SignInDialog() {
             </span>
           )}
           {over && (
-            <Button kind="primary" onClick={again}>
+            <Button kind="primary" onClick={tryAgain}>
               Try again
             </Button>
           )}
@@ -209,19 +219,19 @@ export function SignInDialog() {
         {/* (Another computer's sign-in is only ever done this way: there is nobody at it.) */}
         {there === null && !flow.device && !over && !done && (
           <>
-            <button type="button" className="link" onClick={() => void signIn(flow.provider, true)}>
+            <button type="button" className="link" onClick={() => void signIn(flow.provider, true, { again: flow.again })}>
               Sign in on another device instead
             </button>
-            {" · "}
+            {offerOwn && " · "}
           </>
         )}
-        {there === null && !done && ownScreen && (
+        {there === null && !done && offerOwn && ownScreen && (
           <button type="button" className="link" onClick={() => void signInScreen(flow.provider)}>
             {ownScreenLink(flow.name)}
           </button>
         )}
         {/* An engine from before `sign_in_terminal`: the program's window of its own, as before. */}
-        {there === null && !done && !ownScreen && (
+        {there === null && !done && offerOwn && !ownScreen && (
           <button type="button" className="link" onClick={() => void signInInTerminal(flow.provider)}>
             Use a terminal window instead
           </button>

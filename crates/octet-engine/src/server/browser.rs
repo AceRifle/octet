@@ -165,6 +165,13 @@ fn start_limit() -> Duration {
         .unwrap_or(START_LIMIT)
 }
 
+/// Whether `thread` is a synthetic local preview key (`fwd:<id>`) used to
+/// view a remote Connect machine's forwarded dev server in this computer's own
+/// browser pane without requiring a local thread record.
+fn is_forwarded_browser(thread: &str) -> bool {
+    thread.starts_with("fwd:") && thread.len() > 4 && thread.len() <= 128
+}
+
 impl Engine {
     /// Ask the thread's browser for something, on behalf of a person at a
     /// window or of the AI, and carry on with the answer in `then` (on the
@@ -177,13 +184,21 @@ impl Engine {
         call: BrowserCall,
         then: impl FnOnce(&mut Engine, Result<BrowserAnswer>) + Send + 'static,
     ) {
-        let refused = match self.thread(thread) {
-            Err(err) => Some(err),
-            Ok(_) if self.quitting.is_some() || self.stopping => Some(anyhow!(STOPPING)),
-            Ok(snapshot) if snapshot.meta.archived => {
-                Some(anyhow!("This thread is archived. Take it out of the archive to use its browser."))
+        let refused = if is_forwarded_browser(thread) {
+            if self.quitting.is_some() || self.stopping {
+                Some(anyhow!(STOPPING))
+            } else {
+                None
             }
-            Ok(_) => None,
+        } else {
+            match self.thread(thread) {
+                Err(err) => Some(err),
+                Ok(_) if self.quitting.is_some() || self.stopping => Some(anyhow!(STOPPING)),
+                Ok(snapshot) if snapshot.meta.archived => {
+                    Some(anyhow!("This thread is archived. Take it out of the archive to use its browser."))
+                }
+                Ok(_) => None,
+            }
         };
         if let Some(err) = refused {
             return then(self, Err(err));
@@ -544,6 +559,9 @@ impl Engine {
     /// Whether *Keep me signed in here* is on for a thread (read from its
     /// folder the first time).
     pub(super) fn browser_kept(&mut self, thread: &str) -> bool {
+        if is_forwarded_browser(thread) {
+            return false;
+        }
         if let Some(kept) = self.browser.kept.get(thread) {
             return *kept;
         }
@@ -702,7 +720,9 @@ impl Engine {
         };
         match request {
             Request::BrowserTabs { thread } => {
-                self.thread(&thread)?;
+                if !is_forwarded_browser(&thread) {
+                    self.thread(&thread)?;
+                }
                 let (tabs, current) = self.browser.tabs.get(&thread).cloned().unwrap_or_default();
                 let mut state =
                     self.browser.states.get(&thread).cloned().unwrap_or_else(|| BrowserState::new(&thread));
@@ -841,7 +861,9 @@ impl Engine {
         width: u32,
         height: u32,
     ) -> Result<Response> {
-        self.thread(&thread)?;
+        if !is_forwarded_browser(&thread) {
+            self.thread(&thread)?;
+        }
         let known = self
             .browser
             .tabs

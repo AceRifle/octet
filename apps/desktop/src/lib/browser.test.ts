@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resetAllShortcuts, setShortcut } from "./shortcuts";
 
 import {
   AI_HAS,
@@ -210,6 +211,19 @@ describe("keys", () => {
     // Shift+F6 and Ctrl+Shift+N are the page's.
     expect(isOctetShortcut(key({ key: "F6", shiftKey: true }))).toBe(false);
     expect(isOctetShortcut(key({ key: "N", ctrlKey: true, shiftKey: true }))).toBe(false);
+  });
+
+  it("respects customized and unassigned shortcuts in isOctetShortcut and isBrowserShortcut", () => {
+    try {
+      setShortcut("toggle_browser", null);
+      expect(isBrowserShortcut(key({ key: "'", ctrlKey: true }))).toBe(false);
+      expect(isOctetShortcut(key({ key: "'", ctrlKey: true }))).toBe(false);
+      setShortcut("toggle_browser", "Alt+B");
+      expect(isBrowserShortcut(key({ key: "b", altKey: true }))).toBe(true);
+      expect(isOctetShortcut(key({ key: "b", altKey: true }))).toBe(true);
+    } finally {
+      resetAllShortcuts();
+    }
   });
 
   it("does not take AltGr for Ctrl and Alt", () => {

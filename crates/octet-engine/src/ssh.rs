@@ -228,7 +228,9 @@ impl Tail {
             self.bytes.drain(..over);
             self.cut = true;
         }
-        (String::from_utf8_lossy(&self.bytes).into_owned(), self.cut)
+        let slice =
+            if self.cut { octet_core::text::trim_leading_incomplete_utf8(&self.bytes) } else { &self.bytes };
+        (String::from_utf8_lossy(slice).into_owned(), self.cut)
     }
 }
 
@@ -498,5 +500,20 @@ mod tests {
         assert!(is_rsa("ssh-rsa") && is_rsa("rsa-sha2-256") && is_rsa("ssh-rsa-cert-v01@openssh.com"));
         assert!(!is_rsa("ssh-ed25519") && !is_rsa("ecdsa-sha2-nistp256"));
         assert!(HOST_KEYS.iter().all(|algorithm| !is_rsa(algorithm.as_str())));
+    }
+
+    #[test]
+    fn tail_truncation_never_splits_multibyte_utf8() {
+        for sample in ["é", "你好", "🚀"] {
+            let chunk = sample.repeat(OUTPUT_KEPT / sample.len() + 5);
+            for pad in 0..sample.len() {
+                let mut tail = Tail::default();
+                tail.push(&vec![b'a'; pad]);
+                tail.push(chunk.as_bytes());
+                let (text, cut) = tail.text();
+                assert!(cut);
+                assert!(!text.contains('\u{FFFD}'), "sample={sample:?} pad={pad}");
+            }
+        }
     }
 }

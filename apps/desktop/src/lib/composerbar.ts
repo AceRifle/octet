@@ -176,6 +176,7 @@ export function permissionChip(mode: PermissionMode, readOnly: boolean): { label
 
 /** One entry of the "…" menu. */
 export type OverflowEntry =
+  | { kind: "send_and_next"; label: string; shortcut: string; disabled: boolean; title: string }
   | { kind: "aside"; label: string; shortcut: string; disabled: boolean; title: string }
   | { kind: "compact"; label: string; detail: string | null; disabled: boolean; title: string }
   | { kind: "languages"; label: string; choices: { code: string | null; label: string; selected: boolean }[]; more: string };
@@ -196,15 +197,30 @@ export interface OverflowState {
   language: string | null;
   /** A shortcut can be said (a keyboard is there). */
   keyHints: boolean;
+  /** Optional custom shortcut text for putting a message aside. */
+  asideShortcut?: string;
+  /** Whether "Send and go to next thread" is available right now. */
+  canSendAndNext?: boolean;
+  /** Optional custom shortcut text for "Send and go to next thread". */
+  sendAndNextShortcut?: string;
 }
 
-/** The "…" menu: putting the message aside, freeing up memory, the dictation language. */
+/** The "…" menu: send & go next, putting the message aside, freeing up memory, the dictation language. */
 export function overflowEntries(state: OverflowState): OverflowEntry[] {
   const entries: OverflowEntry[] = [];
+  if (state.canSendAndNext === true) {
+    entries.push({
+      kind: "send_and_next",
+      label: "Send and go to next thread",
+      shortcut: state.keyHints ? (state.sendAndNextShortcut ?? "") : "",
+      disabled: false,
+      title: "Send this message and switch to the next thread",
+    });
+  }
   entries.push({
     kind: "aside",
     label: state.aside ? BRING_BACK : PUT_MESSAGE_ASIDE,
-    shortcut: state.keyHints ? ASIDE_KEY : "",
+    shortcut: state.keyHints ? (state.asideShortcut ?? ASIDE_KEY) : "",
     disabled: !state.aside && !state.boxHas,
     title: state.aside ? BRING_BACK : PUT_ASIDE,
   });

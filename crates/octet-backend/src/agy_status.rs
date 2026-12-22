@@ -72,12 +72,29 @@ const BUCKETS: [(&str, &str); 4] = [
 
 // ───────────────────────── whether the program has it ─────────────────────────
 
-/// What `agy --help` said about `--settings`, for one program file.
+/// How this Antigravity program reports its limits without a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    /// `agy usage --json` (agy 1.5.22+).
+    Official,
+    /// `agy --settings <file>` status line (older agy 1.5.17–1.5.21).
+    StatusLine,
+    /// Neither is supported.
+    None,
+}
+
+impl Method {
+    fn offered(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// What `agy usage --help` and `agy --help` said for one program file.
 #[derive(Clone)]
 struct Known {
     /// The program file, with its time of change; `None`: not found.
     file: Option<(PathBuf, Option<SystemTime>)>,
-    offered: bool,
+    method: Method,
     /// When a "could not tell" is to be asked again.
     until: Option<Instant>,
 }
@@ -87,22 +104,28 @@ static LEARNING: AtomicBool = AtomicBool::new(false);
 /// How long "not found" or "could not tell" is believed.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
 
-/// Whether the installed Antigravity takes a status line for one session
-/// (`--settings`), as last learned; `None` when that is not known (never
-/// asked, its program file changed since, or a "could not tell" ran out):
-/// [`learn`] it. Never starts anything.
-pub fn offered() -> Option<bool> {
+/// The learned method for the installed Antigravity; `None` when not known
+/// yet (never asked, program file changed since, or a "could not tell" ran out).
+fn learned_method() -> Option<Method> {
     let known = KNOWN.lock().ok()?.clone()?;
     if known.until.is_some_and(|until| Instant::now() >= until) {
         return None;
     }
     match &known.file {
-        None => Some(false),
+        None => Some(Method::None),
         Some((file, changed)) => {
             let now = std::fs::metadata(file).and_then(|meta| meta.modified()).ok();
-            (now.is_some() && now == *changed).then_some(known.offered)
+            (now.is_some() && now == *changed).then_some(known.method)
         }
     }
+}
+
+/// Whether the installed Antigravity can report its limits without a thread
+/// (`agy usage --json` or `--settings`), as last learned; `None` when that is
+/// not known (never asked, its program file changed since, or a "could not
+/// tell" ran out): [`learn`] it. Never starts anything.
+pub fn offered() -> Option<bool> {
+    learned_method().map(Method::offered)
 }
 
 /// Whether this caller is the one to [`learn`] now (no one else is).
@@ -110,9 +133,67 @@ pub fn start_learning() -> bool {
     !LEARNING.swap(true, Ordering::SeqCst)
 }
 
-/// Ask the installed Antigravity for its help (`agy --help`, nothing
-/// else) and remember whether it lists `--settings`. Call after
-/// [`start_learning`] said yes.
+/// Run a short `agy` subcommand in `temp_dir()` with scrubbed env, stdin null,
+/// owned by [`ShortRun`] so it is never cut off prematurely.
+async fn run_short(
+    program: &Program,
+    args: &[&str],
+    limit: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = program.command();
+    cmd.current_dir(std::env::temp_dir())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::process::provider_env(&mut cmd, &ANTIGRAVITY);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut run = crate::process::ShortRun::new(cmd.spawn().ok()?);
+    let (Some(stdout), Some(stderr)) = (run.child().stdout.take(), run.child().stderr.take()) else {
+        run.end().await;
+        return None;
+    };
+    let asked = async {
+        let read_out = async {
+            let mut bytes = Vec::new();
+            let _ = stdout.take(MOST).read_to_end(&mut bytes).await;
+            bytes
+        };
+        let read_err = async {
+            let mut bytes = Vec::new();
+            let _ = stderr.take(MOST).read_to_end(&mut bytes).await;
+            bytes
+        };
+        let (out, err, status) = tokio::join!(read_out, read_err, run.child().wait());
+        status.map(|status| (status, out, err))
+    };
+    match tokio::time::timeout(limit, asked).await {
+        Ok(Ok(done)) => {
+            run.end().await;
+            Some(done)
+        }
+        Ok(Err(_)) => {
+            run.end().await;
+            None
+        }
+        // Timed out: drop `run` so a background task gives it `given_up_grace`.
+        Err(_) => None,
+    }
+}
+
+/// Probe `agy --help` for `--settings`.
+async fn probe_settings(program: &Program) -> Option<bool> {
+    let (_status, out, err) = run_short(program, &["--help"], Duration::from_secs(15)).await?;
+    let said = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    Some(lists_flag(&said, "--settings"))
+}
+
+/// Ask the installed Antigravity how it reports usage (`agy usage --help`
+/// for `--json`, else `agy --help` for `--settings`) and remember the method.
+/// Call after [`start_learning`] said yes.
 pub async fn learn() -> bool {
     struct Done;
     impl Drop for Done {
@@ -122,7 +203,7 @@ pub async fn learn() -> bool {
     }
     let _done = Done;
     let remember = |known: Known| {
-        let offered = known.offered;
+        let offered = known.method.offered();
         if let Ok(mut slot) = KNOWN.lock() {
             *slot = Some(known);
         }
@@ -130,57 +211,170 @@ pub async fn learn() -> bool {
     };
     let later = || Some(Instant::now() + ASK_AGAIN);
     let Ok(program) = find_program(&ANTIGRAVITY) else {
-        return remember(Known { file: None, offered: false, until: later() });
+        return remember(Known { file: None, method: Method::None, until: later() });
     };
     let file = program.prefix_args.first().map(PathBuf::from).unwrap_or_else(|| program.exe.clone());
     let changed = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
-    let mut cmd = program.command();
-    cmd.arg("--help").stdin(std::process::Stdio::null());
-    crate::process::provider_env(&mut cmd, &ANTIGRAVITY);
-    match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            remember(Known { file: Some((file, changed)), offered: lists_settings(&said), until: None })
+    if let Some((status, out, err)) = run_short(&program, &["usage", "--help"], Duration::from_secs(15)).await
+    {
+        let said = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        if status.success() && lists_flag(&said, "--json") {
+            return remember(Known { file: Some((file, changed)), method: Method::Official, until: None });
         }
-        _ => remember(Known { file: Some((file, changed)), offered: false, until: later() }),
+    }
+    match probe_settings(&program).await {
+        Some(true) => {
+            remember(Known { file: Some((file, changed)), method: Method::StatusLine, until: None })
+        }
+        Some(false) => remember(Known { file: Some((file, changed)), method: Method::None, until: None }),
+        None => remember(Known { file: Some((file, changed)), method: Method::None, until: later() }),
     }
 }
 
+/// Whether a help text lists `flag` as a flag of its own.
+fn lists_flag(help: &str, flag: &str) -> bool {
+    help.split(|c: char| c.is_whitespace() || matches!(c, ',' | '=' | '[' | ']')).any(|word| word == flag)
+}
+
 /// Whether a help text lists `--settings` as a flag of its own.
+#[cfg(test)]
 fn lists_settings(help: &str) -> bool {
-    help.split(|c: char| c.is_whitespace() || matches!(c, ',' | '=' | '[' | ']'))
-        .any(|word| word == "--settings")
+    lists_flag(help, "--settings")
 }
 
 // ───────────────────────── the status text ─────────────────────────
 
 /// The windows of a status text: one per bucket that has figures, in
-/// [`BUCKETS`]' order. `None` when it carries no `quota` (not yet, or never).
+/// [`BUCKETS`]' order. `None` when it carries no usable buckets (not yet, or
+/// never — e.g. an early tick with `"quota": {}` before real numbers arrive).
 /// Only `remaining_fraction` and `reset_time` of each bucket are read.
 pub fn windows(status: &Value) -> Option<Vec<RateWindow>> {
     let quota = status.get("quota")?.as_object()?;
-    Some(
-        BUCKETS
-            .iter()
-            .filter_map(|(key, name)| {
-                let bucket = quota.get(*key)?;
-                if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
-                    return None;
+    let windows: Vec<RateWindow> = BUCKETS
+        .iter()
+        .filter_map(|(key, name)| {
+            let bucket = quota.get(*key)?;
+            bucket_window(bucket, (*name).to_string())
+        })
+        .collect();
+    (!windows.is_empty()).then_some(windows)
+}
+
+/// Parse one quota bucket into a [`RateWindow`].
+fn bucket_window(bucket: &Value, name: String) -> Option<RateWindow> {
+    if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let left = bucket.get("remaining_fraction")?.as_f64().filter(|left| left.is_finite())?;
+    let used = (1.0 - left.clamp(0.0, 1.0)) * 100.0;
+    Some(RateWindow {
+        name,
+        used_percent: Some((used * 10_000.0).round() / 10_000.0),
+        resets_at: bucket.get("reset_time").and_then(Value::as_str).and_then(reset_time),
+    })
+}
+
+/// Parse the JSON output of `agy usage --json` (agy 1.5.22+):
+/// requires `status == "SUCCESS"` (case-insensitive) and `command.data.groups`.
+/// Known bucket IDs come first in Octet's canonical [`BUCKETS`] order,
+/// followed by any extra unknown buckets using `"{group_name} · {window_or_name}"`.
+/// Returns `None` if zero usable windows were produced.
+pub fn usage_json_windows(value: &Value) -> Option<Vec<RateWindow>> {
+    let status = value.get("status")?.as_str()?;
+    if !status.eq_ignore_ascii_case("SUCCESS") {
+        return None;
+    }
+    let groups = value.get("command")?.get("data")?.get("groups")?.as_array()?;
+    let mut known: [Option<RateWindow>; 4] = [None, None, None, None];
+    let mut extra: Vec<RateWindow> = Vec::new();
+    for group in groups {
+        let group_name = group.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else { continue };
+        for bucket in buckets {
+            let id = bucket.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if let Some(pos) = BUCKETS.iter().position(|(key, _)| *key == id) {
+                if known[pos].is_none() {
+                    known[pos] = bucket_window(bucket, BUCKETS[pos].1.to_string());
                 }
-                let left = bucket.get("remaining_fraction")?.as_f64().filter(|left| left.is_finite())?;
-                let used = (1.0 - left.clamp(0.0, 1.0)) * 100.0;
-                Some(RateWindow {
-                    name: (*name).to_string(),
-                    used_percent: Some((used * 10_000.0).round() / 10_000.0),
-                    resets_at: bucket.get("reset_time").and_then(Value::as_str).and_then(reset_time),
-                })
-            })
-            .collect(),
-    )
+            } else {
+                let window_or_name = bucket
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        bucket.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| (!id.is_empty()).then_some(id));
+                let label = match (group_name.is_empty(), window_or_name) {
+                    (false, Some(label)) => format!("{group_name} · {label}"),
+                    (true, Some(label)) => label.to_string(),
+                    (false, None) => group_name.to_string(),
+                    (true, None) => continue,
+                };
+                if let Some(window) = bucket_window(bucket, label) {
+                    extra.push(window);
+                }
+            }
+        }
+    }
+    let mut windows: Vec<RateWindow> = known.into_iter().flatten().collect();
+    windows.extend(extra);
+    (!windows.is_empty()).then_some(windows)
+}
+
+/// Whether `agy usage --json` stderr/stdout says nobody is signed in.
+fn says_signed_out(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["please sign in", "not signed in", "unauthenticated"].iter().any(|needle| lower.contains(needle))
+}
+
+/// Read the limits of the Antigravity signed in on this computer: uses the
+/// official `agy usage --json` when supported (agy 1.5.22+), falling back to
+/// the PTY `--settings` status line only for older `agy`.
+pub async fn read_reading(paths: &Paths) -> Option<crate::usage_check::Reading> {
+    let method = match learned_method() {
+        Some(method) => method,
+        None => {
+            learn().await;
+            learned_method().unwrap_or(Method::None)
+        }
+    };
+    match method {
+        Method::Official => {
+            let program = find_program(&ANTIGRAVITY).ok()?;
+            let (status, out, err) =
+                run_short(&program, &["usage", "--json"], Duration::from_secs(20)).await?;
+            if status.success() {
+                let value: Value = serde_json::from_slice(&out).ok()?;
+                let windows = usage_json_windows(&value)?;
+                return Some(crate::usage_check::Reading::UsageWindows { windows });
+            }
+            let combined = format!("{}\n{}", String::from_utf8_lossy(&err), String::from_utf8_lossy(&out));
+            if says_signed_out(&combined) {
+                return Some(crate::usage_check::Reading::SignedOut);
+            }
+            if combined.to_lowercase().contains("unexpected argument \"usage\"")
+                && probe_settings(&program).await == Some(true)
+            {
+                let file =
+                    program.prefix_args.first().map(PathBuf::from).unwrap_or_else(|| program.exe.clone());
+                let changed = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+                if let Ok(mut slot) = KNOWN.lock() {
+                    *slot =
+                        Some(Known { file: Some((file, changed)), method: Method::StatusLine, until: None });
+                }
+                return read(paths)
+                    .await
+                    .map(|windows| crate::usage_check::Reading::UsageWindows { windows });
+            }
+            None
+        }
+        Method::StatusLine => {
+            read(paths).await.map(|windows| crate::usage_check::Reading::UsageWindows { windows })
+        }
+        Method::None => None,
+    }
 }
 
 /// A bucket's reset time; `None` when it cannot be read or is the empty
@@ -197,12 +391,21 @@ fn reset_time(text: &str) -> Option<DateTime<Utc>> {
 /// moved in place). Only a `status.json` in a check's own folder is ever
 /// written; anything else is refused.
 pub fn take(file: &Path, input: impl Read) -> std::io::Result<()> {
-    let ours = file.file_name().is_some_and(|name| name == FILE)
-        && file
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(&format!("{FOLDER_PREFIX}-")));
+    let prefix = format!("{FOLDER_PREFIX}-");
+    let ours =
+        file.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(FILE)
+            } else {
+                name == FILE
+            }
+        }) && file.parent().and_then(Path::file_name).and_then(|name| name.to_str()).is_some_and(|name| {
+            if cfg!(windows) {
+                name.to_ascii_lowercase().starts_with(&prefix)
+            } else {
+                name.starts_with(&prefix)
+            }
+        });
     if !ours {
         return Err(std::io::Error::other("not a status file of Octet's"));
     }
@@ -303,6 +506,30 @@ fn wait() -> Duration {
     WAIT
 }
 
+/// Create the check's scratch folder and its `statusLine` command line.
+/// On Windows, if `root` cannot be represented as a plain `cmd /c` path (e.g.
+/// a non-ASCII user profile folder on a volume with 8.3 short names disabled),
+/// falls back to `std::env::temp_dir()`.
+fn make_status_folder(octet: &Path, root: &Path) -> Option<(OwnTemp, String)> {
+    if let Ok(folder) = OwnTemp::make(root, FOLDER_PREFIX) {
+        if let Some(command) = command_line(octet, folder.path()) {
+            return Some((folder, command));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let fallback_root = std::env::temp_dir();
+        if fallback_root != root {
+            if let Ok(folder) = OwnTemp::make(&fallback_root, FOLDER_PREFIX) {
+                if let Some(command) = command_line(octet, folder.path()) {
+                    return Some((folder, command));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn read_now(
     program: &Program,
     octet: &Path,
@@ -313,11 +540,10 @@ fn read_now(
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
     let started = Instant::now();
-    let folder = OwnTemp::make(root, FOLDER_PREFIX).ok()?;
+    let (folder, command) = make_status_folder(octet, root)?;
     let status = folder.path().join(FILE);
     let work = folder.path().join("w");
     std::fs::create_dir(&work).ok()?;
-    let command = command_line(octet, folder.path())?;
     let settings = folder.path().join("settings.json");
     let text = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
     std::fs::write(&settings, text.to_string()).ok()?;
@@ -575,7 +801,17 @@ mod tests {
             ]
         );
         let text = json!({ "quota": { "gemini-5h": { "remaining_fraction": "half" } } });
-        assert_eq!(super::windows(&text), Some(Vec::new()));
+        assert_eq!(super::windows(&text), None);
+    }
+
+    #[test]
+    fn empty_quota_object_is_no_reading() {
+        // Early status-line tick before real quota numbers arrive (~2s after email).
+        assert_eq!(windows(&json!({ "email": "a@b.c", "quota": {} })), None);
+        assert_eq!(
+            windows(&json!({ "quota": { "gemini-5h": { "remaining_fraction": 0.5, "disabled": true } } })),
+            None
+        );
     }
 
     #[test]
@@ -604,6 +840,82 @@ mod tests {
         assert!(lists_settings(help));
         assert!(!lists_settings("Usage of agy.exe:\n  --settings-file   x\n  --sandbox  y\n"));
         assert!(!lists_settings(""));
+        assert!(lists_flag("Usage: agy usage [OPTIONS]\n  --json  Output as JSON\n", "--json"));
+        assert!(!lists_flag("Usage: agy usage [OPTIONS]\n  --jsonl  x\n", "--json"));
+    }
+
+    #[test]
+    fn usage_json_parses_official_schema_and_keeps_extra_buckets() {
+        let payload = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                { "id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                                { "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": "2030-01-07T00:00:00Z" }
+                            ]
+                        },
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                { "id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2030-01-01T05:00:00Z" },
+                                { "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2030-01-07T00:00:00Z" }
+                            ]
+                        },
+                        {
+                            "name": "Future Models",
+                            "buckets": [
+                                { "id": "future-daily", "name": "Daily Limit", "window": "daily", "remaining_fraction": 0.25, "reset_time": "2030-01-02T00:00:00Z" },
+                                { "id": "future-disabled", "window": "5h", "remaining_fraction": 0.5, "disabled": true },
+                                { "id": "future-missing", "window": "5h" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let windows = usage_json_windows(&payload).expect("parsed windows");
+        let names: Vec<&str> = windows.iter().map(|w| w.name.as_str()).collect();
+        // Known buckets in canonical order, followed by extra unknown buckets.
+        assert_eq!(
+            names,
+            ["5 hour", "weekly", "5 hour (other models)", "weekly (other models)", "Future Models · daily"]
+        );
+        assert_eq!(windows[0].used_percent, Some(25.0));
+        assert_eq!(windows[0].resets_at, at("2030-01-01T05:00:00Z"));
+        assert_eq!(windows[1].used_percent, Some(50.0));
+        assert_eq!(windows[1].resets_at, at("2030-01-07T00:00:00Z"));
+        // Epoch reset_time dropped.
+        assert_eq!(windows[2].used_percent, Some(0.0));
+        assert_eq!(windows[2].resets_at, None);
+        assert_eq!(windows[3].used_percent, Some(20.0));
+        assert_eq!(windows[3].resets_at, at("2030-01-07T00:00:00Z"));
+        assert_eq!(windows[4].used_percent, Some(75.0));
+        assert_eq!(windows[4].resets_at, at("2030-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn usage_json_rejects_malformed_failed_or_empty() {
+        assert_eq!(usage_json_windows(&json!({})), None);
+        assert_eq!(
+            usage_json_windows(&json!({ "status": "ERROR", "command": { "data": { "groups": [] } } })),
+            None
+        );
+        assert_eq!(
+            usage_json_windows(&json!({ "status": "SUCCESS", "command": { "data": { "groups": [] } } })),
+            None
+        );
+        assert_eq!(
+            usage_json_windows(&json!({
+                "status": "SUCCESS",
+                "command": { "data": { "groups": [{ "name": "G", "buckets": [{ "id": "gemini-5h", "disabled": true, "remaining_fraction": 0.5 }] }] } }
+            })),
+            None
+        );
     }
 
     #[test]
@@ -622,7 +934,33 @@ mod tests {
             assert!(take(&refused, &b"{}"[..]).is_err(), "{}", refused.display());
             assert!(!refused.exists());
         }
+        #[cfg(windows)]
+        {
+            // Windows 8.3 short names uppercase both the folder and file name.
+            let upper = root.join("AGYQ-1234~1");
+            std::fs::create_dir_all(&upper).unwrap();
+            let upper_file = upper.join("STATUS.JSON");
+            take(&upper_file, &b"{\"quota\":{}}"[..]).unwrap();
+            assert_eq!(std::fs::read_to_string(&upper_file).unwrap(), "{\"quota\":{}}");
+        }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn make_status_folder_handles_non_ascii_root_on_windows() {
+        let base = std::env::temp_dir().join(format!("octet-agy-nonascii-{}", octet_core::new_id()));
+        let non_ascii_root = base.join("ユーザー名");
+        std::fs::create_dir_all(&non_ascii_root).unwrap();
+        let (folder, cmd) = make_status_folder(Path::new(r"C:\o\octet.exe"), &non_ascii_root)
+            .expect("should succeed via 8.3 short name or temp_dir fallback");
+        assert!(folder.path().is_dir());
+        assert!(cmd.starts_with(r"C:\o\octet.exe __status-line "), "{cmd}");
+        assert!(cmd.to_ascii_lowercase().ends_with(r"\status.json"), "{cmd}");
+        let created = folder.path().to_path_buf();
+        drop(folder);
+        assert!(!created.exists(), "OwnTemp must clean up its folder on drop");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

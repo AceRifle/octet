@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { DropZone } from "./components/Attachments";
 import { AutomationsView } from "./components/AutomationsView";
 import { ProjectsView } from "./components/ProjectsView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { MoveThreadModal } from "./components/MoveThreadModal";
 import { focusSearch, Palette } from "./components/Palette";
+import { RecentSwitcher } from "./components/RecentSwitcher";
 import { Sidebar, useListHidden } from "./components/Sidebar";
 import { SettingsView } from "./components/SettingsView";
 import { focusSettingsSearch, SettingsNav } from "./components/SettingsSearch";
@@ -23,11 +25,17 @@ import { WindowButtons } from "./components/WindowButtons";
 import { backend } from "./lib/bridge";
 import { dragRegion, loadWindowFrame, useWindowFrame } from "./lib/windowframe";
 import { boxOnScreen, cancelDictation, dictationHidden, toggleDictation } from "./lib/dictation";
+import { isImeEvent } from "./lib/ime";
 import { followViewport, isNarrow, useNarrow } from "./lib/narrow";
-import { hideList, isListKey, listHidden } from "./lib/threadlist";
+import { hideList, listHidden } from "./lib/threadlist";
+import { recentList, stepRecent } from "./lib/recentthreads";
+import { getShortcut, hasHeldModifier, matchesShortcut } from "./lib/shortcuts";
+import type { ThreadSnapshot } from "./lib/types";
 import { atTheComputer, dictationOffered, onPhone } from "./lib/phone";
+import { createDesktopActiveThrottle } from "./lib/alertcontrols";
 import {
   can,
+  canAlertControls,
   closeAutomations,
   closeProjects,
   closeSettings,
@@ -37,7 +45,9 @@ import {
   dismissUpdate,
   getState,
   installUpdate,
+  jumpToLastUserMessage,
   newThread,
+  notifyDesktopActive,
   openLink,
   openPath,
   openSettings,
@@ -237,6 +247,9 @@ export function App() {
   const narrow = useNarrow();
   const listGone = useListHidden();
   const ownFrame = useWindowFrame().own;
+  const [recentOverlay, setRecentOverlay] = useState<{ threads: ThreadSnapshot[]; index: number } | null>(null);
+  const recentOverlayRef = useRef<{ threads: ThreadSnapshot[]; index: number } | null>(null);
+  recentOverlayRef.current = recentOverlay;
 
   useEffect(() => {
     void start();
@@ -245,14 +258,77 @@ export function App() {
       requestAnimationFrame(() => void shown()),
     );
 
+    const commitRecent = (id?: string) => {
+      const current = recentOverlayRef.current;
+      setRecentOverlay(null);
+      recentOverlayRef.current = null;
+      const target = id ?? current?.threads[current.index]?.meta.id ?? null;
+      if (target !== null) selectThread(target);
+    };
+
+    const cancelRecent = () => {
+      setRecentOverlay(null);
+      recentOverlayRef.current = null;
+    };
+
     const onKey = (event: KeyboardEvent) => {
+      if (isImeEvent(event)) return;
       // What is typed in a terminal is for its shell (Ctrl+K, Ctrl+N and Escape mean something there).
       if (event.target instanceof Element && event.target.closest(".terminal-screen") !== null) return;
-      const command = event.ctrlKey || event.metaKey;
-      if (command && !event.shiftKey && event.key.toLowerCase() === "n") {
+
+      // Recent thread switcher active: Escape cancels, Enter commits.
+      if (recentOverlayRef.current !== null) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          cancelRecent();
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          commitRecent();
+          return;
+        }
+      }
+
+      const nextRecent = matchesShortcut(event, "recent_thread_next");
+      const prevRecent = !nextRecent && matchesShortcut(event, "recent_thread_prev");
+      if (nextRecent || prevRecent) {
+        if (document.querySelector(".dialog-backdrop") !== null) return;
+        event.preventDefault();
+        const delta: 1 | -1 = nextRecent ? 1 : -1;
+        const shortcutId = nextRecent ? "recent_thread_next" : "recent_thread_prev";
+        const combo = getShortcut(shortcutId);
+        const state = getState();
+        const candidates = recentList(state.recentThreads, state.threads, state.selected);
+        if (candidates.length < 2) return;
+        if (hasHeldModifier(combo) && (event.ctrlKey || event.metaKey || event.altKey)) {
+          const existing = recentOverlayRef.current;
+          if (existing !== null && existing.threads.length > 0) {
+            const nextIndex = (existing.index + delta + existing.threads.length) % existing.threads.length;
+            const updated = { threads: existing.threads, index: nextIndex };
+            recentOverlayRef.current = updated;
+            setRecentOverlay(updated);
+          } else {
+            const startIndex = delta > 0 ? 1 : candidates.length - 1;
+            const opened = { threads: candidates, index: startIndex };
+            recentOverlayRef.current = opened;
+            setRecentOverlay(opened);
+          }
+        } else {
+          const target = stepRecent(
+            candidates.map((t) => t.meta.id),
+            state.selected,
+            delta,
+          );
+          if (target !== null) selectThread(target);
+        }
+        return;
+      }
+
+      if (matchesShortcut(event, "new_thread")) {
         event.preventDefault();
         newThread();
-      } else if (command && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+      } else if (matchesShortcut(event, "command_palette")) {
         // The command palette opens (and closes again); not over a dialog, which has the keys.
         event.preventDefault();
         const state = getState();
@@ -262,17 +338,22 @@ export function App() {
         // Settings is open: its search, never the window's own find.
         event.preventDefault();
         if (document.querySelector(".dialog-backdrop") === null) focusSettingsSearch();
-      } else if (command && event.shiftKey && !event.altKey && event.code === "KeyF") {
+      } else if (matchesShortcut(event, "search_threads")) {
         // The search of the thread list.
         event.preventDefault();
         focusSearch();
-      } else if (isListKey(event) && !isNarrow()) {
+      } else if (matchesShortcut(event, "toggle_sidebar") && !isNarrow()) {
         // The thread list hides, and shows again (not in the phone layout, where it is a screen of its own).
         event.preventDefault();
         hideList(!listHidden.get());
-      } else if (command && event.key === ",") {
+      } else if (matchesShortcut(event, "open_settings")) {
         event.preventDefault();
         openSettings();
+      } else if (matchesShortcut(event, "jump_last_message")) {
+        if (getState().view === "chat" && document.querySelector(".dialog-backdrop") === null) {
+          event.preventDefault();
+          jumpToLastUserMessage();
+        }
       } else if (event.key === "Escape" && getState().palette) {
         // (The phone's Back, with the palette open but the keyboard elsewhere.)
         showPalette(false);
@@ -289,16 +370,22 @@ export function App() {
         else closeProjects();
       }
     };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (recentOverlayRef.current === null) return;
+      if (event.key === "Control" || event.key === "Meta" || event.key === "Alt") {
+        commitRecent();
+      }
+    };
     // Dictation's two keys, heard before anything else on the page hears them.
     const onVoiceKey = (event: KeyboardEvent) => {
+      if (isImeEvent(event)) return;
       const state = getState();
       // "Try it" in Settings → Voice is a dictation too: Escape throws it away, Ctrl+M does not start it.
       if (!can(state, "voice") || (state.view !== "chat" && state.view !== "settings")) return;
       // A dialog or an open list has the keys, and so has a terminal's shell.
       if (document.querySelector(".dialog-backdrop, .popover") !== null) return;
       if (event.target instanceof Element && event.target.closest(".terminal-screen") !== null) return;
-      const plain = !event.altKey && !event.shiftKey && !event.metaKey;
-      if (event.ctrlKey && plain && event.key.toLowerCase() === "m" && state.view === "chat") {
+      if (matchesShortcut(event, "dictation") && state.view === "chat") {
         event.preventDefault();
         event.stopPropagation();
         if (!event.repeat) toggleDictation(boxOnScreen());
@@ -319,6 +406,8 @@ export function App() {
       else dictationHidden();
     };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", cancelRecent);
     window.addEventListener("keydown", onVoiceKey, true);
     window.addEventListener("focus", probeConnect);
     window.addEventListener("online", probeConnect);
@@ -345,6 +434,8 @@ export function App() {
       unlisten?.();
       unfollow();
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", cancelRecent);
       window.removeEventListener("keydown", onVoiceKey, true);
       window.removeEventListener("focus", probeConnect);
       window.removeEventListener("online", probeConnect);
@@ -352,6 +443,28 @@ export function App() {
       network?.removeEventListener?.("change", probeConnect);
     };
   }, []);
+
+  // Desktop presence heartbeat: tell the local engine (at most once per 30s)
+  // while the user is actively interacting at this computer so phone alerts
+  // pause during the quiet window.
+  const hasAlertControls = useStore((state) => canAlertControls(state));
+  useEffect(() => {
+    if (!atTheComputer() || !hasAlertControls) return;
+    const report = createDesktopActiveThrottle({
+      intervalMs: 30_000,
+      isHidden: () => document.hidden,
+      send: notifyDesktopActive,
+    });
+    report();
+    window.addEventListener("pointerdown", report, { passive: true });
+    window.addEventListener("keydown", report, { passive: true });
+    window.addEventListener("focus", report);
+    return () => {
+      window.removeEventListener("pointerdown", report);
+      window.removeEventListener("keydown", report);
+      window.removeEventListener("focus", report);
+    };
+  }, [hasAlertControls]);
 
   // A phone that has not joined, or has been taken out, shows only that.
   const phone = !atTheComputer();
@@ -410,6 +523,17 @@ export function App() {
       <Toasts />
       {/* Every thread and action, found by typing (Ctrl+K). */}
       <Palette />
+      {recentOverlay !== null && (
+        <RecentSwitcher
+          threads={recentOverlay.threads}
+          index={recentOverlay.index}
+          onSelect={(id) => {
+            setRecentOverlay(null);
+            selectThread(id);
+          }}
+          onCancel={() => setRecentOverlay(null)}
+        />
+      )}
       {/* Signing in to a subscription, wherever it was asked for. */}
       <SignInDialog />
       <InstallDialog />
@@ -419,6 +543,7 @@ export function App() {
       {dictationOffered(dictates) && <VoiceDialogs />}
       {/* Octet's own yes/no questions, one at a time, over everything else. */}
       <ConfirmDialog />
+      <MoveThreadModal />
       {/* Files dropped on the window are attached; they never replace the app. */}
       {!phone && <DropZone />}
       {/* The window's minimize, maximize and close, where it has no title bar of Windows' own: last, so Tab comes to them last. */}

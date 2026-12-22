@@ -5,7 +5,10 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { browserAsk, browserTool, type BrowserAskKind } from "../lib/browser";
 import { BY_OCTET, failureTitle } from "../lib/carryon";
 import { copyText } from "../lib/clipboard";
-import { duration, keepsItsPlace, opensByItself, timeline, workSteps, workSummary, type Entry } from "../lib/timeline";
+import { formatQuote } from "../lib/quote";
+import { formatSideQuote } from "../lib/sidequestion";
+import { addToUnsent } from "../lib/unsent";
+import { duration, keepsItsPlace, opensByItself, stabilizeTimeline, timeline, workSteps, workSummary, type Entry } from "../lib/timeline";
 import { targetLabel } from "../lib/format";
 import { isNarrow } from "../lib/narrow";
 import { atTheComputer } from "../lib/phone";
@@ -13,11 +16,15 @@ import { dimmedFrom, goBackTo } from "../lib/goingback";
 import {
   accountsOf,
   approve,
+  canForceStop,
+  canSideQuestion,
   catalogOf,
   clearFocus,
+  forceStopThread,
   forkThread,
   machineOf,
   openSettings,
+  openSideQuestionWithQuote,
   projectKey,
   useStore,
 } from "../lib/store";
@@ -25,10 +32,15 @@ import { resolvedRow } from "../lib/questions";
 import { secretAsk, secretUseHead, type SecretAsk, type SecretUse } from "../lib/secrets";
 import { exitWords, runOutput, serverAsk, serverUseHead, type ServerAsk, type ServerUse } from "../lib/servers";
 import { SENT, slashMarks } from "../lib/slashmark";
+import { hasExtraTroubleDetail, troubleCardFor } from "../lib/troubles";
 import {
   CLEARED_DIVIDER,
   COMPACTED_DIVIDER,
   EMPTY,
+  clipOutput,
+  firstNonEmptyLine,
+  helperSilentText,
+  lastUserMessageKey,
   rewoundText,
   toolHeadline,
   type Item,
@@ -174,8 +186,36 @@ const ItemView = memo(function ItemView({
       );
     case "compacted":
       return <CompactedDivider summary={item.summary} at={at} />;
+    case "helper_silent":
+      return <HelperSilentCard item={item} at={at} />;
   }
 });
+
+function HelperSilentCard({
+  item,
+  at,
+}: {
+  item: Extract<Item, { type: "helper_silent" }>;
+  at: number;
+}) {
+  const canForce = useStore((state) => canForceStop(state, item.child));
+  const childStatus = useStore((state) => state.threads[item.child]?.meta.status);
+  const childActive = childStatus === undefined || childStatus === "running" || childStatus === "waiting_approval";
+  return (
+    <div className="item item-helper-silent" role="status" data-key={at}>
+      <span className="helper-silent-text">{helperSilentText(item)}</span>
+      {canForce && childActive && (
+        <Button
+          kind="danger"
+          size="small"
+          onClick={() => forceStopThread(item.child)}
+        >
+          Force stop helper
+        </Button>
+      )}
+    </div>
+  );
+}
 
 function CompactedDivider({ summary, at }: { summary: string; at: number }) {
   const [open, setOpen] = useState(false);
@@ -350,7 +390,7 @@ function Thinking({ text, at }: { text: string; at: number }) {
           <Icon name={open ? "down" : "right"} size={13} className="detail-chevron" />
         </span>
       </button>
-      {open && <div className="detail-body thinking-text">{text}</div>}
+      {open && <div className="detail-body thinking-text">{clip(text)}</div>}
     </div>
   );
 }
@@ -394,10 +434,10 @@ export function Tool({
               <span className="work-cmd-prompt" aria-hidden="true">
                 $
               </span>
-              <pre className="tool-input">{item.command}</pre>
+              <pre className="tool-input">{clip(item.command)}</pre>
             </div>
           ) : item.inputText !== undefined || item.summary !== item.name ? (
-            <pre className="tool-input">{item.inputText ?? item.summary}</pre>
+            <pre className="tool-input">{clip(item.inputText ?? item.summary)}</pre>
           ) : null}
           {item.result === null ? (
             <p className="detail-empty">{live ? "Running…" : "No result was recorded."}</p>
@@ -432,8 +472,8 @@ function ServerTool({
   const output = item.result?.output ?? "";
   const failed = item.result?.isError === true;
   const running = live && item.result === null;
-  const ran = use.kind === "run" && item.result !== null && !failed ? runOutput(output) : null;
-  const why = failed ? (output.trim().split("\n")[0] ?? "") : "";
+  const ran = open && use.kind === "run" && item.result !== null && !failed ? runOutput(output) : null;
+  const why = failed && !open ? firstNonEmptyLine(output, 200) : "";
   return (
     <div className={`item item-detail item-server ${failed ? "item-failed" : ""}`} data-key={item.key}>
       <button type="button" className="detail-head" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -461,10 +501,10 @@ function ServerTool({
                 <span className="work-cmd-prompt" aria-hidden="true">
                   $
                 </span>
-                <pre className="tool-input">{use.summary}</pre>
+                <pre className="tool-input">{clip(use.summary)}</pre>
               </div>
             ) : (
-              <pre className="tool-input">{use.summary}</pre>
+              <pre className="tool-input">{clip(use.summary)}</pre>
             ))}
           {item.result === null ? (
             <p className="detail-empty">{live ? "Running…" : "No result was recorded."}</p>
@@ -514,8 +554,8 @@ function SecretTool({
   const output = item.result?.output ?? "";
   const failed = item.result?.isError === true;
   const running = live && item.result === null;
-  const ran = use.kind === "run" && item.result !== null && !failed ? runOutput(output) : null;
-  const why = failed ? (output.trim().split("\n")[0] ?? "") : "";
+  const ran = open && use.kind === "run" && item.result !== null && !failed ? runOutput(output) : null;
+  const why = failed && !open ? firstNonEmptyLine(output, 200) : "";
   return (
     <div className={`item item-detail item-server item-secret ${failed ? "item-failed" : ""}`} data-key={item.key}>
       <button type="button" className="detail-head" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -542,7 +582,7 @@ function SecretTool({
               <span className="work-cmd-prompt" aria-hidden="true">
                 $
               </span>
-              <pre className="tool-input">{use.command}</pre>
+              <pre className="tool-input">{clip(use.command)}</pre>
             </div>
           )}
           {item.result === null ? (
@@ -802,6 +842,25 @@ export function QuestionRow({ item, startOpen = false }: { item: Extract<Item, {
 }
 
 function ErrorLine({ item }: { item: Extract<Item, { type: "error" }> }) {
+  const trouble = troubleCardFor(item.message, item.kind);
+  if (trouble !== null) {
+    return (
+      <div className={`item item-error trouble-card trouble-card--${trouble.tone}`} role="alert" data-key={item.key}>
+        <Icon name="alert" size={15} />
+        <div className="trouble-card-content">
+          <p className="trouble-card-title">{trouble.title}</p>
+          <p className="trouble-card-body">{trouble.body}</p>
+          <p className="trouble-card-hint">{trouble.hint}</p>
+          {hasExtraTroubleDetail(item.message) && (
+            <details className="trouble-card-detail">
+              <summary>Details</summary>
+              <p>{item.message}</p>
+            </details>
+          )}
+        </div>
+      </div>
+    );
+  }
   // A busy service or a lost connection is said as that, not as a limit.
   const title = failureTitle(item.kind);
   return (
@@ -963,15 +1022,12 @@ export function WorkGroup({
 }
 
 function firstLine(text: string): string {
-  return text.trim().split("\n")[0] ?? "";
+  return firstNonEmptyLine(text, 200);
 }
 
 /** Very long output is cut in the middle: its start and its end matter most. */
 function clip(output: string): string {
-  const limit = 20_000;
-  if (output.length <= limit) return output;
-  const hidden = output.length - limit;
-  return `${output.slice(0, limit / 2)}\n\n… ${hidden.toLocaleString()} characters not shown …\n\n${output.slice(-limit / 2)}`;
+  return clipOutput(output);
 }
 
 const MemoWorkEntry = memo(function MemoWorkEntry({
@@ -1051,6 +1107,85 @@ export function Transcript({
   const scroller = useRef<HTMLDivElement>(null);
   /** Whether the view follows the newest text (it stops when the user scrolls up). */
   const following = useRef(true);
+  /** Floating "Quote" pill shown above a non-empty text selection inside the transcript. */
+  const [quotePill, setQuotePill] = useState<{ text: string; left: number; top: number } | null>(null);
+
+  const canQuote = change && away === null && !thread.meta.archived;
+  const hasSideQuestion = useStore((state) => canSideQuestion(state, thread)) && canQuote;
+
+  useEffect(() => {
+    if (!canQuote) {
+      setQuotePill(null);
+      return;
+    }
+    const updateSelection = () => {
+      const container = scroller.current;
+      const selection = window.getSelection();
+      if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) {
+        setQuotePill(null);
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      const anchor = range.commonAncestorContainer;
+      if (!container.contains(anchor)) {
+        setQuotePill(null);
+        return;
+      }
+      const text = selection.toString();
+      if (text.trim() === "") {
+        setQuotePill(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        setQuotePill(null);
+        return;
+      }
+      const left = Math.max(48, Math.min(window.innerWidth - 48, rect.left + rect.width / 2));
+      const top = Math.max(40, rect.top - 8);
+      setQuotePill({ text, left, top });
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setQuotePill(null);
+      else updateSelection();
+    };
+    const onDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest(".quote-pill") !== null) return;
+      if (event.target instanceof Node && !scroller.current?.contains(event.target)) setQuotePill(null);
+    };
+    document.addEventListener("selectionchange", updateSelection);
+    document.addEventListener("mouseup", updateSelection);
+    document.addEventListener("keyup", onKey);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      document.removeEventListener("selectionchange", updateSelection);
+      document.removeEventListener("mouseup", updateSelection);
+      document.removeEventListener("keyup", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [canQuote, id]);
+
+  const applyQuote = () => {
+    if (!quotePill) return;
+    const quoted = formatQuote(quotePill.text);
+    setQuotePill(null);
+    window.getSelection()?.removeAllRanges();
+    if (quoted === "") return;
+    addToUnsent(id, quoted);
+    const composer = document.querySelector<HTMLTextAreaElement>(".composer-field textarea");
+    if (composer) {
+      composer.focus();
+      composer.setSelectionRange(composer.value.length, composer.value.length);
+    }
+  };
+
+  const applySideQuestion = () => {
+    if (!quotePill) return;
+    const quoted = formatSideQuote(quotePill.text);
+    setQuotePill(null);
+    window.getSelection()?.removeAllRanges();
+    openSideQuestionWithQuote(id, quoted);
+  };
 
   // A different thread starts at its end again.
   useEffect(() => {
@@ -1079,13 +1214,16 @@ export function Transcript({
     const element = scroller.current;
     if (!element) return;
     following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 60;
+    setQuotePill(null);
   };
 
   const first = Math.max(0, items.length - shown);
-  const entries = useMemo(
-    () => timeline(items, transcript.times, { busy, pending: transcript.pending }),
-    [items, transcript.times, transcript.pending, busy],
-  );
+  const prevEntries = useRef<readonly Entry[]>([]);
+  const entries = useMemo(() => {
+    const next = stabilizeTimeline(prevEntries.current, timeline(items, transcript.times, { busy, pending: transcript.pending }));
+    prevEntries.current = next;
+    return next;
+  }, [items, transcript.times, transcript.pending, busy]);
   /** The turns' work the person opened or folded themselves; the rest open and fold by themselves. */
   const [folds, setFolds] = useState<Readonly<Record<number, boolean>>>({});
   useEffect(() => setFolds({}), [id]);
@@ -1140,6 +1278,39 @@ export function Transcript({
     // Only when another message is pointed out: the list growing meanwhile changes nothing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pointed]);
+
+  // "Jump back to my last message" keyboard shortcut (Item 21 — shortcut only, no button).
+  const jumpTick = useStore((state) => state.jumpUserMessageTick);
+  const lastJumpTick = useRef(jumpTick);
+  const [jumpTarget, setJumpTarget] = useState<{ key: number; tick: number } | null>(null);
+  useEffect(() => {
+    if (jumpTick === lastJumpTick.current) return;
+    lastJumpTick.current = jumpTick;
+    const key = lastUserMessageKey(items);
+    if (key === null) return;
+    const index = items.findIndex((item) => item.key === key);
+    if (index === -1) return;
+    if (items.length - index > shown) {
+      setShown(items.length - index + 10);
+    }
+    following.current = false;
+    setJumpTarget({ key, tick: jumpTick });
+  }, [jumpTick, items, shown]);
+  useLayoutEffect(() => {
+    if (jumpTarget === null) return;
+    const element = scroller.current?.querySelector<HTMLElement>(`.item[data-key="${jumpTarget.key}"]`);
+    if (!element) return;
+    element.scrollIntoView({ behavior: "smooth", block: "center" });
+    element.classList.add("item-jump-highlight");
+    const timer = setTimeout(() => {
+      element.classList.remove("item-jump-highlight");
+      setJumpTarget((cur) => (cur?.tick === jumpTarget.tick ? null : cur));
+    }, 1200);
+    return () => {
+      clearTimeout(timer);
+      element.classList.remove("item-jump-highlight");
+    };
+  }, [jumpTarget, shown]);
   const waitsForUser = thread.meta.status === "waiting_approval";
   const quiet = transcript.streaming === "" && transcript.thinking === "";
   const hasLiveWork = entries.some((entry) => entry.kind === "work" && entry.live);
@@ -1239,6 +1410,22 @@ export function Transcript({
         )}
         </div>
       </MarkdownLinkProvider>
+      {quotePill !== null && (
+        <div
+          className="quote-pill quote-pill-group"
+          style={{ left: quotePill.left, top: quotePill.top }}
+          onMouseDown={(event) => event.preventDefault()}
+        >
+          <button type="button" className="quote-pill-action" onClick={applyQuote}>
+            Quote
+          </button>
+          {hasSideQuestion && (
+            <button type="button" className="quote-pill-action" onClick={applySideQuestion}>
+              Ask side question
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

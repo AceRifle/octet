@@ -71,9 +71,10 @@ pub const RULES_NAME: &str = "rules";
 /// The switches that are shared, by the name of their item. A switch is an
 /// item only while its value is not the built-in one. Every other setting
 /// stays with its machine.
-pub const SETTINGS: [&str; 12] = [
+pub const SETTINGS: [&str; 15] = [
     "failover",
     "notifications",
+    "alert_prefs",
     "sub_agents",
     "house_rules",
     "agent_models",
@@ -84,6 +85,8 @@ pub const SETTINGS: [&str; 12] = [
     "wait_for_reset",
     "longest_wait",
     "written_names",
+    "auto_compact_percent",
+    "auto_compact_by_provider",
 ];
 
 /// The most a skill's files may hold together, and a file of text (the

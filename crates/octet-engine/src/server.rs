@@ -53,6 +53,7 @@ mod hooks;
 mod import;
 mod library;
 mod library_edit;
+mod port_forward;
 mod project_merge;
 mod project_pages;
 mod project_send;
@@ -261,6 +262,8 @@ async fn serve_inner(paths: Paths, managed_by_service: bool, wait_for_handoff: b
     engine.clones_stop().await;
     // No pack is left half made.
     engine.packs_stop().await;
+    // Close all loopback port-forward tunnels.
+    engine.port_forwards_stop_all();
     // Let the last answers reach their windows before the process ends.
     tokio::time::sleep(Duration::from_millis(250)).await;
     accept_task.abort();
@@ -408,6 +411,10 @@ enum Phase {
 
 struct Slot {
     phase: Phase,
+    /// The runner's OS process id when spawned by this engine (kept across
+    /// `Connected` so `ThreadForceStop` can kill a wedged runner after its
+    /// fallback deadline).
+    pid: Option<u32>,
     /// Commands waiting for the runner to connect.
     pending: Vec<RunnerCommand>,
     /// The next runner should carry on with the stored queue.
@@ -416,6 +423,29 @@ struct Slot {
     handover: bool,
     /// The standing instructions the runner was last given.
     instructions: Option<String>,
+    /// The vendor program reports background work still running.
+    background: bool,
+    /// A work-starting command was pushed to the connected runner and has not
+    /// yet been observed as processed (prevents a crossed `IdleExit` from
+    /// shutting down the runner right behind `Send`).
+    work_pending: bool,
+    /// When a work-starting command was last pushed to this connected runner.
+    last_work_at: Option<Instant>,
+}
+
+/// Whether `command` asks the runner to start or continue work (so an
+/// in-flight `IdleExit` crossing it on the wire must be answered with `Stay`).
+fn starts_work(command: &RunnerCommand) -> bool {
+    matches!(
+        command,
+        RunnerCommand::Send { hold: false, .. }
+            | RunnerCommand::Steer { .. }
+            | RunnerCommand::Compact
+            | RunnerCommand::Rewind { .. }
+            | RunnerCommand::Clear
+            | RunnerCommand::Approve { .. }
+            | RunnerCommand::Answer { .. }
+    )
 }
 
 /// Schema/normalization generation for cached provider catalogs.
@@ -481,6 +511,16 @@ struct Engine {
     journal: repeat::Journal,
     /// When each working thread began its current turn.
     turn_started: HashMap<String, Instant>,
+    /// Active delegated helpers watched for prolonged silence (default 10 min).
+    helper_watch: HashMap<String, delegate::HelperWatch>,
+    /// Threads currently being force-stopped: if the runner has not reported
+    /// `Idle` by the deadline (3 seconds), the engine kills the runner PID tree.
+    force_stopping: HashMap<String, Instant>,
+    /// Threads that emitted `EventKind::Compacted` during their current turn,
+    /// so `TurnCompleted` never triggers an infinite auto-compact loop.
+    saw_compacted: HashSet<String>,
+    /// Threads for which the engine just initiated an automatic compaction.
+    auto_compacting: HashSet<String>,
     /// Threads that were just told there is nothing left to carry on with;
     /// the failure that follows needs no second alert. With the text of the
     /// usage alert, until it is known whether Octet waits to carry on.
@@ -515,6 +555,12 @@ struct Engine {
     questions: questions::Questions,
     /// A finished turn shorter than this is not worth an alert.
     alert_after: Duration,
+    /// Last time a window at this computer reported desktop activity
+    /// (`Request::DesktopActive`). Phone alerts pause for `desktop_active_window`.
+    last_desktop_active: Option<Instant>,
+    /// How long phone alerts pause after `Request::DesktopActive` (120 s;
+    /// debug builds may override via `OCTET_DESKTOP_ACTIVE_SECS`).
+    desktop_active_window: Duration,
     awake: KeepAwake,
     /// The messages Octet sends by itself on a schedule.
     automations: automation::Automations,
@@ -551,6 +597,8 @@ struct Engine {
     updates: provider_updates::ProviderUpdates,
     /// Accounts' limits being read without a thread, in memory only.
     usage_checks: usage_check::UsageChecks,
+    /// Loopback port-forward tunnels owned by connected windows, in memory only.
+    port_forwards: port_forward::PortForwards,
     /// Octet's own self-update state and automatic background checks.
     self_update: self_update::SelfUpdate,
     /// Total tracked spend per account in USD from finished turns, cached in
@@ -615,7 +663,15 @@ impl Engine {
         // A deletion an earlier engine did not finish: its rows go before
         // the threads are read, so that none comes back.
         let deletions = Engine::deletions_load(&store);
-        let threads = store.threads()?.into_iter().map(|thread| (thread.meta.id.clone(), thread)).collect();
+        let mut drafts = store.thread_drafts().unwrap_or_default();
+        let threads = store
+            .threads()?
+            .into_iter()
+            .map(|mut thread| {
+                thread.draft = drafts.remove(&thread.meta.id);
+                (thread.meta.id.clone(), thread)
+            })
+            .collect();
         // (A project's removal an earlier engine did not finish is found here.)
         let projects = project_pages::Projects::load(&store, &paths, &threads);
         let github = github::Github::load(&store);
@@ -685,6 +741,10 @@ impl Engine {
             copy_lines: HashMap::new(),
             journal: repeat::Journal::default(),
             turn_started: HashMap::new(),
+            helper_watch: HashMap::new(),
+            force_stopping: HashMap::new(),
+            saw_compacted: HashSet::new(),
+            auto_compacting: HashSet::new(),
             out_of_usage: HashMap::new(),
             carry: carry_on::CarryOn::default(),
             preparing: HashMap::new(),
@@ -693,6 +753,8 @@ impl Engine {
             deletions,
             projects,
             alert_after: Duration::from_secs(seconds("OCTET_NOTIFY_MIN_SECS", 20)),
+            last_desktop_active: None,
+            desktop_active_window: alert::desktop_active_window(),
             awake: KeepAwake::default(),
             automations,
             link: connect::LinkWatch::default(),
@@ -716,6 +778,7 @@ impl Engine {
             questions: questions::Questions::default(),
             updates: provider_updates::ProviderUpdates::default(),
             usage_checks: usage_check::UsageChecks::default(),
+            port_forwards: port_forward::PortForwards::default(),
             self_update,
             account_costs,
             started: Instant::now(),
@@ -750,6 +813,7 @@ impl Engine {
                 self.uis.remove(&conn);
                 self.terminal_window_gone(conn);
                 self.browser_window_gone(conn);
+                self.port_forwards_gone(conn);
             }
             Msg::TerminalConnected { conn, info, tx } => self.on_terminal_connected(conn, info, tx),
             Msg::Terminal { conn, id, message } => self.on_terminal_message(conn, &id, message),
@@ -882,6 +946,8 @@ impl Engine {
 
         self.check_automations();
         self.check_waits();
+        self.check_helper_watch(now);
+        self.check_force_stopping(now);
         self.check_terminals(now);
         self.check_browser(now);
         self.check_servers(now);
@@ -1043,7 +1109,8 @@ impl Engine {
             Request::ProjectRepositoryCreate { dir, name, private, account } => {
                 self.project_repository_create(reply, dir, name, private, account)
             }
-            Request::ProjectRemove { dir } => self.project_remove(reply, dir),
+            Request::ProjectRemove { dir, files } => self.project_remove(reply, dir, files),
+            Request::ProjectRelocate { from, to } => self.project_relocate(reply, from, to),
             Request::Send { ref thread, .. } | Request::Steer { ref thread, .. } => {
                 let thread = thread.clone();
                 self.message(reply, thread, request)
@@ -1061,8 +1128,15 @@ impl Engine {
             Request::PullRequest { thread, title } => {
                 self.git(reply, &thread, workspace::Git::PullRequest(title))
             }
+            Request::PullRequestDetails { thread } => self.pull_request_details_asked(reply, thread),
+            Request::PullRequestRerunFailed { thread, run_ids } => {
+                self.pull_request_rerun_failed_asked(reply, thread, run_ids)
+            }
             Request::Merge { thread } => self.git(reply, &thread, workspace::Git::Merge),
             Request::Fork { thread, seq } => self.fork(reply, &thread, seq),
+            Request::ThreadSideCreate { thread, target, account, profile } => {
+                self.create_side_thread(reply, &thread, target, account, profile)
+            }
             Request::Search { query, include_archived } => self.search(reply, &query, include_archived),
             Request::Export { thread } => self.export(reply, &thread),
             Request::Importable { source } => self.importable(reply, source),
@@ -1082,8 +1156,8 @@ impl Engine {
             {
                 self.set_with_the_system(reply, settings)
             }
-            Request::SignInStart { provider, label, device, account, code_free } => {
-                self.sign_in_start(reply, &provider, label, device, account, code_free)
+            Request::SignInStart { provider, label, device, account, code_free, again } => {
+                self.sign_in_start(reply, &provider, label, device, account, code_free, again)
             }
             Request::AccountRemove { account } => self.account_remove(reply, &account).map(|()| None),
             Request::UsageCheck { account } => self.usage_check(reply, account),
@@ -1136,6 +1210,9 @@ impl Engine {
             | Request::BrowserInstallCancel {}
             | Request::BrowserRemove {}) => self.browser_request(reply, request),
             Request::BrowserTool { thread, tool, input } => self.browser_tool(reply, thread, tool, input),
+            Request::PortOpen { port } => self.port_open(reply, port),
+            Request::PortWrite { tunnel, data } => self.port_write(reply.conn, &tunnel, &data).map(Some),
+            Request::PortClose { tunnel } => self.port_close(reply.conn, &tunnel).map(Some),
             Request::Servers { project } => self.servers_list(reply, project),
             Request::ServerAdd { project, name, host, port, user, note, rule, make, locked, id, key } => {
                 self.server_add(reply, project, name, host, port, user, note, rule, make, locked, id, key)
@@ -1279,9 +1356,17 @@ impl Engine {
                     title_auto: false,
                     no_project,
                     asks_question: false,
+                    last_stop: None,
+                    extra_dirs: Vec::new(),
+                    side_of: None,
+                    side_history_seq: None,
+                    muted: false,
                 };
                 let id = meta.id.clone();
-                self.threads.insert(id.clone(), ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false });
+                self.threads.insert(
+                    id.clone(),
+                    ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false, draft: None },
+                );
                 self.saved(&id);
                 Ok(Response::Thread(self.thread(&id)?.clone()))
             }
@@ -1316,14 +1401,27 @@ impl Engine {
                     bail!("There is nothing to send.");
                 }
                 self.route(&thread)?;
-                // Octet carrying on by itself, or the user (which ends a wait).
-                let by_octet = self.sent_by_octet(&thread);
+                let signed_out_wait = if self.is_carry_sending(&thread) {
+                    None
+                } else {
+                    let meta = self.thread(&thread)?.meta.clone();
+                    self.thread_is_signed_out(&meta)
+                };
+                let hold = signed_out_wait.is_some();
+                // Octet carrying on by itself, or the user (which ends a wait,
+                // unless the thread is waiting on a signed-out account).
+                let by_octet = if hold { false } else { self.sent_by_octet(&thread) };
                 // What the profile passed over on this machine is said once,
                 // at the start of the turn (a message that waits in the queue
                 // starts no turn of its own here).
-                let idle = self.thread(&thread)?.meta.status == ThreadStatus::Idle;
+                let idle = !hold && self.thread(&thread)?.meta.status == ThreadStatus::Idle;
                 let note = if idle { self.skipped_note(&thread) } else { None };
                 let snapshot = self.thread_mut(&thread)?;
+                if let Some(waiting) = signed_out_wait {
+                    if snapshot.meta.waiting.as_ref().is_none_or(|w| w.reason != octet_core::model::WaitReason::SignedOut) {
+                        snapshot.meta.waiting = Some(waiting);
+                    }
+                }
                 let first_line = snapshot.meta.title == DEFAULT_TITLE;
                 if first_line {
                     snapshot.meta.title = title_from(&text);
@@ -1345,8 +1443,9 @@ impl Engine {
                 let attachments = attachments.into_iter().map(Attachment::of).collect();
                 // What making the thread's copy ready said comes first.
                 let lines = self.copy_lines.remove(&thread).unwrap_or_default();
-                let send = RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet };
+                let send = RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet, hold };
                 self.command_runner(&thread, send, true)?;
+                self.clear_thread_draft(&thread);
                 Ok(Response::Ok)
             }
             Request::Steer { thread, queue_id, text, attachments } => {
@@ -1368,6 +1467,15 @@ impl Engine {
             Request::ResumeQueue { thread } => {
                 if !self.thread(&thread)?.queue_held {
                     bail!("Nothing in this thread's queue is being held back.");
+                }
+                if self
+                    .thread(&thread)?
+                    .meta
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|w| w.reason == octet_core::model::WaitReason::SignedOut)
+                {
+                    bail!("Sign in again first, then Octet will carry on.");
                 }
                 self.refuse_start_while_merging(&thread)?;
                 self.route(&thread)?;
@@ -1402,9 +1510,26 @@ impl Engine {
                 self.cancel_wait(&thread, Some("You stopped the thread, so Octet will not carry on by itself."));
                 Ok(Response::Ok)
             }
+            Request::ThreadForceStop { thread } => self.force_stop_thread(&thread),
             Request::ContinueNow { thread } => self.continue_now(&thread),
             Request::CancelWait { thread } => {
-                self.thread(&thread)?;
+                let meta = self.thread(&thread)?.meta.clone();
+                if meta.waiting.as_ref().is_some_and(|w| w.reason == octet_core::model::WaitReason::SignedOut) {
+                    let account_id = meta.account.clone().or_else(|| {
+                        self.accounts
+                            .iter()
+                            .find(|account| {
+                                account.provider == meta.target.provider
+                                    && account.kind == AccountKind::Subscription
+                            })
+                            .map(|account| account.id.clone())
+                    });
+                    if let Some(account_id) = account_id {
+                        if self.usage_checks.signed_out.remove(&account_id) {
+                            self.accounts_changed();
+                        }
+                    }
+                }
                 self.cancel_wait(&thread, Some("Octet will not carry on by itself: the wait was cancelled."));
                 Ok(Response::Ok)
             }
@@ -1546,6 +1671,7 @@ impl Engine {
                     plan: None,
                     spend: None,
                     signed_out: false,
+                    usage_check_failed: false,
                 })?;
                 // (What the other machines are told of it goes from `add_account`.)
                 Ok(Response::Account(account))
@@ -1656,6 +1782,16 @@ impl Engine {
             Request::ProfileRemove { alias } => self.profile_remove(&alias),
             Request::Settings => Ok(Response::Settings(self.settings.clone())),
             Request::SetSettings { settings } => self.set_settings(settings),
+            Request::ThreadExtraDirsSet { thread, dirs } => self.set_thread_extra_dirs(&thread, dirs),
+            Request::ProjectExtraDirsSet { project_dir, dirs } => {
+                self.set_project_extra_dirs(&project_dir, dirs)
+            }
+            Request::ThreadMoveProject { thread, project_dir } => {
+                self.thread_move_project(&thread, project_dir)
+            }
+            Request::ThreadDraftSet { thread, text, updated_at } => {
+                self.set_thread_draft(&thread, text, updated_at)
+            }
             Request::AccountPause { account, paused } => {
                 let response = self.account_pause(&account, paused)?;
                 if !paused {
@@ -1690,6 +1826,11 @@ impl Engine {
             Request::Compact { thread } => self.compact(&thread),
             Request::Clear { thread } => self.clear(&thread),
             Request::Pin { thread, pinned } => self.pin(&thread, pinned),
+            Request::ThreadMute { thread, muted } => self.thread_mute(&thread, muted),
+            Request::DesktopActive {} => {
+                self.last_desktop_active = Some(Instant::now());
+                Ok(Response::Ok)
+            }
             Request::UsageHistory { days } => self.usage_history(days),
             Request::Automations => Ok(self.automation_list()),
             Request::AutomationPut { automation } => self.automation_put(automation),
@@ -1706,8 +1847,11 @@ impl Engine {
             | Request::Commit { .. }
             | Request::Push { .. }
             | Request::PullRequest { .. }
+            | Request::PullRequestDetails { .. }
+            | Request::PullRequestRerunFailed { .. }
             | Request::Merge { .. }
             | Request::Fork { .. }
+            | Request::ThreadSideCreate { .. }
             | Request::Search { .. }
             | Request::Export { .. }
             | Request::Importable { .. }
@@ -1757,6 +1901,10 @@ impl Engine {
             | Request::BrowserRemove {}
             // The AI's browser tools (see `browser_tools`).
             | Request::BrowserTool { .. }
+            // Loopback port forwarding (see `port_forward`).
+            | Request::PortOpen { .. }
+            | Request::PortWrite { .. }
+            | Request::PortClose { .. }
             | Request::Propose { .. }
             // Deleting a thread (see `delete`).
             | Request::ThreadDelete { .. }
@@ -1769,6 +1917,7 @@ impl Engine {
             | Request::ProjectList {}
             | Request::ProjectSet { .. }
             | Request::ProjectRemove { .. }
+            | Request::ProjectRelocate { .. }
             // Merging a project's threads (see `project_merge`).
             | Request::ProjectWork { .. }
             | Request::ThreadUpdate { .. }
@@ -1838,14 +1987,134 @@ impl Engine {
         self.quitting = Some(Instant::now() + QUIT_LIMIT);
     }
 
+    // ───────────────────────── force-stop ─────────────────────────
+
+    /// Immediately force-stop a hung or silent turn without waiting for
+    /// graceful shutdown (`END_GRACE` / `INTERRUPT_GRACE`).
+    fn force_stop_thread(&mut self, thread: &str) -> Result<Response> {
+        self.thread(thread)?;
+        self.secrets_stop(thread);
+        self.cancel_wait(thread, Some("You force-stopped the thread, so Octet will not carry on by itself."));
+        match self.runners.get(thread).map(|slot| (&slot.phase, slot.pid)) {
+            Some((Phase::Connected { tx, .. }, _)) => {
+                push(tx, &RunnerCommand::ForceStop);
+                self.force_stopping.insert(thread.to_string(), Instant::now() + Duration::from_secs(3));
+            }
+            Some((Phase::Starting { pid, .. }, slot_pid)) => {
+                let pid = (*pid).or(slot_pid);
+                if let Some(pid) = pid {
+                    proc::kill_tree(pid);
+                }
+                self.runners.remove(thread);
+                self.start_queue.retain(|waiting| waiting != thread);
+                self.finish_force_stopped(thread);
+            }
+            Some((Phase::Leaving { .. }, _)) | None => {
+                if let Some(slot) = self.runners.remove(thread) {
+                    if let Some(pid) = slot.pid {
+                        proc::kill_tree(pid);
+                    }
+                    self.codex_runner_gone(thread);
+                    self.browser_runner_gone(thread);
+                    self.servers_runner_gone(thread);
+                    self.secrets_runner_gone(thread);
+                    self.questions_runner_gone(thread);
+                }
+                self.finish_force_stopped(thread);
+            }
+        }
+        Ok(Response::Ok)
+    }
+
+    /// Fallback for `Request::ThreadForceStop`: if a connected runner does not
+    /// report `Idle` within 3 seconds, kill its process tree directly and
+    /// clean up the thread state.
+    fn check_force_stopping(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .force_stopping
+            .iter()
+            .filter(|(_, &deadline)| now >= deadline)
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in expired {
+            self.force_stopping.remove(&thread);
+            let still_busy = self.threads.get(&thread).is_some_and(|t| t.meta.status.is_busy());
+            if still_busy || self.runners.contains_key(&thread) {
+                if let Some(slot) = self.runners.remove(&thread) {
+                    if let Some(pid) = slot.pid {
+                        proc::kill_tree(pid);
+                    }
+                    self.codex_runner_gone(&thread);
+                    self.browser_runner_gone(&thread);
+                    self.servers_runner_gone(&thread);
+                    self.secrets_runner_gone(&thread);
+                    self.questions_runner_gone(&thread);
+                }
+                self.finish_force_stopped(&thread);
+            }
+        }
+    }
+
+    /// Mark a force-stopped thread as `Idle` with `StopReason::Interrupted`,
+    /// appending `TurnCompleted` to `events.jsonl` if a turn was open.
+    fn finish_force_stopped(&mut self, thread: &str) {
+        self.helper_watch_forget(thread);
+        self.turn_started.remove(thread);
+        self.auto_compacting.remove(thread);
+        let was_busy = self.threads.get(thread).is_some_and(|t| t.meta.status.is_busy());
+        let needs_completed = was_busy || turn_left_open(&self.paths.events_file(thread));
+        if needs_completed {
+            let kind = EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None };
+            let written = eventlog::EventLog::open(&self.paths.events_file(thread))
+                .and_then(|mut log| log.append(kind.clone()))
+                .ok();
+            self.forward_event(thread, written.unwrap_or_else(|| Event::ephemeral(kind)));
+        }
+        if let Some(snapshot) = self.threads.get_mut(thread) {
+            snapshot.meta.status = ThreadStatus::Idle;
+            snapshot.meta.last_stop = Some(StopReason::Interrupted);
+            snapshot.meta.asks_question = false;
+            snapshot.meta.updated_at = Utc::now();
+        }
+        self.saved(thread);
+        self.project_work_changed_for(thread);
+    }
+
     // ───────────────────────── runners ─────────────────────────
+
+    /// Stop an idle runner for `thread` so the next turn launches a fresh one
+    /// with updated metadata (such as a new `project_dir`).
+    pub(super) fn stop_idle_runner(&mut self, thread: &str) {
+        let Some(slot) = self.runners.get_mut(thread) else { return };
+        slot.pending.clear();
+        slot.handover = false;
+        slot.resume_queue = false;
+        match &slot.phase {
+            Phase::Starting { pid: None, .. } => {
+                self.runners.remove(thread);
+                self.start_queue.retain(|waiting| waiting != thread);
+            }
+            Phase::Starting { .. } => slot.pending.push(RunnerCommand::Shutdown),
+            Phase::Connected { conn, tx, .. } => {
+                push(tx, &RunnerCommand::Shutdown);
+                slot.phase = Phase::Leaving { conn: *conn };
+            }
+            Phase::Leaving { .. } => {}
+        }
+    }
 
     /// Pass a command to the thread's runner. `start` says whether a runner
     /// should be started for it when none is alive.
     fn command_runner(&mut self, thread: &str, command: RunnerCommand, start: bool) -> Result<()> {
         match self.runners.get_mut(thread) {
             Some(slot) => match &slot.phase {
-                Phase::Connected { tx, .. } => push(tx, &command),
+                Phase::Connected { tx, .. } => {
+                    if starts_work(&command) {
+                        slot.work_pending = true;
+                        slot.last_work_at = Some(Instant::now());
+                    }
+                    push(tx, &command);
+                }
                 Phase::Starting { .. } | Phase::Leaving { .. } => slot.pending.push(command),
             },
             None if start => self.start_runner(thread, vec![command], false)?,
@@ -1884,10 +2153,14 @@ impl Engine {
             thread.to_string(),
             Slot {
                 phase: Phase::Starting { since: Instant::now(), pid },
+                pid,
                 pending,
                 resume_queue,
                 handover: false,
                 instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
             },
         );
         Ok(())
@@ -1943,6 +2216,7 @@ impl Engine {
                 Ok(pid) => {
                     if let Some(slot) = self.runners.get_mut(&thread) {
                         slot.phase = Phase::Starting { since: Instant::now(), pid: Some(pid) };
+                        slot.pid = Some(pid);
                     }
                 }
                 Err(err) => {
@@ -1975,12 +2249,12 @@ impl Engine {
             resume_queue,
             reroute: self.plan(thread).is_some(),
             read_only: meta.read_only,
-            // Sub-agents do not get to start sub-agents of their own.
-            delegate: self.settings.sub_agents && meta.parent.is_none(),
+            // Sub-agents and side questions do not get to start sub-agents of their own.
+            delegate: self.settings.sub_agents && meta.parent.is_none() && meta.side_of.is_none(),
             work_dir: (work_dir != meta.project_dir).then(|| work_dir.to_path_buf()),
-            // Sub-agents work in their parent's folder and take no
+            // Sub-agents and side questions work in their parent's folder and take no
             // checkpoints of their own.
-            checkpoints: meta.parent.is_none(),
+            checkpoints: meta.parent.is_none() && meta.side_of.is_none(),
             instructions: self.instructions(meta),
             // Which tool servers of the user's the AI is offered. Only
             // names travel: the runner reads the servers from their files.
@@ -1991,6 +2265,7 @@ impl Engine {
             ),
             claude_keeps_memory: self.settings.claude_keeps_memory,
             codex_shared: self.settings.codex_shared,
+            extra_dirs: self.effective_extra_dirs(meta),
         };
         self.codex_given(thread, &config);
         Some(config)
@@ -2006,10 +2281,14 @@ impl Engine {
             self.quitting.is_some() || self.deleting(&thread) || !self.threads.contains_key(&thread);
         let slot = self.runners.entry(thread.clone()).or_insert_with(|| Slot {
             phase: Phase::Starting { since: Instant::now(), pid: None },
+            pid: None,
             pending: Vec::new(),
             resume_queue: false,
             handover: false,
             instructions: None,
+            background: false,
+            work_pending: false,
+            last_work_at: None,
         });
         let resume_queue = std::mem::take(&mut slot.resume_queue);
         let pending = std::mem::take(&mut slot.pending);
@@ -2056,6 +2335,23 @@ impl Engine {
         }
         match message {
             RunnerMessage::Event(event) => {
+                self.helper_watch_event(thread, &event.kind);
+                if matches!(
+                    event.kind,
+                    EventKind::UserMessage { .. }
+                        | EventKind::TurnStarted { .. }
+                        | EventKind::TurnCompleted { .. }
+                        | EventKind::Error { .. }
+                        | EventKind::Compacted { .. }
+                        | EventKind::Rewound { .. }
+                        | EventKind::Cleared
+                        | EventKind::ApprovalResolved { .. }
+                        | EventKind::QuestionResolved { .. }
+                ) {
+                    if let Some(slot) = self.runners.get_mut(thread) {
+                        slot.work_pending = false;
+                    }
+                }
                 match &event.kind {
                     EventKind::RateLimit { windows, limited } => self.note_usage(thread, windows, *limited),
                     EventKind::UsageWindows { windows } => self.show_usage(thread, windows),
@@ -2069,29 +2365,43 @@ impl Engine {
                             {
                                 self.mark_exhausted(&account);
                             }
+                        } else if *kind == ErrorKind::Auth {
+                            self.usage_auth_failed(thread);
                         }
                     }
+                    EventKind::Compacted { .. } => {
+                        self.saw_compacted.insert(thread.to_string());
+                        self.auto_compacting.remove(thread);
+                    }
                     EventKind::TurnStarted { .. } => {
+                        self.saw_compacted.remove(thread);
+                        self.auto_compacting.remove(thread);
                         self.carry_on_noted(thread, &event.kind);
                         if let Some(snapshot) = self.threads.get_mut(thread) {
+                            snapshot.meta.last_stop = None;
                             snapshot.meta.updated_at = Utc::now();
                         }
                         self.turn_started.insert(thread.to_string(), Instant::now());
                     }
                     EventKind::TurnCompleted { stop, usage } => {
                         if let Some(snapshot) = self.threads.get_mut(thread) {
+                            snapshot.meta.last_stop = Some(*stop);
                             snapshot.meta.updated_at = Utc::now();
                         }
                         self.record_turn(thread, event.ts, usage.as_ref());
                         // Whether Octet waits to carry on decides the alerts.
                         self.carry_on_after(thread, *stop);
                         self.turn_ended(thread, *stop);
+                        self.saved(thread);
                         // A command with secrets lasts no longer than its turn.
                         self.secrets_stop(thread);
                         // Off the loop: the turn has ended for everybody already.
                         self.name_after_first_answer(thread, *stop);
+                        self.usage_turn_completed(thread, *stop);
                         // Antigravity's limits come only from a check.
                         self.usage_after_turn(thread);
+                        // Auto-compact if context fullness reached the chosen threshold.
+                        self.maybe_auto_compact(thread, *stop, usage.as_ref());
                     }
                     EventKind::ApprovalRequest { summary, .. } => self.approval_wanted(thread, summary),
                     EventKind::QuestionRequest { .. } | EventKind::QuestionResolved { .. } => {
@@ -2103,10 +2413,19 @@ impl Engine {
             }
             RunnerMessage::Exhausted { account, message } => self.on_exhausted(thread, account, &message),
             RunnerMessage::State(state) => {
+                if let Some(slot) = self.runners.get_mut(thread) {
+                    slot.background = state.background;
+                    if !state.queue.is_empty() || state.status.is_busy() {
+                        slot.work_pending = false;
+                    }
+                }
                 let Some(snapshot) = self.threads.get_mut(thread) else { return };
                 let was_busy = snapshot.meta.status.is_busy();
                 snapshot.meta.status = state.status;
                 let rests = was_busy && !snapshot.meta.status.is_busy();
+                if !snapshot.meta.status.is_busy() {
+                    self.force_stopping.remove(thread);
+                }
                 snapshot.queue = state.queue;
                 snapshot.queue_held = state.queue_held;
                 if state.reset_sessions {
@@ -2126,6 +2445,7 @@ impl Engine {
                 // event comes, while the thread still counts as working: they
                 // are told again once it rests (`project_merge`).
                 if rests {
+                    self.auto_compacting.remove(thread);
                     self.project_work_changed_for(thread);
                 }
             }
@@ -2139,12 +2459,33 @@ impl Engine {
                     }
                     return;
                 }
-                if let Some(slot) = self.runners.get_mut(thread) {
-                    if let Phase::Connected { tx, .. } = &slot.phase {
-                        push(tx, &RunnerCommand::Shutdown);
-                        slot.phase = Phase::Leaving { conn };
-                    }
-                }
+                // Check off the engine loop whether this runner (or a child it
+                // started) holds a listening TCP server before putting it to rest.
+                let paths = self.paths.clone();
+                let thread_id = thread.to_string();
+                let inbox = self.inbox.clone();
+                tokio::spawn(async move {
+                    let check_thread = thread_id.clone();
+                    let has_servers = tokio::task::spawn_blocking(move || {
+                        crate::programs::has_runner_servers(&paths, &check_thread)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let _ = inbox.send(Msg::Then(Box::new(move |engine| {
+                        let keep = has_servers || engine.keeps_runner(&thread_id);
+                        let Some(slot) = engine.runners.get_mut(&thread_id) else { return };
+                        let Phase::Connected { conn: current, tx, .. } = &slot.phase else { return };
+                        if *current != conn {
+                            return;
+                        }
+                        if keep {
+                            push(tx, &RunnerCommand::Stay);
+                        } else {
+                            push(tx, &RunnerCommand::Shutdown);
+                            slot.phase = Phase::Leaving { conn };
+                        }
+                    })));
+                });
             }
             RunnerMessage::Exiting { handover } => {
                 if let Some(slot) = self.runners.get_mut(thread) {
@@ -2174,7 +2515,12 @@ impl Engine {
             .children(thread)
             .iter()
             .any(|child| self.threads.get(child).is_some_and(|snapshot| self.working(&snapshot.meta)));
-        child_working || self.preparing.contains_key(thread)
+        let runner_busy = self.runners.get(thread).is_some_and(|slot| {
+            slot.background
+                || slot.work_pending
+                || slot.last_work_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        });
+        child_working || self.preparing.contains_key(thread) || runner_busy
     }
 
     fn on_runner_gone(&mut self, conn: u64, thread: &str) {
@@ -2187,6 +2533,7 @@ impl Engine {
             return;
         }
         let Some(slot) = self.runners.remove(thread) else { return };
+        self.force_stopping.remove(thread);
         self.codex_runner_gone(thread);
         // Octet's own questions it was showing cannot be answered now.
         self.browser_runner_gone(thread);
@@ -2285,9 +2632,15 @@ impl Engine {
         windows: &[RateWindow],
         limited: Option<bool>,
         by_check: bool,
-    ) {
-        let was_signed_out = self.usage_checks.signed_out.remove(account_id);
-        let Some(account) = self.accounts.iter_mut().find(|account| account.id == account_id) else { return };
+    ) -> bool {
+        let cleared = if !windows.is_empty() {
+            self.usage_checks.signed_out.remove(account_id) | self.usage_checks.failed.remove(account_id)
+        } else {
+            false
+        };
+        let Some(account) = self.accounts.iter_mut().find(|account| account.id == account_id) else {
+            return false;
+        };
         let before = account.clone();
         for window in windows {
             match account.usage.iter_mut().find(|known| known.name == window.name) {
@@ -2319,8 +2672,12 @@ impl Engine {
         if *account != before {
             let _ = self.store.put_account(account);
             self.accounts_changed();
-        } else if was_signed_out {
+            true
+        } else if cleared {
             self.accounts_changed();
+            true
+        } else {
+            false
         }
     }
 
@@ -2382,6 +2739,7 @@ impl Engine {
     /// key-store change).
     fn remove_account(&mut self, account: &str) -> Result<Account> {
         let removed = self.account(account)?.clone();
+        self.sign_ins_of_account_stop(&removed.id);
         self.store.delete_account(account)?;
         // A thread waiting for this account's limit has nothing to wait for.
         self.cancel_waits_on(&removed);
@@ -2422,6 +2780,7 @@ impl Engine {
             self.profiles_changed();
         }
         self.usage_checks.signed_out.remove(&removed.id);
+        self.usage_checks.failed.remove(&removed.id);
         self.accounts_changed();
         if self.accounts.iter().any(|existing| existing.provider == removed.provider) {
             self.refresh_catalog(&removed.provider, true);
@@ -2441,6 +2800,7 @@ impl Engine {
     fn add_account(&mut self, account: Account) -> Result<Account> {
         self.store.put_account(&account)?;
         self.usage_checks.signed_out.remove(&account.id);
+        self.usage_checks.failed.remove(&account.id);
         self.accounts.retain(|existing| existing.id != account.id);
         self.accounts.push(account.clone());
         // A second Codex account: the two may share their conversations.
@@ -2504,6 +2864,74 @@ impl Engine {
             eprintln!("could not save thread {thread}: {err:#}");
         }
         self.broadcast(&Notification::Thread(snapshot.clone()));
+    }
+
+    fn set_thread_extra_dirs(&mut self, thread: &str, dirs: Vec<PathBuf>) -> Result<Response> {
+        let project_dir = {
+            let snapshot = self.thread(thread)?;
+            if snapshot.meta.archived {
+                bail!("This thread is archived. Unarchive it before changing its extra context folders.");
+            }
+            if snapshot.meta.read_only || snapshot.meta.parent.is_some() {
+                bail!("Extra context folders cannot be changed on a sub-agent or read-only thread.");
+            }
+            snapshot.meta.project_dir.clone()
+        };
+        let normalized = normalize_extra_dirs(&project_dir, dirs)?;
+        if let Some(snapshot) = self.threads.get_mut(thread) {
+            snapshot.meta.extra_dirs = normalized;
+            snapshot.meta.updated_at = Utc::now();
+        }
+        self.settings_changed(thread);
+        Ok(Response::Thread(self.thread(thread)?.clone()))
+    }
+
+    fn set_project_extra_dirs(&mut self, project_dir: &Path, dirs: Vec<PathBuf>) -> Result<Response> {
+        let project_key = existing_dir(project_dir)?;
+        let normalized = normalize_extra_dirs(&project_key, dirs)?;
+        let target_key = dir_key(&project_key);
+        self.settings.project_extra_dirs.retain(|existing, _| dir_key(existing) != target_key);
+        if !normalized.is_empty() {
+            self.settings.project_extra_dirs.insert(project_key, normalized);
+        }
+        self.store.set_setting("settings", &self.settings)?;
+        self.broadcast(&Notification::Settings(self.settings.clone()));
+        let affected: Vec<String> = self
+            .runners
+            .keys()
+            .filter(|id| {
+                self.threads
+                    .get(*id)
+                    .is_some_and(|snapshot| dir_key(&snapshot.meta.project_dir) == target_key)
+            })
+            .cloned()
+            .collect();
+        for thread in affected {
+            self.settings_changed(&thread);
+        }
+        Ok(Response::Settings(self.settings.clone()))
+    }
+
+    pub(super) fn effective_extra_dirs(&self, meta: &ThreadMeta) -> Vec<PathBuf> {
+        let project_key = dir_key(&meta.project_dir);
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(project_key.clone());
+        let mut out = Vec::new();
+        for (project, dirs) in &self.settings.project_extra_dirs {
+            if dir_key(project) == project_key {
+                for dir in dirs {
+                    if dir.is_dir() && seen.insert(dir_key(dir)) {
+                        out.push(dir.clone());
+                    }
+                }
+            }
+        }
+        for dir in &meta.extra_dirs {
+            if dir.is_dir() && seen.insert(dir_key(dir)) {
+                out.push(dir.clone());
+            }
+        }
+        out
     }
 
     /// As [`Self::saved`], and pass the new settings on to a live runner. They
@@ -2655,6 +3083,49 @@ impl Engine {
         });
     }
 
+    // ───────────────────────── synced thread drafts ─────────────────────────
+
+    fn set_thread_draft(
+        &mut self,
+        thread: &str,
+        text: String,
+        updated_at: DateTime<Utc>,
+    ) -> Result<Response> {
+        if self.deleting(thread) {
+            bail!(delete::BEING_DELETED);
+        }
+        // Verify thread exists.
+        self.thread(thread)?;
+        if text.len() > octet_core::proto::DRAFT_MAX_BYTES {
+            bail!("This draft is too large to sync (limit is 256 KB).");
+        }
+        if let Some((existing_text, existing_updated_at)) = self.store.thread_draft(thread)? {
+            if existing_updated_at > updated_at {
+                let draft = (!existing_text.is_empty()).then_some(octet_core::model::ThreadDraft {
+                    text: existing_text,
+                    updated_at: existing_updated_at,
+                });
+                return Ok(Response::ThreadDraft { thread: thread.to_string(), draft });
+            }
+        }
+        self.store.put_thread_draft(thread, &text, updated_at)?;
+        let draft = (!text.is_empty()).then_some(octet_core::model::ThreadDraft { text, updated_at });
+        if let Ok(snapshot) = self.thread_mut(thread) {
+            snapshot.draft = draft.clone();
+        }
+        self.broadcast(&Notification::ThreadDraft { thread: thread.to_string(), draft: draft.clone() });
+        Ok(Response::ThreadDraft { thread: thread.to_string(), draft })
+    }
+
+    fn clear_thread_draft(&mut self, thread: &str) {
+        let now = Utc::now();
+        let _ = self.store.put_thread_draft(thread, "", now);
+        if let Ok(snapshot) = self.thread_mut(thread) {
+            snapshot.draft = None;
+        }
+        self.broadcast(&Notification::ThreadDraft { thread: thread.to_string(), draft: None });
+    }
+
     // ───────────────────────── sending ─────────────────────────
 
     fn broadcast(&self, notification: &Notification) {
@@ -2696,6 +3167,40 @@ fn new_chat_folder(paths: &Paths, thread: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&folder)
         .map_err(|err| anyhow!("Could not make a folder for this thread ({err})."))?;
     existing_dir(&folder)
+}
+
+/// Maximum number of extra context folders linked to one thread or project.
+const MAX_EXTRA_DIRS: usize = 20;
+
+fn dir_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let kept = if trimmed.is_empty() { text.as_ref() } else { trimmed };
+    #[cfg(windows)]
+    {
+        kept.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        kept.to_string()
+    }
+}
+
+fn normalize_extra_dirs(project_dir: &Path, dirs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let project_key = dir_key(&existing_dir(project_dir).unwrap_or_else(|_| project_dir.to_path_buf()));
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(project_key);
+    let mut out = Vec::new();
+    for dir in dirs {
+        let resolved = existing_dir(&dir)?;
+        if seen.insert(dir_key(&resolved)) {
+            if out.len() >= MAX_EXTRA_DIRS {
+                bail!("At most {MAX_EXTRA_DIRS} extra context folders can be linked at once.");
+            }
+            out.push(resolved);
+        }
+    }
+    Ok(out)
 }
 
 fn existing_dir(path: &Path) -> Result<PathBuf> {
@@ -2885,5 +3390,363 @@ mod tests {
             PathBuf::from(r"\\?\UNC\server\share")
         );
         assert_eq!(plain_path(PathBuf::from("/home/me")), PathBuf::from("/home/me"));
+    }
+
+    #[tokio::test]
+    async fn idle_exit_crossing_send_gets_stay_not_shutdown() {
+        let dir = std::env::temp_dir().join(format!("octet-idle-race-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th",
+                "title": "Test",
+                "project_dir": dir,
+                "target": { "provider": "claude", "model": "claude-fake" },
+                "permission": "full_auto",
+                "status": "idle",
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("th".into(), snapshot);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "th".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        // Engine pushes Send; concurrently an in-flight IdleExit arrives from the runner.
+        engine
+            .command_runner(
+                "th",
+                RunnerCommand::Send {
+                    text: "hello".into(),
+                    prompt: None,
+                    attachments: Vec::new(),
+                    lines: Vec::new(),
+                    note: None,
+                    by_octet: false,
+                    hold: false,
+                },
+                false,
+            )
+            .unwrap();
+        engine.on_runner_message(1, "th", RunnerMessage::IdleExit);
+
+        let first: RunnerCommand = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let second: RunnerCommand = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(first, RunnerCommand::Send { .. }), "{first:?}");
+        assert!(matches!(second, RunnerCommand::Stay), "crossed IdleExit must get Stay, got {second:?}");
+        assert!(matches!(engine.runners["th"].phase, Phase::Connected { conn: 1, .. }));
+
+        // Clear work_pending & last_work_at, then report background = true via State:
+        // keeps_runner must still return true and IdleExit must still get Stay.
+        engine.runners.get_mut("th").unwrap().work_pending = false;
+        engine.runners.get_mut("th").unwrap().last_work_at = None;
+        engine.on_runner_message(
+            1,
+            "th",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Idle,
+                queue: Vec::new(),
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: true,
+            }),
+        );
+        assert!(engine.keeps_runner("th"));
+        engine.on_runner_message(1, "th", RunnerMessage::IdleExit);
+        let third: RunnerCommand = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(third, RunnerCommand::Stay), "background=true must get Stay, got {third:?}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_send_interrupt_and_dequeue_clears_work_pending() {
+        let dir = std::env::temp_dir().join(format!("octet-dequeue-wp-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths.clone(), inbox).unwrap();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th",
+                "title": "t",
+                "project_dir": dir,
+                "target": { "provider": "claude", "model": "default" },
+                "permission": "accept_edits",
+                "status": "running",
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("th".into(), snapshot);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "th".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        // A queued Send while already busy sets work_pending = true.
+        engine
+            .command_runner(
+                "th",
+                RunnerCommand::Send {
+                    text: "queued".into(),
+                    prompt: None,
+                    attachments: Vec::new(),
+                    lines: Vec::new(),
+                    note: None,
+                    by_octet: false,
+                    hold: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(engine.runners["th"].work_pending);
+
+        // Runner acknowledges the queued message via State (not TurnStarted).
+        let queued = octet_core::model::QueuedMessage {
+            id: 1,
+            text: "queued".into(),
+            prompt: None,
+            attachments: Vec::new(),
+            by_octet: false,
+            queued_at: Some(Utc::now()),
+        };
+        engine.on_runner_message(
+            1,
+            "th",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Running,
+                queue: vec![queued],
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: false,
+            }),
+        );
+        assert!(!engine.runners["th"].work_pending, "State with busy/queue must clear work_pending");
+
+        // Even if work_pending were still set before an interrupted turn ends,
+        // TurnCompleted clears it so Dequeue -> idle allows IdleExit.
+        engine.runners.get_mut("th").unwrap().work_pending = true;
+        engine.on_runner_message(
+            1,
+            "th",
+            RunnerMessage::Event(octet_core::event::Event {
+                seq: Some(1),
+                ts: Utc::now(),
+                kind: EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None },
+            }),
+        );
+        assert!(!engine.runners["th"].work_pending, "TurnCompleted must clear work_pending");
+
+        // Dequeue leaves the runner idle with an empty queue.
+        engine.on_runner_message(
+            1,
+            "th",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Idle,
+                queue: Vec::new(),
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: false,
+            }),
+        );
+        engine.runners.get_mut("th").unwrap().last_work_at = None;
+        assert!(!engine.keeps_runner("th"), "idle runner after dequeue must not be kept");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn helper_never_started_warns_parent_once() {
+        let dir = std::env::temp_dir().join(format!("octet-helper-never-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths.clone(), inbox).unwrap();
+
+        let make_thread = |id: &str, parent: Option<&str>, status: &str| -> ThreadSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "meta": {
+                    "id": id,
+                    "title": format!("title-{id}"),
+                    "project_dir": dir,
+                    "target": { "provider": "claude", "model": "claude-fake" },
+                    "permission": "full_auto",
+                    "status": status,
+                    "parent": parent,
+                    "created_at": Utc::now(),
+                    "updated_at": Utc::now(),
+                }
+            }))
+            .unwrap()
+        };
+        engine.threads.insert("parent".into(), make_thread("parent", None, "running"));
+        engine.threads.insert("child".into(), make_thread("child", Some("parent"), "idle"));
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let mut subs = HashSet::new();
+        subs.insert("parent".into());
+        engine.uis.insert(1, Ui { tx: ui_tx, subscriptions: subs, background: false });
+
+        let started_at = Instant::now();
+        engine.helper_watch.insert(
+            "child".into(),
+            delegate::HelperWatch {
+                parent: "parent".into(),
+                title: "researcher: never starts".into(),
+                started: false,
+                last_activity: started_at,
+                warned: false,
+            },
+        );
+
+        let after_limit = started_at + delegate::helper_silent_limit() + Duration::from_secs(1);
+        engine.check_helper_watch(after_limit);
+        // Calling again later must NOT warn a second time.
+        engine.check_helper_watch(after_limit + Duration::from_secs(120));
+
+        let mut silent_notifs = 0;
+        let mut silent_events = 0;
+        while let Ok(line) = ui_rx.try_recv() {
+            let frame: EngineFrame = serde_json::from_str(&line).unwrap();
+            match frame {
+                EngineFrame::Notify(Notification::HelperSilent { parent, child, title, started, .. }) => {
+                    assert_eq!(parent, "parent");
+                    assert_eq!(child, "child");
+                    assert_eq!(title, "researcher: never starts");
+                    assert!(!started);
+                    silent_notifs += 1;
+                }
+                EngineFrame::Notify(Notification::Event {
+                    thread,
+                    event: Event { kind: EventKind::HelperSilent { child, started, .. }, .. },
+                }) => {
+                    assert_eq!(thread, "parent");
+                    assert_eq!(child, "child");
+                    assert!(!started);
+                    silent_events += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(silent_notifs, 1, "expected exactly 1 HelperSilent notification");
+        assert_eq!(silent_events, 1, "expected exactly 1 HelperSilent event");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn force_stop_without_runner_and_fallback_deadline_cleanup() {
+        let dir = std::env::temp_dir().join(format!("octet-force-stop-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths.clone(), inbox).unwrap();
+
+        let make_running = |id: &str| -> ThreadSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "meta": {
+                    "id": id,
+                    "title": id,
+                    "project_dir": dir,
+                    "target": { "provider": "claude", "model": "claude-fake" },
+                    "permission": "full_auto",
+                    "status": "running",
+                    "created_at": Utc::now(),
+                    "updated_at": Utc::now(),
+                }
+            }))
+            .unwrap()
+        };
+
+        // 1. Thread running with NO live runner: immediately cleaned up to Idle + Interrupted.
+        engine.threads.insert("orphan".into(), make_running("orphan"));
+        engine.force_stop_thread("orphan").unwrap();
+        let snap = &engine.threads["orphan"];
+        assert_eq!(snap.meta.status, ThreadStatus::Idle);
+        assert_eq!(snap.meta.last_stop, Some(StopReason::Interrupted));
+        let evs = eventlog::read(&paths.events_file("orphan"), 0).unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { stop: StopReason::Interrupted, .. })));
+
+        // 2. Thread running with a connected runner that ignores ForceStop:
+        //    3-second fallback clears runner, marks Idle + Interrupted, appends TurnCompleted.
+        engine.threads.insert("wedged".into(), make_running("wedged"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "wedged".into(),
+            Slot {
+                phase: Phase::Connected { conn: 7, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+        engine.force_stop_thread("wedged").unwrap();
+        let cmd: RunnerCommand = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(cmd, RunnerCommand::ForceStop));
+        assert!(engine.force_stopping.contains_key("wedged"));
+
+        // Trigger the 3-second fallback deadline.
+        engine.check_force_stopping(Instant::now() + Duration::from_secs(4));
+        assert!(!engine.runners.contains_key("wedged"));
+        assert!(!engine.force_stopping.contains_key("wedged"));
+        let snap = &engine.threads["wedged"];
+        assert_eq!(snap.meta.status, ThreadStatus::Idle);
+        assert_eq!(snap.meta.last_stop, Some(StopReason::Interrupted));
+        let evs = eventlog::read(&paths.events_file("wedged"), 0).unwrap();
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { stop: StopReason::Interrupted, .. })));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

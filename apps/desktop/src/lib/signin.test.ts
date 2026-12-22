@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { accountsFoot, ownScreenLink, showsSignInScreen, signInScreenWords, signInWords, signsInHere } from "./signin";
+import {
+  accountsFoot,
+  offersOwnSignIn,
+  ownScreenLink,
+  sameSignIn,
+  showsSignInScreen,
+  signInScreenWords,
+  signInWords,
+  signsInHere,
+} from "./signin";
 import type { SignInStep } from "./types";
 
 const step = (more: Partial<SignInStep>): SignInStep => ({ id: "s1", provider: "claude", ...more });
@@ -188,5 +197,30 @@ describe("the provider's own sign-in screen in the dialog", () => {
       status: "Octet was restarted before the sign-in was finished.",
       failed: true,
     });
+  });
+});
+
+describe("starting a sign-in anew from the dialog", () => {
+  it("carries machine, account and again on, defaulting missing machine and account to null", () => {
+    expect(sameSignIn({ machine: "m1", account: "acc-1", again: "a1" })).toEqual({
+      machine: "m1",
+      account: "acc-1",
+      again: "a1",
+    });
+    expect(sameSignIn({ again: "a1" })).toEqual({
+      machine: null,
+      account: null,
+      again: "a1",
+    });
+    expect(sameSignIn({ machine: undefined, account: undefined, again: null })).toEqual({
+      machine: null,
+      account: null,
+      again: null,
+    });
+  });
+
+  it("offers the program's own sign-in screen only when not signing an account in again", () => {
+    expect(offersOwnSignIn({ again: "a1" })).toBe(false);
+    expect(offersOwnSignIn({ again: null })).toBe(true);
   });
 });

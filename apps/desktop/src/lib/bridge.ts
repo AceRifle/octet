@@ -16,6 +16,7 @@ import type {
   Account,
   AppInfo,
   AttachSource,
+  ClassifiedPaths,
   ConnectDevice,
   ConnectGate,
   ConnectInfo,
@@ -30,8 +31,12 @@ import type {
   Request,
   Response,
   ServerInfo,
+  Settings,
   CloudSpeechModel,
   SpeechModel,
+  Target,
+  ThreadDraft,
+  ThreadSnapshot,
   VoiceDownload,
 } from "./types";
 
@@ -46,7 +51,7 @@ export interface Backend {
    * what only reads (the thread list, a thread, a search) and rejects the
    * rest with one sentence. The same for a machine that is `closed`.
    */
-  request(req: Request, machine?: string | null): Promise<Response>;
+  request(req: Request, machine?: string | null, requestId?: string | null): Promise<Response>;
   appInfo(): Promise<AppInfo>;
   /**
    * What the engine that is running can do, by name (`terminals`, `sign_in`,
@@ -54,6 +59,13 @@ export interface Backend {
    * for another computer, what its engine can do.
    */
   capabilities(machine?: string | null): Promise<string[]>;
+  /**
+   * Start (or reuse) a local `127.0.0.1:<local_port>` loopback forwarder to
+   * `port` on remote Connect machine `machine`.
+   */
+  portForwardStart(machine: string, port: number): Promise<number>;
+  /** Stop forwarding `port` on remote Connect machine `machine`. */
+  portForwardStop(machine: string, port: number): Promise<void>;
   /**
    * What the app knows about Connect right now: whether this computer has
    * joined one, how the connection is, and the computers in it. Later
@@ -189,6 +201,23 @@ export interface Backend {
    */
   notificationOpened(): Promise<NotificationTap | null>;
   pickFolder(): Promise<string | null>;
+  /** Split local paths into existing files and existing folders. */
+  classifyPaths(paths: string[]): Promise<ClassifiedPaths>;
+  /** Link extra read-context folders to a thread. */
+  setThreadExtraDirs(thread: string, dirs: string[], machine?: string | null): Promise<ThreadSnapshot>;
+  /** Link extra read-context folders to a project. */
+  setProjectExtraDirs(projectDir: string, dirs: string[], machine?: string | null): Promise<Settings>;
+  /** Move an idle thread to another project folder. */
+  moveThreadProject(thread: string, projectDir: string, machine?: string | null): Promise<ThreadSnapshot>;
+  /** Re-point a project whose folder moved on disk from `from` to `to`. */
+  relocateProject(from: string, to: string, machine?: string | null): Promise<{ moved: number }>;
+  /** Open a read-only side question beside a thread. */
+  createSideThread(
+    thread: string,
+    options?: { target?: Target | null; account?: string | null; profile?: string | null; machine?: string | null },
+  ): Promise<ThreadSnapshot>;
+  /** Save or clear a thread's unsent draft on its engine (capability `draft_sync`). */
+  setThreadDraft(thread: string, text: string, updatedAt: string, machine?: string | null): Promise<ThreadDraft | null>;
   /** Start the provider's own sign-in in a small terminal window of its own. */
   signIn(provider: string): Promise<void>;
   openExternal(url: string): Promise<void>;
@@ -448,9 +477,12 @@ async function tauriBackend(): Promise<Backend> {
       throw new Error(typeof err === "string" ? err : String(err));
     });
   return {
-    request: (req, machine) => call<Response>("request", { req, machine: machine ?? null }),
+    request: (req, machine, requestId) =>
+      call<Response>("request", { req, machine: machine ?? null, requestId: requestId ?? null }),
     appInfo: () => call<AppInfo>("app_info"),
     capabilities: (machine) => call<string[]>("capabilities", { machine: machine ?? null }),
+    portForwardStart: (machine, port) => call<number>("port_forward_start", { machine, port }),
+    portForwardStop: (machine, port) => call<void>("port_forward_stop", { machine, port }),
     connectInfo: () => call<ConnectInfo>("connect_info"),
     connectJoin: (link, name) => call<ConnectInfo>("connect_join", { link, name }),
     connectLeave: () => call<ConnectInfo>("connect_leave"),
@@ -507,6 +539,72 @@ async function tauriBackend(): Promise<Backend> {
     setStayConnected: (on) => call<StayConnected>("set_stay_connected", { on }),
     notificationOpened: () => call<NotificationTap | null>("notification_opened"),
     pickFolder: () => call<string | null>("pick_folder"),
+    classifyPaths: (paths) => call<ClassifiedPaths>("classify_paths", { paths }),
+    setThreadExtraDirs: async (thread, dirs, machine) => {
+      const answer = await call<Response>("request", {
+        req: { thread_extra_dirs_set: { thread, dirs } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response from engine.");
+    },
+    setProjectExtraDirs: async (projectDir, dirs, machine) => {
+      const answer = await call<Response>("request", {
+        req: { project_extra_dirs_set: { project_dir: projectDir, dirs } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "settings" in answer) return answer.settings;
+      throw new Error("Unexpected response from engine.");
+    },
+    moveThreadProject: async (thread, projectDir, machine) => {
+      const answer = await call<Response>("request", {
+        req: { thread_move_project: { thread, project_dir: projectDir } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response from engine.");
+    },
+    relocateProject: async (from, to, machine) => {
+      const answer = await call<Response>("request", {
+        req: { project_relocate: { from, to } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "project_relocated" in answer) {
+        return answer.project_relocated;
+      }
+      throw new Error("Unexpected response from engine.");
+    },
+    createSideThread: async (thread, options) => {
+      const answer = await call<Response>("request", {
+        req: {
+          thread_side_create: {
+            thread,
+            target: options?.target ?? null,
+            account: options?.account ?? null,
+            profile: options?.profile ?? null,
+          },
+        },
+        machine: options?.machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response from engine.");
+    },
+    setThreadDraft: async (thread, text, updatedAt, machine) => {
+      const answer = await call<Response>("request", {
+        req: { thread_draft_set: { thread, text, updated_at: updatedAt } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "thread_draft" in answer) {
+        return answer.thread_draft.draft ?? null;
+      }
+      throw new Error("Unexpected response from engine.");
+    },
     signIn: (provider) => call<void>("sign_in", { provider }),
     openExternal: (url) => call<void>("open_external", { url }),
     openFolder: (path) => call<void>("open_folder", { path }),

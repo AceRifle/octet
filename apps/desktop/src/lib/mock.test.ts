@@ -487,10 +487,10 @@ describe("the stand-in's projects", () => {
     let listed = projects(await api.request({ project_set: { dir: `${SHOP}\\`, name: "  The shop  " } }));
     expect(listed.find((project) => project.dir === SHOP)?.name).toBe("The shop");
     listed = projects(await api.request({ project_set: { dir: SHOP, pinned: true } }));
-    expect(listed[0]).toEqual({ dir: SHOP, name: "The shop", pinned: true, exists: true });
+    expect(listed[0]).toEqual({ dir: SHOP, name: "The shop", pinned: true, exists: true, files_removable: true });
     await until(() => local.some((note) => "projects" in note), "the window was told");
     listed = projects(await api.request({ project_set: { dir: SHOP, name: "", pinned: false } }));
-    expect(listed.find((project) => project.dir === SHOP)).toEqual({ dir: SHOP, name: null, pinned: false, exists: true });
+    expect(listed.find((project) => project.dir === SHOP)).toEqual({ dir: SHOP, name: null, pinned: false, exists: true, files_removable: true });
     await expect(api.request({ project_set: { dir: SHOP, name: "x".repeat(81) } })).rejects.toThrow(
       "A project's name can be at most 80 characters.",
     );

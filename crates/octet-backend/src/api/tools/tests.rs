@@ -10,7 +10,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn call(cwd: &Path, name: &str, input: Value) -> Outcome {
-    match access(cwd, name, &input, false) {
+    match access(cwd, &[], name, &input, false) {
         Ok((_, Some(place))) => run(cwd, name, &input, &place),
         Ok((_, None)) => Outcome::error("not a file tool"),
         Err(problem) => Outcome::error(problem),
@@ -166,7 +166,7 @@ fn a_command_can_only_ask_to_be_let_out_where_it_is_held() {
     assert_eq!(run_command(true, true), (true, false));
 
     let dir = scratch("reach");
-    let reach = |input: Value, held| match access(&dir, RUN_COMMAND, &input, held).unwrap().0 {
+    let reach = |input: Value, held| match access(&dir, &[], RUN_COMMAND, &input, held).unwrap().0 {
         Access::Command { reach, .. } => reach,
         other => panic!("{other:?}"),
     };

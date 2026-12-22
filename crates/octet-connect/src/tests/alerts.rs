@@ -105,6 +105,7 @@ async fn an_alert_reaches_the_windows_that_asked_and_no_one_else() {
         "The AI is done and waiting for you.".into(),
     );
     let wanted = Alert {
+        id: None,
         machine: home.id().to_string(),
         name: "Server".into(),
         thread: Some("t_1".into()),
@@ -224,7 +225,10 @@ impl StandInEngine {
     /// Say `alert` to every window, as the engine does.
     fn alert(&self, thread: &str, title: &str, text: &str) {
         let frame = EngineFrame::Notify(Notification::Alert {
+            id: None,
             thread: Some(thread.to_string()),
+            kind: None,
+            quiet_phone: false,
             title: title.to_string(),
             text: text.to_string(),
         });
@@ -268,6 +272,7 @@ async fn an_alert_of_a_machines_engine_goes_through_its_link_to_a_listening_wind
     assert_eq!(
         alert,
         Alert {
+            id: None,
             machine: home.id().to_string(),
             name: "Server".into(),
             thread: Some("t_9".into()),
@@ -440,11 +445,17 @@ async fn every_device_hears_whether_new_devices_have_to_be_let_in_and_when_that_
 #[test]
 fn the_new_messages_look_as_agreed() {
     assert_eq!(
-        serde_json::to_value(Up::Alert { thread: Some("t_1".into()), title: "T".into(), text: "x".into() })
-            .unwrap(),
+        serde_json::to_value(Up::Alert {
+            id: None,
+            thread: Some("t_1".into()),
+            title: "T".into(),
+            text: "x".into(),
+        })
+        .unwrap(),
         json!({"alert": {"thread": "t_1", "title": "T", "text": "x"}})
     );
     let down = Down::Alert {
+        id: None,
         machine: "d_1".into(),
         name: "PC".into(),
         thread: None,
@@ -470,4 +481,44 @@ fn the_new_messages_look_as_agreed() {
         "protocol": PROTOCOL, "nonce": "n", "seal": "s"}}))
         .unwrap();
     assert!(matches!(hello, Up::Hello { alerts: false, quiet: false, .. }));
+}
+
+#[tokio::test]
+async fn a_device_with_two_listening_connections_receives_an_alert_once_on_the_newer_one() {
+    let server = Server::start("alerts-dedup-device").await;
+    let home = server.device("Server", true, false).await;
+    let phone = server.device("Phone", false, false).await;
+
+    let machine = home.session(Kind::Machine).await;
+    // Simulate a stale quiet listening connection still open when a newer one arrives.
+    let mut older = listening(&phone, true).await;
+    let mut newer = listening(&phone, true).await;
+    let mut older_alerts = older.alerts().unwrap();
+    let mut newer_alerts = newer.alerts().unwrap();
+
+    machine.alert_with_id(
+        Some("alert-42".into()),
+        Some("t_1".into()),
+        "Finished: Build".into(),
+        "The AI is done and waiting for you.".into(),
+    );
+
+    let got = alert_within(&mut newer_alerts, Duration::from_secs(10)).await;
+    assert_eq!(
+        got,
+        Some(Alert {
+            id: Some("alert-42".into()),
+            machine: home.id().to_string(),
+            name: "Server".into(),
+            thread: Some("t_1".into()),
+            title: "Finished: Build".into(),
+            text: "The AI is done and waiting for you.".into(),
+        })
+    );
+    assert_eq!(
+        alert_within(&mut older_alerts, Duration::from_millis(500)).await,
+        None,
+        "older listening connection of the same device must not receive a duplicate alert"
+    );
+    server.end().await;
 }

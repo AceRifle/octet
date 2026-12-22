@@ -87,11 +87,15 @@
 //! `interrupt_cancel_queued_v1`, and its lines are what a stop leaves
 //! queued), `fake-claude-no-flag-settings` (it refuses
 //! `apply_flag_settings`) and `fake-claude-usage` (how it answers
-//! `get_usage`: `good` (with a `model_scoped` Fable), `empty` or `silent`; else an error; a file of that
-//! name in the account's profile folder comes first). The control
+//! `initialize` (`account`) and `get_usage`: `good` (with a `model_scoped`
+//! Fable), `signed-out`, `expired`, `revoked`, `revoked-erases`,
+//! `old-signed-out`, `empty` or `silent`; else an error; a file of that name
+//! in the account's profile folder comes first). The control
 //! requests it is sent are written to the record as `claude-control`, with
 //! the program's process number (`pid`) and when (`at_ms`); its start also
-//! carries `disable_autoupdater`.
+//! carries `disable_autoupdater`. With a `fake-claude-usage` cue, each
+//! `initialize` is written down as `claude-initialize` (`pid`, `at_ms`, the
+//! cue as `usage`, and whether its sign-in was `erased`).
 //!
 //! Octet's standing instructions (the block in front of the first message
 //! of a fresh session) are otherwise ignored: `You said: …` never has them.
@@ -197,6 +201,7 @@ mod cloudflared;
 mod gh;
 mod hooks;
 mod one_shot;
+mod pi;
 mod speech;
 mod tailscale;
 mod upkeep;
@@ -244,7 +249,8 @@ fn main() {
     }
     let code = match args.first().map(String::as_str) {
         // The programs that speak the Agent Client Protocol, each started
-        // its own way: `acp`, `--acp --stdio`, `agent stdio`.
+        // its own way: `acp`, `--acp`, `--acp --stdio`, `agent stdio`,
+        // `exec --output-format acp`.
         // `agy acp --help`: whether this Antigravity has its ACP mode.
         Some("acp") if args.iter().any(|arg| arg == "--help") => acp::help(),
         // `agy acp --login`: Antigravity's own sign-in (see `acp::login`).
@@ -252,7 +258,10 @@ fn main() {
         Some("acp") => acp::serve(&args),
         // The listener Antigravity's sign-in without a code starts (see `acp`).
         Some("__agy-listen") => acp::listen(),
-        Some("--acp") if args.get(1).map(String::as_str) == Some("--stdio") => acp::serve(&args),
+        Some("--acp") if args.len() == 1 || args.get(1).map(String::as_str) == Some("--stdio") => {
+            acp::serve(&args)
+        }
+        Some("--mode") if args.get(1).map(String::as_str) == Some("rpc") => pi::serve(&args),
         Some("agent") if args.get(1).map(String::as_str) == Some("stdio") => acp::serve(&args),
         Some("app-server") => codex::serve(&args),
         // Codex with settings for the whole program before `app-server`.
@@ -267,25 +276,57 @@ fn main() {
         Some("__transcribe") => speech::serve(&args),
         Some("auth") => claude_auth(&args),
         Some("login") => codex_login(&args),
+        Some("setup") => acp::sign_in(),
         Some("--version") => {
             println!("octet-fake-agent 1.0");
             0
         }
         Some("models") => agy::models(),
+        Some("usage") if args.iter().any(|arg| arg == "--help") => agy::usage_help(),
+        Some("usage") => agy::usage(&args),
         // Interactive Antigravity's general help, and started with a status
         // line for one session (Octet's check of its limits; see `agy`).
         Some("--help") => agy::general_help(),
         Some("--settings") => agy::status_line(&args),
         Some("__agy-helper") => agy::helper(),
-        // Interactive Antigravity: starting it is how one signs in.
-        None => sign_in(agy::HOME),
+        // Zero-arg invocation: either an ACP server with no subcommand args
+        // (like `vibe-acp`, which immediately receives JSON-RPC `initialize`
+        // on piped stdin) or interactive sign-in (`droid`, `vibe`, `agy`,
+        // where stdin is either a terminal or `Stdio::null()` hitting EOF).
+        None => {
+            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                let input = stdin_lines();
+                if let Ok(first) = input.recv_timeout(Duration::from_secs(2)) {
+                    if first["method"].as_str() == Some("initialize") {
+                        std::process::exit(acp::serve_with(&args, Some(first), input));
+                    }
+                }
+            }
+            if std::env::var_os("OCTET_FAKE_ACP_HOME").is_some() {
+                acp::sign_in()
+            } else {
+                sign_in(agy::HOME)
+            }
+        }
         // The one-off runs that write a thread's name (see `one_shot`): never
         // with --verbose, always with --no-session-persistence.
         Some("-p")
             if args.iter().any(|a| a == "--no-session-persistence")
                 && !args.iter().any(|a| a == "--verbose") =>
         {
-            one_shot::claude(&args)
+            let code = one_shot::claude(&args);
+            finish_on_exit("claude", "CLAUDE_CONFIG_DIR");
+            code
+        }
+        Some("exec")
+            if args.get(1).map(String::as_str) == Some("--output-format")
+                && args.get(2).map(String::as_str) == Some("acp") =>
+        {
+            if args.iter().any(|arg| arg == "--help") {
+                acp::help()
+            } else {
+                acp::serve(&args)
+            }
         }
         Some("exec") => one_shot::codex(&args),
         // Claude Code is always started with --verbose; Antigravity never is.
@@ -453,16 +494,19 @@ fn new_session_id() -> String {
     format!("fake-{}-{nanos}", std::process::id())
 }
 
-fn leaked_env() -> Vec<String> {
+fn leaked_env(allow_octet_entrypoint: bool) -> Vec<String> {
     let mut names: Vec<String> = std::env::vars()
-        .map(|(name, _)| name)
-        .filter(|name| {
+        .filter(|(name, value)| {
+            if allow_octet_entrypoint && name == "CLAUDE_CODE_ENTRYPOINT" && value == "octet" {
+                return false;
+            }
             name.starts_with("ANTHROPIC_")
                 || name.starts_with("CLAUDE_CODE")
                 || name == "CLAUDECODE"
                 // A secret's value, which only the command it was given to may see.
                 || name.starts_with("OCTET_SECRET_VALUE_")
         })
+        .map(|(name, _)| name)
         .collect();
     names.sort();
     names
@@ -533,6 +577,28 @@ fn octet_home() -> Option<std::path::PathBuf> {
     std::env::var_os("OCTET_HOME").map(std::path::PathBuf::from)
 }
 
+/// Read a cue file from the account's profile folder first, then Octet's home.
+fn cue_file(profile_env: &str, name: &str) -> Option<String> {
+    let read = |folder: std::path::PathBuf| std::fs::read_to_string(folder.join(name)).ok();
+    std::env::var_os(profile_env)
+        .and_then(|profile| read(profile.into()))
+        .or_else(|| octet_home().and_then(read))
+}
+
+/// When a program's input ends: sleep on `fake-never-ends`, or wait the
+/// milliseconds in `fake-saves-on-exit` (default 400) and record `saved`.
+fn finish_on_exit(who: &str, profile_env: &str) {
+    if cue_file(profile_env, "fake-never-ends").is_some() {
+        std::thread::sleep(Duration::from_secs(600));
+        return;
+    }
+    if let Some(text) = cue_file(profile_env, "fake-saves-on-exit") {
+        let ms = text.trim().parse::<u64>().unwrap_or(400);
+        std::thread::sleep(Duration::from_millis(ms));
+        record(json!({ "who": who, "saved": true, "pid": std::process::id() }));
+    }
+}
+
 /// Now, in milliseconds since 1970 (for the record).
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -566,7 +632,11 @@ fn signed_in_now(env: &str) -> i32 {
 /// that ends in a code, and takes the code on its input. `good-code` is
 /// the code that is accepted.
 fn claude_sign_in_waiting() -> i32 {
-    record(json!({ "who": "claude-sign-in", "pid": std::process::id() }));
+    record(json!({
+        "who": "claude-sign-in",
+        "pid": std::process::id(),
+        "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+    }));
     let query = "code=true&client_id=fake&response_type=code&state=fake-state";
     println!("Opening browser to sign in…");
     if let Some(browser) = std::env::var_os("BROWSER").filter(|browser| !browser.is_empty()) {
@@ -645,9 +715,28 @@ fn codex_sign_in_waiting(device: bool) -> i32 {
 
 fn claude_auth(args: &[String]) -> i32 {
     match args.get(1).map(String::as_str) {
+        None => acp::sign_in(),
+        Some("login")
+            if std::env::var_os("OCTET_FAKE_ACP_HOME").is_some()
+                && std::env::var_os("CLAUDE_CONFIG_DIR").is_none() =>
+        {
+            acp::sign_in()
+        }
         Some("login") if waits_for_a_person() => claude_sign_in_waiting(),
-        Some("login") => sign_in("CLAUDE_CONFIG_DIR"),
+        Some("login") => {
+            record(json!({
+                "who": "claude-sign-in",
+                "pid": std::process::id(),
+                "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+            }));
+            sign_in("CLAUDE_CONFIG_DIR")
+        }
         Some("status") => {
+            record(json!({
+                "who": "claude-auth-status",
+                "pid": std::process::id(),
+                "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+            }));
             let ok = signed_in("CLAUDE_CONFIG_DIR");
             let mut status = json!({ "loggedIn": ok });
             if ok {
@@ -1065,7 +1154,8 @@ fn special_reply(
     }
     if prompt.contains("[env]") {
         let profile = std::env::var(profile_env).unwrap_or_else(|_| "(default)".into());
-        return Some(format!("profile={profile} leaked={:?}", leaked_env()));
+        let allow_octet_entrypoint = profile_env == "CLAUDE_CONFIG_DIR";
+        return Some(format!("profile={profile} leaked={:?}", leaked_env(allow_octet_entrypoint)));
     }
     if prompt.contains("[session]") {
         return Some(format!("session={session} resumed={resumed}"));
@@ -1125,6 +1215,9 @@ mod claude {
         let mcp_config = arg_value(args, "--mcp-config")
             .and_then(|file| std::fs::read_to_string(file).ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let settings = arg_value(args, "--settings")
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         // Octet also starts this program just to ask which models there
         // are (without a permission mode, which every session has). Such a
         // start is not part of any conversation and is not written down:
@@ -1134,10 +1227,15 @@ mod claude {
             let started_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as u64);
-            record(
-                json!({ "who": "claude", "args": args, "mcp_config": mcp_config, "started_ms": started_ms,
-                           "disable_autoupdater": std::env::var("DISABLE_AUTOUPDATER").ok() }),
-            );
+            record(json!({
+                "who": "claude",
+                "args": args,
+                "mcp_config": mcp_config,
+                "settings": settings,
+                "started_ms": started_ms,
+                "disable_autoupdater": std::env::var("DISABLE_AUTOUPDATER").ok(),
+                "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+            }));
         }
         let handed = mcp_config.as_ref().and_then(|config| config["mcpServers"].as_object());
         let own: Vec<(String, String, Vec<String>)> = handed
@@ -1191,6 +1289,8 @@ mod claude {
                 _ => {}
             }
         }
+        erase_on_end();
+        finish_on_exit("claude", "CLAUDE_CONFIG_DIR");
         0
     }
 
@@ -1483,19 +1583,42 @@ mod claude {
     /// Asked to stop with `cancel_queued` (advertised in `init` only with a
     /// file `fake-claude-cancel-queued` in Octet's home), it answers that
     /// the file's lines are still queued. `apply_flag_settings` is refused
-    /// with a file `fake-claude-no-flag-settings`. `get_usage` is answered
-    /// as a file `fake-claude-usage` says (the one in the account's profile
-    /// folder first, else Octet's home's): `good` (two windows and one for
-    /// a model), `empty` (nothing available), `silent` (no answer at all);
-    /// otherwise, as by a Claude Code that does not know it, with an error.
-    /// These are written to the record as `claude-control`.
+    /// with a file `fake-claude-no-flag-settings`. `initialize` (`account`)
+    /// and `get_usage` are answered as a file `fake-claude-usage` says (the
+    /// one in the account's profile folder first, else Octet's home's):
+    /// `good` (two windows and one for a model), `signed-out` (`tokenSource:
+    /// "none"`, `rate_limits_available: false`), `expired` (`tokenSource:
+    /// "none"`, `rate_limits_available: true`), `refused` (`subscriptionType`
+    /// in `initialize`, `subscription_type: null` and
+    /// `rate_limits_available: true` in `get_usage`), `revoked`
+    /// (`subscriptionType` with `rate_limits: null`), `revoked-erases` (as
+    /// `revoked`, but when its input ends it erases its sign-in: from then on
+    /// it answers as `signed-out`, see [`erase_on_end`]), `old-signed-out` (no
+    /// `account` key, `rate_limits_available: false`), `empty` (nothing
+    /// available), `silent` (no answer at all); otherwise, as by a Claude
+    /// Code that does not know it, with an error. These are written to the
+    /// record as `claude-control`.
     fn control(message: &Value) -> Option<String> {
         let id = message["request_id"].clone();
         let request = &message["request"];
         let subtype = request["subtype"].as_str().unwrap_or_default();
         if subtype != "initialize" {
-            record(json!({ "who": "claude-control", "request": request, "pid": std::process::id(),
-                           "at_ms": now_ms() }));
+            record(json!({
+                "who": "claude-control",
+                "request": request,
+                "pid": std::process::id(),
+                "at_ms": now_ms(),
+                "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+            }));
+        } else if let Some((_, raw)) = usage_cue_file() {
+            record(json!({
+                "who": "claude-initialize",
+                "usage": raw,
+                "erased": erased(),
+                "pid": std::process::id(),
+                "at_ms": now_ms(),
+                "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+            }));
         }
         let refuse = |error: &str| {
             emit(&json!({ "type": "control_response",
@@ -1515,37 +1638,43 @@ mod claude {
                 }
                 json!({})
             }
-            "get_usage" => {
-                let read = |folder: std::path::PathBuf| {
-                    std::fs::read_to_string(folder.join("fake-claude-usage")).ok()
-                };
-                let said = std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .and_then(|profile| read(profile.into()))
-                    .or_else(|| octet_home().and_then(read))
-                    .unwrap_or_default();
-                match said.trim() {
-                    "good" => json!({ "rate_limits_available": true, "rate_limits": {
-                        "five_hour": { "utilization": 42.0, "resets_at": "2030-01-01T05:00:00Z" },
-                        "seven_day": { "utilization": 7.5, "resets_at": "2030-01-07T00:00:00Z" },
-                        "seven_day_opus": { "utilization": 90.0, "resets_at": "2030-01-07T00:00:00Z",
-                                            "display_name": "Fake Opus" },
-                        "extra_usage": { "spent": 3 },
-                        "seven_day_sonnet": null,
-                        // One model's own weekly allowance, and one that
-                        // says nothing (left out).
-                        "model_scoped": [
-                            { "display_name": "Fable", "utilization": 55.0, "resets_at": "2030-01-08T00:00:00Z" },
-                            { "display_name": "Quiet", "utilization": null, "resets_at": null },
-                        ],
-                    } }),
-                    "empty" => json!({ "rate_limits_available": false }),
-                    "silent" => return None,
-                    _ => {
-                        refuse("Unknown control request subtype: get_usage");
-                        return None;
-                    }
+            "get_usage" => match usage_cue().as_str() {
+                "good" => json!({ "subscription_type": "max", "rate_limits_available": true, "rate_limits": {
+                    "five_hour": { "utilization": 42.0, "resets_at": "2030-01-01T05:00:00Z" },
+                    "seven_day": { "utilization": 7.5, "resets_at": "2030-01-07T00:00:00Z" },
+                    "seven_day_opus": { "utilization": 90.0, "resets_at": "2030-01-07T00:00:00Z",
+                                        "display_name": "Fake Opus" },
+                    "extra_usage": { "spent": 3 },
+                    "seven_day_sonnet": null,
+                    // One model's own weekly allowance, and one that
+                    // says nothing (left out).
+                    "model_scoped": [
+                        { "display_name": "Fable", "utilization": 55.0, "resets_at": "2030-01-08T00:00:00Z" },
+                        { "display_name": "Quiet", "utilization": null, "resets_at": null },
+                    ],
+                } }),
+                "signed-out" | "old-signed-out" => json!({
+                    "subscription_type": null,
+                    "rate_limits_available": false,
+                    "rate_limits": null,
+                }),
+                "expired" | "refused" => json!({
+                    "subscription_type": null,
+                    "rate_limits_available": true,
+                    "rate_limits": null,
+                }),
+                "revoked" => json!({
+                    "subscription_type": "max",
+                    "rate_limits_available": true,
+                    "rate_limits": null,
+                }),
+                "empty" => json!({ "rate_limits_available": false }),
+                "silent" => return None,
+                _ => {
+                    refuse("Unknown control request subtype: get_usage");
+                    return None;
                 }
-            }
+            },
             "interrupt" if request["cancel_queued"] == true && cue("fake-claude-cancel-queued") => {
                 let queued = octet_home()
                     .and_then(|home| std::fs::read_to_string(home.join("fake-claude-cancel-queued")).ok())
@@ -1561,15 +1690,82 @@ mod claude {
         effort
     }
 
-    /// The models, as `initialize` lists them.
+    /// The cue in `fake-claude-usage` (the account's `CLAUDE_CONFIG_DIR`
+    /// first, then Octet's home), trimmed, as it is answered: a
+    /// `revoked-erases` whose sign-in was erased answers as `signed-out`,
+    /// one not yet erased as `revoked`.
+    fn usage_cue() -> String {
+        match usage_cue_file() {
+            Some((_, raw)) if raw == "revoked-erases" => {
+                if erased() { "signed-out" } else { "revoked" }.to_string()
+            }
+            Some((_, raw)) => raw,
+            None => String::new(),
+        }
+    }
+
+    /// The `fake-claude-usage` file that counts (the account's
+    /// `CLAUDE_CONFIG_DIR` first, then Octet's home) and its cue, trimmed.
+    fn usage_cue_file() -> Option<(std::path::PathBuf, String)> {
+        let read = |folder: std::path::PathBuf| {
+            let file = folder.join("fake-claude-usage");
+            std::fs::read_to_string(&file).ok().map(|text| (file, text.trim().to_string()))
+        };
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .and_then(|profile| read(profile.into()))
+            .or_else(|| octet_home().and_then(read))
+    }
+
+    /// When the cue file was last written, as a number (to tell a newly
+    /// written cue from the one an erase was made under).
+    fn written(file: &std::path::Path) -> Option<String> {
+        let modified = std::fs::metadata(file).ok()?.modified().ok()?;
+        Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string())
+    }
+
+    /// Whether a `revoked-erases` start has erased the sign-in since the
+    /// cue file was last written: `fake-claude-erased`, beside the cue file,
+    /// holds when the cue file had been written at the erase.
+    fn erased() -> bool {
+        let Some((file, raw)) = usage_cue_file() else { return false };
+        let marker = file.with_file_name("fake-claude-erased");
+        raw == "revoked-erases"
+            && std::fs::read_to_string(marker)
+                .ok()
+                .is_some_and(|at| Some(at.trim().to_string()) == written(&file))
+    }
+
+    /// A `revoked-erases` start whose input ended erases its sign-in (as
+    /// Claude Code does after a refused renewal): `fake-claude-erased` is
+    /// written beside the cue file, until a test writes the cue again.
+    fn erase_on_end() {
+        let Some((file, raw)) = usage_cue_file() else { return };
+        if raw != "revoked-erases" {
+            return;
+        }
+        if let Some(at) = written(&file) {
+            let _ = std::fs::write(file.with_file_name("fake-claude-erased"), at);
+        }
+    }
+
+    /// The models (and `account`), as `initialize` lists them.
     fn models() -> Value {
-        json!({ "models": [
+        let mut response = json!({ "models": [
             { "value": "default", "displayName": "Default (recommended)", "description": "Fake Opus",
               "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
             { "value": "sonnet", "displayName": "Sonnet", "description": "Fake Sonnet",
               "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
             { "value": "haiku", "displayName": "Haiku", "description": "Fake Haiku", "supportsEffort": false }
-        ]})
+        ]});
+        let account = match usage_cue().as_str() {
+            "signed-out" | "expired" => Some(json!({ "tokenSource": "none", "apiProvider": "firstParty" })),
+            "old-signed-out" => None,
+            _ => Some(json!({ "subscriptionType": "Claude Max", "apiProvider": "firstParty" })),
+        };
+        if let Some(account) = account {
+            response["account"] = account;
+        }
+        response
     }
 
     fn delta(text: &str) {
@@ -1617,12 +1813,34 @@ mod claude {
     }
 
     fn say(text: &str) {
+        say_with_usage(text, 1200, 40, 200000);
+    }
+
+    fn say_with_usage(text: &str, input_tokens: u64, output_tokens: u64, context_window: u64) {
         let middle = text.len() / 2;
         let split = (0..=middle).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
         delta(&text[..split]);
         delta(&text[split..]);
-        assistant(json!([{ "type": "text", "text": text }]));
-        result(false, text);
+        let mut line = json!({ "type": "assistant", "parent_tool_use_id": null,
+                      "message": { "role": "assistant", "content": [{ "type": "text", "text": text }],
+                                   "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens,
+                                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 } } });
+        if let Some(uuid) = memory::answer(&text_of(&line["message"]["content"])) {
+            line["uuid"] = json!(uuid);
+        }
+        emit(&line);
+        emit(&json!({ "type": "result", "subtype": "success",
+                      "is_error": false, "result": text, "queued_turn_count": 0, "total_cost_usd": 0.001,
+                      "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens },
+                      "modelUsage": { "fake": { "contextWindow": context_window } } }));
+    }
+
+    /// `[usage:<used>/<window>]`: answer with custom context usage numbers.
+    fn usage_directive(prompt: &str) -> Option<(u64, u64)> {
+        let rest = prompt.split_once("[usage:")?.1;
+        let body = rest.split_once(']')?.0;
+        let (used, window) = body.split_once('/')?;
+        Some((used.trim().parse().ok()?, window.trim().parse().ok()?))
     }
 
     /// Runs one turn. Returns an exit code when the process should end.
@@ -1666,6 +1884,8 @@ mod claude {
             emit(&json!({ "type": "system", "subtype": "compact_boundary", "session_id": session,
                           "compact_metadata": { "trigger": "auto", "pre_tokens": 150000, "post_tokens": 12000 } }));
             result(false, text);
+        } else if let Some((used, window)) = usage_directive(prompt) {
+            say_with_usage(&format!("You said: {prompt}"), used, 0, window);
         } else if prompt.contains("[refusal]") {
             emit(&json!({ "type": "system", "subtype": "model_refusal_fallback", "scope": "local",
                           "original_model": "claude-fake-opus", "fallback_model": "claude-fake-sonnet" }));
@@ -2277,6 +2497,7 @@ mod codex {
                 _ => {}
             }
         }
+        finish_on_exit("codex", "CODEX_HOME");
         0
     }
 
@@ -2622,6 +2843,88 @@ mod agy {
         2
     }
 
+    /// `agy usage --help`: prints `--json` unless `fake-agy-no-usage-cmd` or
+    /// `fake-agy-no-settings` is present in Octet's home.
+    pub fn usage_help() -> i32 {
+        if status_cue("fake-agy-no-usage-cmd") || status_cue("fake-agy-no-settings") {
+            eprintln!("Error: unexpected argument \"usage\".");
+            return 2;
+        }
+        record(json!({ "who": "agy-usage-help", "pid": std::process::id(), "at_ms": now_ms() }));
+        println!("Usage: agy usage [OPTIONS]");
+        println!("  --json  Output usage as JSON");
+        0
+    }
+
+    /// `agy usage --json` (agy 1.5.22+): records `{"agy_usage": true}` and
+    /// responds according to cue file `fake-agy-usage` in Octet's home:
+    /// missing / `good`, `signed-out`, `old`, or `fail`.
+    pub fn usage(args: &[String]) -> i32 {
+        record(json!({
+            "who": "agy-usage",
+            "agy_usage": true,
+            "pid": std::process::id(),
+            "at_ms": now_ms(),
+            "args": args,
+        }));
+        let how = octet_home()
+            .and_then(|home| std::fs::read_to_string(home.join("fake-agy-usage")).ok())
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        match how.as_str() {
+            "signed-out" => {
+                eprintln!("Error: Please sign in to view account usage.");
+                1
+            }
+            "old" => {
+                eprintln!("Error: unexpected argument \"usage\".");
+                1
+            }
+            "fail" => {
+                eprintln!("Error: network error");
+                1
+            }
+            _ => {
+                let now = now_ms() / 1000;
+                let bucket = |id: &str, name: &str, window: &str, left: f64, after: u64| {
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "window": window,
+                        "remaining_fraction": left,
+                        "reset_time": if after == 0 { rfc3339(0) } else { rfc3339(now + after) },
+                    })
+                };
+                let payload = json!({
+                    "status": "SUCCESS",
+                    "command": {
+                        "name": "usage",
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Gemini Models",
+                                    "buckets": [
+                                        bucket("gemini-5h", "Five Hour Limit Remaining", "5h", 0.75, 3 * 3600),
+                                        bucket("gemini-weekly", "Weekly Limit Remaining", "weekly", 0.9, 5 * 86_400),
+                                    ]
+                                },
+                                {
+                                    "name": "Claude and GPT models",
+                                    "buckets": [
+                                        bucket("3p-5h", "Five Hour Limit Remaining", "5h", 1.0, 0),
+                                        bucket("3p-weekly", "Weekly Limit Remaining", "weekly", 0.5, 3 * 86_400),
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                });
+                println!("{payload}");
+                0
+            }
+        }
+    }
+
     /// `agy --help`: its general help, as 1.5.17 prints it (shortened), with
     /// `--settings` ("for this session only, never saved") among its flags;
     /// under the cue `fake-agy-no-settings`, as an older `agy` without it.
@@ -2712,7 +3015,15 @@ mod agy {
         };
         let mut runs = 0u32;
         loop {
-            let status = status_text(&cwd, runs > 0);
+            let status = if how == "empty-first" && runs == 0 {
+                json!({
+                    "agent_state": "initializing",
+                    "email": sign_in_email(),
+                    "quota": {}
+                })
+            } else {
+                status_text(&cwd, runs > 0)
+            };
             let mut shell = if cfg!(windows) {
                 let mut shell = Command::new("cmd");
                 shell.arg("/c").arg(&command);

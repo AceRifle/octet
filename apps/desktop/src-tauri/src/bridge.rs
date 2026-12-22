@@ -49,6 +49,21 @@ impl octet_window::Local for Bridge {
         Box::pin(async move { self.client().await?.request(request).await.map_err(|err| format!("{err:#}")) })
     }
 
+    fn request_with_id(
+        &self,
+        request: Request,
+        request_id: Option<String>,
+    ) -> octet_window::Later<'_, Response> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let result = match request_id.filter(|id| !id.is_empty() && client.can("request_ids")) {
+                Some(id) => client.request_as(&id, request).await,
+                None => client.request(request).await,
+            };
+            result.map_err(|err| format!("{err:#}"))
+        })
+    }
+
     fn capabilities(&self) -> octet_window::Later<'_, Vec<String>> {
         Box::pin(async move { Ok(self.client().await?.capabilities().to_vec()) })
     }

@@ -5,19 +5,23 @@ import { useEffect, useRef, useState } from "react";
 
 import { uploadPercent, type Pending } from "../lib/attachments";
 import { backend } from "../lib/bridge";
+import { routeDroppedPaths } from "../lib/extradirs";
 import { fileElsewhere, readsCopy } from "../lib/machines";
 import { atTheComputer } from "../lib/phone";
 import { pictureCaption, stepPicture } from "../lib/pictures";
 import { menuOpen } from "../lib/showmenu";
 import {
+  addThreadExtraDirs,
   attachData,
   attachKey,
   attachPaths,
+  canExtraDirs,
   getState,
   loadImage,
   openAttached,
   removeAttachment,
   takesFilesIn,
+  toast,
   useStore,
 } from "../lib/store";
 import type { Attachment } from "../lib/types";
@@ -417,7 +421,27 @@ export function DropZone() {
           },
           dropped: (paths) => {
             fromProgram = true;
-            if (takesFiles()) attachPaths(attachKey(), paths);
+            if (!takesFiles()) return;
+            const current = getState();
+            const activeId = current.selected;
+            const activeThread = activeId !== null ? current.threads[activeId] : undefined;
+            const remote = activeId !== null && (current.home[activeId] ?? null) !== null;
+            const readOnlyOrArchived =
+              activeThread === undefined ||
+              activeThread.meta.archived ||
+              activeThread.meta.read_only ||
+              activeThread.meta.parent !== null ||
+              activeThread.meta.no_project === true;
+            void routeDroppedPaths(paths, {
+              classifyPaths: api.classifyPaths,
+              attachFiles: (files) => attachPaths(attachKey(), files),
+              activeThreadId: activeId,
+              remote,
+              canExtraDirs: activeId !== null && canExtraDirs(current, activeId),
+              readOnlyOrArchived,
+              linkDirs: (threadId, dirs) => addThreadExtraDirs(threadId, dirs),
+              toast: (message) => toast("info", message),
+            });
           },
         }),
       )
@@ -445,7 +469,7 @@ export function DropZone() {
     <div className="drop-overlay" role="status">
       <div className="drop-overlay-box">
         <Icon name="clip" size={22} />
-        Drop to attach
+        Drop files to attach, or folders to add as extra context
       </div>
     </div>
   );

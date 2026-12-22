@@ -93,9 +93,40 @@ fn lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-/// The words of a query, in lower case.
+/// The words (and quoted exact phrases) of a query, in lower case.
 pub fn words_of(query: &str) -> Vec<Vec<char>> {
-    query.split_whitespace().map(|word| word.chars().map(lower).collect()).collect()
+    let mut out = Vec::new();
+    let mut buf: Vec<char> = Vec::new();
+    let mut in_quote = false;
+    let mut pending_space = false;
+
+    for ch in query.chars() {
+        if ch == '"' {
+            if !buf.is_empty() {
+                out.push(std::mem::take(&mut buf));
+            }
+            in_quote = !in_quote;
+            pending_space = false;
+        } else if ch.is_whitespace() {
+            if in_quote {
+                if !buf.is_empty() {
+                    pending_space = true;
+                }
+            } else if !buf.is_empty() {
+                out.push(std::mem::take(&mut buf));
+            }
+        } else {
+            if in_quote && pending_space {
+                buf.push(' ');
+                pending_space = false;
+            }
+            buf.push(lower(ch));
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
 }
 
 /// A thread to look through.
@@ -159,4 +190,49 @@ pub fn look(mut shelves: Vec<Shelf>, words: &[Vec<char>]) -> Vec<SearchHit> {
     }
     hits.truncate(HITS_IN_ALL);
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(s: &str) -> Vec<char> {
+        s.chars().collect()
+    }
+
+    #[test]
+    fn words_of_splits_unquoted_and_keeps_quoted_phrases() {
+        assert_eq!(words_of("hello   world"), vec![token("hello"), token("world")]);
+        assert_eq!(words_of("\"foo   bar\""), vec![token("foo bar")]);
+        assert_eq!(words_of("\"Exact Phrase\" extra"), vec![token("exact phrase"), token("extra")]);
+        assert_eq!(
+            words_of("before \"two words\" after"),
+            vec![token("before"), token("two words"), token("after")]
+        );
+    }
+
+    #[test]
+    fn words_of_ignores_empty_quotes_and_handles_unclosed_quote() {
+        assert_eq!(words_of("\"\"   \"   \"  word"), vec![token("word")]);
+        assert_eq!(words_of("lead \"trailing   phrase"), vec![token("lead"), token("trailing phrase")]);
+        assert_eq!(words_of("\"\""), Vec::<Vec<char>>::new());
+    }
+
+    #[test]
+    fn exact_phrase_matches_contiguous_words_only() {
+        let words = words_of("\"foo bar\"");
+        assert!(Flat::new("say foo bar now").first_of_all(&words).is_some());
+        assert!(Flat::new("say foo   bar\nnow").first_of_all(&words).is_some());
+        assert!(Flat::new("say FOO Bar now").first_of_all(&words).is_some());
+        assert!(Flat::new("say bar foo now").first_of_all(&words).is_none());
+        assert!(Flat::new("say foo baz bar now").first_of_all(&words).is_none());
+    }
+
+    #[test]
+    fn mixed_exact_phrase_and_unquoted_words_require_both() {
+        let words = words_of("\"exact phrase\" extra");
+        assert!(Flat::new("an extra note with an exact phrase here").first_of_all(&words).is_some());
+        assert!(Flat::new("only an exact phrase here").first_of_all(&words).is_none());
+        assert!(Flat::new("extra phrase exact").first_of_all(&words).is_none());
+    }
 }

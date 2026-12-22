@@ -7,7 +7,7 @@
 import { clockWords, type RowMark } from "./carryon";
 import type { ThreadRowData } from "./library";
 import { INPUT_MARK } from "./questions";
-import type { ThreadSnapshot, Waiting } from "./types";
+import type { StopReason, ThreadSnapshot, Waiting } from "./types";
 
 // ───────────────────────── a project's mark ─────────────────────────
 
@@ -60,7 +60,12 @@ export interface CardState {
  * since its last change is shown instead. `waiting`: the wait that is shown
  * (`waitingShown`), whose time is said as `rowWords` says it.
  */
-export function cardState(mark: RowMark, waiting: Pick<Waiting, "until"> | null, now = Date.now()): CardState | null {
+export function cardState(
+  mark: RowMark,
+  waiting: Pick<Waiting, "until"> | null,
+  now = Date.now(),
+  lastStop?: StopReason | null,
+): CardState | null {
   switch (mark) {
     case "running":
       return { mark, words: "Working" };
@@ -77,7 +82,7 @@ export function cardState(mark: RowMark, waiting: Pick<Waiting, "until"> | null,
     case "failed":
       return { mark, words: "Failed" };
     case "unread":
-      return { mark, words: "Done" };
+      return { mark, words: lastStop === "interrupted" ? "Stopped" : "Done" };
     default:
       return null;
   }
@@ -128,7 +133,7 @@ export function latestFirst(threads: Readonly<Record<string, ThreadSnapshot>>): 
   const changed = (thread: ThreadSnapshot) => Date.parse(thread.meta.updated_at) || 0;
   const pinned = (thread: ThreadSnapshot) => thread.meta.pinned === true;
   return Object.values(threads)
-    .filter((thread) => thread.meta.parent === null)
+    .filter((thread) => thread.meta.parent === null && (thread.meta.side_of ?? null) === null)
     .sort((a, b) => Number(pinned(b)) - Number(pinned(a)) || changed(b) - changed(a) || a.meta.id.localeCompare(b.meta.id))
     .map((thread) => ({ thread, depth: 0 }));
 }

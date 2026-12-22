@@ -135,9 +135,11 @@ pub fn mark(paths: &Paths, thread: &str, role: &str) -> Result<Mark> {
     }
 }
 
-/// The marks of a thread, with their files.
+/// The marks of a thread, with their files. When `only_runner` is true, only
+/// marks whose filename starts with `runner-` are included (ignoring
+/// `terminal-*.json` marks).
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn marks(paths: &Paths, thread: &str) -> Vec<(PathBuf, Marked)> {
+fn marks(paths: &Paths, thread: &str, only_runner: bool) -> Vec<(PathBuf, Marked)> {
     let Ok(entries) = std::fs::read_dir(programs_dir(paths, thread)) else {
         return Vec::new();
     };
@@ -145,6 +147,14 @@ fn marks(paths: &Paths, thread: &str) -> Vec<(PathBuf, Marked)> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if only_runner
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("runner-"))
+        {
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -190,9 +200,19 @@ fn own_names() -> HashSet<String> {
     names
 }
 
+/// Whether a thread's AI runner (or any process it started) is currently
+/// holding a listening TCP socket. Only reads `runner-*.json` marks (not
+/// `terminal-*.json` marks, since terminals live independently of the runner).
+pub fn has_runner_servers(paths: &Paths, thread: &str) -> bool {
+    let found = look(paths, thread, true);
+    let own = own_names();
+    let me = std::process::id();
+    found.into_iter().any(|(_, pid, name, _)| pid != me && !own.contains(&name))
+}
+
 /// The servers a thread's own programs are running now, by port.
 pub fn servers(paths: &Paths, thread: &str) -> Vec<LocalServer> {
-    let found = look(paths, thread);
+    let found = look(paths, thread, false);
     let own = own_names();
     let me = std::process::id();
     let mut by_port: BTreeMap<u16, LocalServer> = BTreeMap::new();
@@ -237,9 +257,9 @@ fn belongs(
 }
 
 #[cfg(windows)]
-fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
+fn look(paths: &Paths, thread: &str, only_runner: bool) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
     let mut members = HashSet::new();
-    for (file, marked) in marks(paths, thread) {
+    for (file, marked) in marks(paths, thread, only_runner) {
         let Some(name) = marked.job.as_deref() else { continue };
         match windows::job_members(name) {
             Some(pids) => members.extend(pids),
@@ -272,8 +292,8 @@ fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<U
 }
 
 #[cfg(target_os = "linux")]
-fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
-    let marks = marks(paths, thread);
+fn look(paths: &Paths, thread: &str, only_runner: bool) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
+    let marks = marks(paths, thread, only_runner);
     if marks.is_empty() {
         return Vec::new();
     }
@@ -341,8 +361,8 @@ fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<U
 }
 
 #[cfg(target_os = "macos")]
-fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
-    let marks = marks(paths, thread);
+fn look(paths: &Paths, thread: &str, only_runner: bool) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
+    let marks = marks(paths, thread, only_runner);
     if marks.is_empty() {
         return Vec::new();
     }
@@ -398,7 +418,7 @@ fn look(paths: &Paths, thread: &str) -> Vec<(u16, u32, String, Option<DateTime<U
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn look(_paths: &Paths, _thread: &str) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
+fn look(_paths: &Paths, _thread: &str, _only_runner: bool) -> Vec<(u16, u32, String, Option<DateTime<Utc>>)> {
     Vec::new()
 }
 
@@ -969,6 +989,61 @@ mod tests {
         let home = std::env::temp_dir().join(format!("octet-programs-{}", uuid::Uuid::new_v4().simple()));
         let paths = Paths::at(&home);
         assert!(servers(&paths, "nobody").is_empty());
+        assert!(!has_runner_servers(&paths, "nobody"));
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn has_runner_servers_distinguishes_runner_and_terminal_marks() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let home = std::env::temp_dir().join(format!("octet-programs-b1-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths::at(&home);
+        let _mark = mark(&paths, "t-runner", "runner").unwrap();
+
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,0);$l.Start();Write-Output READY;[Console]::In.ReadLine()|Out-Null;$l.Stop()",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn powershell listener");
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        // Copy the runner mark to a second thread as a terminal mark (same job/pid, different prefix).
+        let runner_dir = programs_dir(&paths, "t-runner");
+        let runner_mark = std::fs::read_dir(&runner_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .expect("runner mark file");
+        let term_dir = programs_dir(&paths, "t-term");
+        std::fs::create_dir_all(&term_dir).unwrap();
+        std::fs::copy(&runner_mark, term_dir.join(format!("terminal-1-{}.json", std::process::id())))
+            .unwrap();
+
+        let runner_has = has_runner_servers(&paths, "t-runner");
+        let term_servers = servers(&paths, "t-term");
+        let term_has_runner = has_runner_servers(&paths, "t-term");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert!(runner_has, "runner mark with listening child should keep runner alive");
+        assert!(!term_servers.is_empty(), "terminal mark should still be visible to servers()");
+        assert!(!term_has_runner, "terminal mark alone must not count as a runner server");
     }
 }

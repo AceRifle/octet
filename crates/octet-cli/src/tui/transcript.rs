@@ -364,6 +364,23 @@ impl Transcript {
                 }
                 self.note_worker();
             }
+            EventKind::HelperSilent { title, silent_secs, started, .. } => {
+                self.flush_streaming();
+                let name = if title.trim().is_empty() { "sub-agent" } else { title.trim() };
+                let text = if !*started {
+                    format!("Helper \"{name}\" never started.")
+                } else {
+                    let mins = (*silent_secs + 30) / 60;
+                    if mins >= 2 {
+                        format!("Helper \"{name}\" hasn't answered for {mins} minutes.")
+                    } else if mins == 1 {
+                        format!("Helper \"{name}\" hasn't answered for 1 minute.")
+                    } else {
+                        format!("Helper \"{name}\" hasn't answered for {silent_secs} seconds.")
+                    }
+                };
+                self.push(Item::Info { text });
+            }
             EventKind::Rewound { to_seq, .. } => self.rewind(*to_seq),
             EventKind::RateLimit { .. }
             | EventKind::UsageWindows { .. }

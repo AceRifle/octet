@@ -16,6 +16,7 @@ pub mod proto;
 pub mod search;
 pub mod session_cut;
 pub mod shared;
+pub mod text;
 
 /// Version of this build, used for update checks and engine/runner handover.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

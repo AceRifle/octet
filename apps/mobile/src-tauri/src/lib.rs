@@ -71,8 +71,13 @@ type Linked<'a> = State<'a, Started<Program>>;
 /// engine: without a machine (or with the phone's own id) the answer is
 /// "This device runs no threads itself."
 #[tauri::command]
-async fn request(connect: Linked<'_>, req: Request, machine: Option<String>) -> Result<Response, String> {
-    connect.get().await?.connect.request(req, machine).await
+async fn request(
+    connect: Linked<'_>,
+    req: Request,
+    machine: Option<String>,
+    request_id: Option<String>,
+) -> Result<Response, String> {
+    connect.get().await?.connect.request_with_id(req, machine, request_id).await
 }
 
 /// What a machine's engine can do, by name.

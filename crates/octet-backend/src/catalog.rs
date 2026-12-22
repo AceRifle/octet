@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::provider::{api_provider, provider, API_PROVIDERS, PROVIDERS};
-use crate::{acp, antigravity, api, claude, codex, ApiAccess};
+use crate::{acp, antigravity, api, claude, codex, pi, ApiAccess};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -41,6 +41,7 @@ pub async fn discover(
         "codex" => tokio::time::timeout(DISCOVERY_TIMEOUT, codex_models(profile_dir)).await,
         // One login for the whole computer: there is no profile to point at.
         "antigravity" => tokio::time::timeout(DISCOVERY_TIMEOUT, antigravity::models()).await,
+        "pi" => tokio::time::timeout(DISCOVERY_TIMEOUT, pi::models()).await,
         other => match provider(other).filter(|spec| spec.is_acp()) {
             Some(spec) => tokio::time::timeout(DISCOVERY_TIMEOUT, acp::models(spec, profile_dir)).await,
             None => bail!("unknown provider `{other}`"),
@@ -120,6 +121,7 @@ pub fn fallback(provider_id: &str) -> ProviderCatalog {
             ]
         }
         "antigravity" => vec![antigravity::default_model()],
+        "pi" => vec![pi::default_model()],
         other => match provider(other).filter(|spec| spec.is_acp()) {
             Some(spec) => vec![acp::default_model(spec)],
             None => api_provider(other).map(api::models::fallback).unwrap_or_default(),
@@ -138,14 +140,13 @@ fn display_name(provider_id: &str) -> String {
 }
 
 async fn claude_models(profile_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
-    let mut cmd = claude::probe_command(profile_dir)?;
-    let mut child = cmd.spawn().context("could not start Claude Code")?;
-    let pid = child.id();
-    let ender = crate::process::EndsTree::new(pid);
+    let (mut cmd, probe_dir) = claude::probe_command(profile_dir)?;
+    let mut run =
+        crate::process::ShortRun::new(cmd.spawn().context("could not start Claude Code")?).holding(probe_dir);
     let outcome = async {
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let _stderr = child.stderr.take().map(crate::collect_stderr);
+        let mut stdin = run.child().stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
+        let stdout = run.child().stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+        let _stderr = run.child().stderr.take().map(crate::collect_stderr);
 
         let request = json!({ "type": "control_request", "request_id": "octet-init", "request": { "subtype": "initialize" } });
         stdin.write_all(format!("{request}\n").as_bytes()).await?;
@@ -165,8 +166,7 @@ async fn claude_models(profile_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
         Ok(parse_claude_models(&models))
     }
     .await;
-    crate::process::kill_tree(pid, &mut child).await;
-    ender.ended();
+    run.end().await;
     outcome
 }
 
@@ -424,8 +424,7 @@ fn parse_claude_models(models: &Value) -> Vec<ModelInfo> {
 }
 
 async fn codex_models(profile_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
-    let _in_use = crate::codex_store::in_use(profile_dir).await;
-    let mut server = codex::start_server(profile_dir, None, &[], &[], &[]).await?;
+    let (run, rpc) = codex::start_short_server(profile_dir).await?;
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     let outcome = async {
@@ -434,7 +433,7 @@ async fn codex_models(profile_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let page = server.rpc.request("model/list", params).await?;
+            let page = rpc.request("model/list", params).await?;
             all.extend(parse_codex_models(&page["data"]));
             cursor = page["nextCursor"].as_str().map(str::to_string);
             if cursor.is_none() {
@@ -444,8 +443,8 @@ async fn codex_models(profile_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
         anyhow::Ok(())
     }
     .await;
-    server.rpc.close().await;
-    let _ = server.child.kill().await;
+    rpc.close().await;
+    run.end().await;
     outcome?;
     Ok(all)
 }
@@ -782,16 +781,39 @@ mod tests {
     #[test]
     fn providers_keep_a_familiar_order() {
         let order = |id: &str| provider_order(id);
-        let ids = ["claude", "codex", "antigravity", "cursor", "opencode", "copilot", "kimi", "grok"];
+        let ids = [
+            "claude",
+            "codex",
+            "antigravity",
+            "cursor",
+            "opencode",
+            "copilot",
+            "kimi",
+            "grok",
+            "kiro",
+            "cline",
+            "kilo",
+            "hermes",
+            "droid",
+            "vibe",
+            "pi",
+        ];
         for pair in ids.windows(2) {
             assert!(order(pair[0]) < order(pair[1]), "{pair:?}");
         }
-        assert!(order("grok") < order("anthropic-api"));
+        assert!(order("pi") < order("anthropic-api"));
         assert_eq!(order("nobody"), usize::MAX);
         // Until the program has been asked, an ACP program offers "Default".
         let models = fallback("cursor").models;
         assert_eq!((models.len(), models[0].id.as_str(), models[0].name.as_str()), (1, "default", "Default"));
         assert!(models[0].is_default);
         assert_eq!(fallback("cursor").name, "Cursor");
+        let pi_models = fallback("pi").models;
+        assert_eq!(
+            (pi_models.len(), pi_models[0].id.as_str(), pi_models[0].name.as_str()),
+            (1, "default", "Default")
+        );
+        assert!(pi_models[0].is_default);
+        assert_eq!(fallback("pi").name, "Pi");
     }
 }

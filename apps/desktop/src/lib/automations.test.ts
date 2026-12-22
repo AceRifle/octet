@@ -5,6 +5,7 @@ import {
   automationOf,
   automationProblem,
   automationsOf,
+  fromDateTimeLocal,
   NEW_SCHEDULE,
   nextRunWords,
   runTitle,
@@ -13,6 +14,7 @@ import {
   scheduleProblem,
   scheduleWords,
   tidyDays,
+  toDateTimeLocal,
   toggleDay,
   toLookAt,
   toLookAtWords,
@@ -43,6 +45,11 @@ describe("a schedule in words", () => {
   it("keeps each day once, in the order of the week, and drops what is not a day", () => {
     expect(tidyDays([5, 1, 5, 0, 8, 3])).toEqual([1, 3, 5]);
     expect(tidyDays(undefined)).toEqual([]);
+  });
+
+  it("formats a one-time schedule in local time", () => {
+    const at = new Date(2026, 11, 16, 9, 0, 0).toISOString();
+    expect(scheduleWords({ kind: "once", at })).toBe("Once · 16 Dec 09:00");
   });
 });
 
@@ -154,6 +161,17 @@ describe("the schedule form", () => {
     expect(scheduleProblem({ ...daily("09:00"), amount: "" })).toBeNull();
     expect(scheduleProblem({ ...every("30", "minutes"), time: "" })).toBeNull();
   });
+
+  it("round-trips a Once schedule via datetime-local", () => {
+    const local = "2026-12-16T09:05";
+    const iso = fromDateTimeLocal(local);
+    expect(iso).not.toBeNull();
+    expect(toDateTimeLocal(iso!)).toBe(local);
+    const once: Schedule = { kind: "once", at: iso! };
+    expect(scheduleOf(scheduleForm(once))).toEqual(once);
+    expect(scheduleProblem({ ...NEW_SCHEDULE, kind: "once", at: "" })).toMatch(/date and time/i);
+    expect(scheduleProblem({ ...NEW_SCHEDULE, kind: "once", at: local })).toBeNull();
+  });
 });
 
 describe("the automation editor", () => {
@@ -166,6 +184,8 @@ describe("the automation editor", () => {
     permission: "ask",
     isolation: "auto",
     schedule: { ...NEW_SCHEDULE, kind: "daily", time: "09:00", days: [1, 2, 3, 4, 5] },
+    reuseThread: false,
+    effort: "",
   };
 
   it("says what is missing, one thing at a time", () => {
@@ -189,6 +209,36 @@ describe("the automation editor", () => {
       permission: "ask",
       isolation: "auto",
       schedule: { kind: "daily", hour: 9, minute: 0, days: [1, 2, 3, 4, 5] },
+      reuse_thread: false,
+      thread_id: null,
+      effort: null,
+    });
+  });
+
+  it("serializes reuse_thread, thread_id and effort", () => {
+    const original: Automation = {
+      id: "au9",
+      name: "Reuse",
+      prompt: "go",
+      project_dir: "C:\\p",
+      schedule: { kind: "every", minutes: 30 },
+      enabled: true,
+      reuse_thread: true,
+      thread_id: "t-reuse",
+      effort: "high",
+    };
+    const form = automationForm(original, { project: null, target: null, profile: null });
+    expect(form.reuseThread).toBe(true);
+    expect(form.effort).toBe("high");
+    expect(automationOf(form, original)).toMatchObject({
+      reuse_thread: true,
+      thread_id: "t-reuse",
+      effort: "high",
+    });
+    expect(automationOf({ ...form, reuseThread: false, effort: " " }, original)).toMatchObject({
+      reuse_thread: false,
+      thread_id: null,
+      effort: null,
     });
   });
 
@@ -252,15 +302,19 @@ describe("what the engine sent", () => {
     const list = automationsOf([
       { id: "a", name: "One", prompt: "p", project_dir: "C:\\p", schedule: { kind: "every", minutes: 30 } },
       { id: "b", name: "Two", prompt: "p", project_dir: "C:\\p", schedule: { kind: "daily", hour: 9, minute: 0 }, enabled: false },
+      { id: "o", name: "Once", prompt: "p", project_dir: "C:\\p", schedule: { kind: "once", at: "2026-12-16T09:00:00Z" }, reuse_thread: true, effort: "high" },
       { id: "c", name: "Later kind", schedule: { kind: "monthly", day: 1 } },
       { name: "No id", schedule: { kind: "every", minutes: 30 } },
       "nonsense",
       null,
     ]);
-    expect(list.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect(list.map((entry) => entry.id)).toEqual(["a", "b", "o"]);
     expect(list[0]!.enabled).toBe(true);
     expect(list[1]!.enabled).toBe(false);
     expect(list[1]!.schedule).toEqual({ kind: "daily", hour: 9, minute: 0, days: [] });
+    expect(list[2]!.schedule).toEqual({ kind: "once", at: "2026-12-16T09:00:00Z" });
+    expect(list[2]!.reuse_thread).toBe(true);
+    expect(list[2]!.effort).toBe("high");
   });
 
   it("reads anything else as no automations", () => {

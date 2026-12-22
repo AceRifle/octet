@@ -53,6 +53,21 @@ fn asked(h: &Harness, who: &str) -> Vec<Seen> {
         .collect()
 }
 
+/// The starts of Claude Code that were asked `initialize` while the cue
+/// `fake-claude-usage` said `cue` (the stand-in writes them down as
+/// `claude-initialize`), with whether its sign-in was already erased.
+fn starts(h: &Harness, cue: &str) -> Vec<(Seen, bool)> {
+    h.fake_record()
+        .into_iter()
+        .filter(|entry| entry["who"] == "claude-initialize" && entry["usage"] == cue)
+        .map(|entry| {
+            let pid = entry["pid"].as_u64().expect("the record says the process number") as u32;
+            let at = entry["at_ms"].as_u64().expect("the record says when");
+            (Seen::new(pid, UNIX_EPOCH + Duration::from_millis(at)), entry["erased"] == true)
+        })
+        .collect()
+}
+
 /// None of these stand-ins runs any more (it may take the system a moment).
 async fn none_left(seen: &[Seen]) {
     assert!(!seen.is_empty(), "nothing was asked");
@@ -372,5 +387,149 @@ async fn openrouter_and_moonshot_api_keys_report_spend_without_a_thread() {
 
     assert!(h.client.threads(true).await.unwrap().is_empty());
     assert!(api.chats().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_code_whose_sign_in_ran_out_says_so_at_once() {
+    let h = Harness::start("uc-claude-signed-out").await;
+    let account = h.account("claude", "main").await;
+
+    // First a healthy check.
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let good = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!good.signed_out && !good.usage_check_failed);
+    let old_windows = windows(&good);
+    assert!(!old_windows.is_empty());
+    let old_stamped = good.usage_checked_at.expect("initial usage_checked_at");
+
+    // Each signed-out state marks signed_out at once and keeps old windows/timestamp.
+    for (cue, expects_get_usage) in
+        [("signed-out", 0usize), ("expired", 0usize), ("refused", 1usize), ("old-signed-out", 1usize)]
+    {
+        usage_cue(&h, &account, "fake-claude-usage", cue);
+        let before_asks = asked(&h, "claude-control").len();
+        let started = Instant::now();
+        let out = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{cue} took {took:?}");
+        assert!(out.signed_out, "{cue} should set signed_out");
+        assert!(!out.usage_check_failed, "{cue} should clear usage_check_failed");
+        assert_eq!(windows(&out), old_windows, "{cue} should keep old windows");
+        assert_eq!(out.usage_checked_at, Some(old_stamped), "{cue} should keep old usage_checked_at");
+        let after_asks = asked(&h, "claude-control").len();
+        assert_eq!(
+            after_asks - before_asks,
+            expects_get_usage,
+            "{cue} expected {expects_get_usage} get_usage request(s)"
+        );
+    }
+
+    // Healthy again clears signed_out and refreshes usage_checked_at.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let recovered = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!recovered.signed_out && !recovered.usage_check_failed);
+    assert!(recovered.usage_checked_at.unwrap() > old_stamped);
+
+    assert!(h.client.threads(true).await.unwrap().is_empty());
+    no_message(&h);
+    none_left(&asked(&h, "claude-control")).await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_the_service_refuses_is_told_at_the_first_check() {
+    let h = Harness::start("uc-claude-revoked-erases").await;
+    let account = h.account("claude", "main").await;
+
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let good = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!good.signed_out && !good.usage_check_failed);
+    let old_windows = windows(&good);
+    assert!(!old_windows.is_empty());
+    let old_stamped = good.usage_checked_at.expect("initial usage_checked_at");
+
+    // The first start still names the plan and answers `get_usage` without
+    // limits, then erases its sign-in; the second start says signed out.
+    usage_cue(&h, &account, "fake-claude-usage", "revoked-erases");
+    let before_asks = asked(&h, "claude-control").len();
+    let started = Instant::now();
+    let out = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(out.signed_out, "one check says signed out");
+    assert!(!out.usage_check_failed);
+    assert_eq!(windows(&out), old_windows);
+    assert_eq!(out.usage_checked_at, Some(old_stamped));
+
+    let asks = asked(&h, "claude-control");
+    assert_eq!(asks.len() - before_asks, 1, "exactly one get_usage");
+    let started_now = starts(&h, "revoked-erases");
+    assert_eq!(
+        started_now.iter().map(|(_, erased)| *erased).collect::<Vec<_>>(),
+        [false, true],
+        "two starts of Claude Code: the one asked get_usage, then one already signed out"
+    );
+
+    assert!(h.client.threads(true).await.unwrap().is_empty());
+    no_message(&h);
+    let mut all: Vec<Seen> = asks;
+    all.extend(started_now.into_iter().map(|(seen, _)| seen));
+    none_left(&all).await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_without_a_reading_is_marked_and_a_reading_clears_it() {
+    let h = Harness::start("uc-claude-failed").await;
+    let account = h.account("claude", "main").await;
+
+    // Seed with a good reading so we can verify old windows are kept.
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let good = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!good.usage_check_failed && !good.signed_out);
+    let old_windows = windows(&good);
+    assert!(!old_windows.is_empty());
+
+    // `revoked` still says signed in at a second start, so it costs two;
+    // `silent` and `error` never start a second program.
+    for (cue, expected_starts) in [("revoked", 2usize), ("silent", 1), ("error", 1)] {
+        usage_cue(&h, &account, "fake-claude-usage", cue);
+        let before = starts(&h, cue).len();
+        let checked = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+        assert!(checked.usage_check_failed, "{cue} should set usage_check_failed");
+        assert!(!checked.signed_out, "{cue} should not set signed_out");
+        assert_eq!(windows(&checked), old_windows, "{cue} should keep old windows");
+        assert_eq!(starts(&h, cue).len() - before, expected_starts, "{cue}: starts of Claude Code");
+    }
+
+    // A good reading clears usage_check_failed.
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let recovered = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!recovered.usage_check_failed && !recovered.signed_out);
+    none_left(&asked(&h, "claude-control")).await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_is_not_signed_in_marks_its_account() {
+    let h = Harness::start("uc-claude-thread-auth").await;
+    let account = h.account("claude", "main").await;
+    let thread = h.client.create_thread(&h.project, None, Some(account.id.clone()), None).await.unwrap();
+    h.client.subscribe(&thread.meta.id, 0).await.unwrap();
+
+    h.client.send(&thread.meta.id, "[auth] hello").await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !find(&h.client.accounts().await.unwrap(), &account.id).signed_out {
+        assert!(tokio::time::Instant::now() < deadline, "auth error did not mark account signed_out");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A good usage check clears signed_out.
+    usage_cue(&h, &account, "fake-claude-usage", "good");
+    let recovered = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!recovered.signed_out && !recovered.usage_check_failed);
     h.finish().await;
 }

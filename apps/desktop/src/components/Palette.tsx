@@ -8,6 +8,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 
 import { browserButton } from "../lib/browser";
 import { CLEAR_CHOICE } from "../lib/commands";
+import { isImeEvent } from "../lib/ime";
 import { offeredFor, readsCopy } from "../lib/machines";
 import { isNarrow, useKeyHints } from "../lib/narrow";
 import { hasNoProject, NO_PROJECT } from "../lib/noproject";
@@ -15,6 +16,7 @@ import { moveIn, paletteList, threadOrder, type PaletteEntry } from "../lib/pale
 import { atTheComputer } from "../lib/phone";
 import { PROJECT_PAGES } from "../lib/projectpages";
 import { hideList, listHidden } from "../lib/threadlist";
+import { shortcutHint, useShortcutsVersion } from "../lib/shortcuts";
 import {
   archiveThread,
   unarchiveThread,
@@ -103,8 +105,12 @@ export function actionEntries(from: State): PaletteEntry[] {
 
   // A phone that may only look starts nothing.
   const startsThreads = atTheComputer() || from.connect?.rights !== "look";
+  const keysOf = (id: Parameters<typeof shortcutHint>[0]) => {
+    const label = shortcutHint(id);
+    return label !== "" ? { keys: label } : {};
+  };
   if (startsThreads) {
-    add("new", "New thread", () => newThread(), { keys: "Ctrl+N" });
+    add("new", "New thread", () => newThread(), keysOf("new_thread"));
     // (Not in a folder that is gone.)
     for (const project of from.recentProjects.filter((dir) => !projectGone(from, dir, null)).slice(0, PROJECTS_LISTED)) {
       add(`new:${project}`, `New thread in ${projectNameOf(from, project, null)}`, () => newThread(project), { detail: project });
@@ -137,10 +143,10 @@ export function actionEntries(from: State): PaletteEntry[] {
         }
         showTerminals(id, !terminalShown);
       };
-      add("terminals", terminalShown ? "Hide the terminals" : "Show the terminals", run, { keys: "Ctrl+`" });
+      add("terminals", terminalShown ? "Hide the terminals" : "Show the terminals", run, keysOf("toggle_terminal"));
     }
     if (browserButton({ capable: canBrowse(from, id), tabs: browserOf(from, id).tabs.length, archived: meta.archived })) {
-      add("browser", from.browsing ? "Hide the browser" : "Show the browser", () => showBrowser(!from.browsing), { keys: "Ctrl+'" });
+      add("browser", from.browsing ? "Hide the browser" : "Show the browser", () => showBrowser(!from.browsing), keysOf("toggle_browser"));
     }
     if (live && offered.change) {
       if (busy) add("stop", "Stop the AI", () => interrupt(id));
@@ -165,12 +171,12 @@ export function actionEntries(from: State): PaletteEntry[] {
     }
   }
 
-  add("search", "Search the threads", focusSearch, { keys: "Ctrl+Shift+F" });
+  add("search", "Search the threads", focusSearch, keysOf("search_threads"));
   add("automations", "Automations", openAutomations);
   // (At the computer, in the wide layout, as the list's button.)
   if (showsProjects(from, null) && atTheComputer() && !isNarrow()) add("projects", "Projects", openProjects);
   for (const tab of TABS) {
-    if (tabOffered(from, tab.id)) add(`settings:${tab.id}`, `Settings: ${tab.label}`, () => openSettings(tab.id), tab.id === "general" ? { keys: "Ctrl+," } : {});
+    if (tabOffered(from, tab.id)) add(`settings:${tab.id}`, `Settings: ${tab.label}`, () => openSettings(tab.id), tab.id === "general" ? keysOf("open_settings") : {});
   }
   return entries;
 }
@@ -182,9 +188,10 @@ export function Palette() {
 }
 
 function PaletteSheet() {
+  const shortcutsVersion = useShortcutsVersion();
   // What is listed is worked out once, when the palette opens: it does not move under the keys.
   const [threads] = useState(() => threadEntries(storeNow()));
-  const [actions] = useState(() => actionEntries(storeNow()));
+  const actions = useMemo(() => actionEntries(storeNow()), [shortcutsVersion]);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const shown = useMemo(() => paletteList(threads, actions, query), [threads, actions, query]);
@@ -218,7 +225,7 @@ function PaletteSheet() {
   };
 
   const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeEvent(event)) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       setActive((at) => moveIn(at, event.key === "ArrowDown" ? 1 : -1, shown.length));

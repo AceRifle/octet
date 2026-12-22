@@ -187,19 +187,41 @@ class ConnectService : Service() {
     }
   }
 
+  private val recentAlerts = LinkedHashMap<String, Long>()
+
+  private fun isDuplicateAlert(key: String): Boolean = synchronized(recentAlerts) {
+    val now = System.currentTimeMillis()
+    val iter = recentAlerts.entries.iterator()
+    while (iter.hasNext()) {
+      if (now - iter.next().value >= ALERT_DEDUP_MS) iter.remove() else break
+    }
+    if (recentAlerts.containsKey(key)) return true
+    while (recentAlerts.size >= ALERT_DEDUP_CAP) {
+      val first = recentAlerts.entries.iterator()
+      if (first.hasNext()) {
+        first.next()
+        first.remove()
+      } else break
+    }
+    recentAlerts[key] = now
+    false
+  }
+
   private fun tell(machine: String, name: String, thread: String?, title: String, text: String) {
     if (ended || appInFront()) return
-    // One per thread: the newest of a thread replaces the one before. One without a thread stays on its own.
-    val tag = if (thread != null) "$machine/$thread" else "$machine/${System.nanoTime()}"
-    val notification = NotificationCompat.Builder(this, THREADS_CHANNEL)
+    val dedupKey = "$machine\u0000${thread ?: ""}\u0000$title\u0000$text"
+    if (isDuplicateAlert(dedupKey)) return
+    // One per thread: the newest of a thread replaces the one before. One without a thread uses a deterministic tag.
+    val tag = if (thread != null) "$machine/$thread" else "$machine/note/${"$title\u0000$text".hashCode()}"
+    val builder = NotificationCompat.Builder(this, THREADS_CHANNEL)
       .setSmallIcon(R.drawable.ic_stat_octet)
       .setContentTitle("$name: $title")
       .setContentText(text)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
       .setAutoCancel(true)
       .setContentIntent(opening(machine, thread, tag.hashCode()))
-      .build()
-    getSystemService(NotificationManager::class.java).notify(tag, ALERT, notification)
+    if (thread != null) builder.setOnlyAlertOnce(true)
+    getSystemService(NotificationManager::class.java).notify(tag, ALERT, builder.build())
   }
 
   /** What a tap does: the app comes to the front (started when it is not running), on that thread when there is one. */
@@ -218,6 +240,8 @@ class ConnectService : Service() {
   companion object {
     private const val LINE = 1
     private const val ALERT = 2
+    private const val ALERT_DEDUP_CAP = 64
+    private const val ALERT_DEDUP_MS = 30_000L
     private const val LINE_CHANNEL = "line"
     private const val THREADS_CHANNEL = "threads"
     /** A tap on an alert, with the machine and the thread (`OctetPlugin` reads them). */

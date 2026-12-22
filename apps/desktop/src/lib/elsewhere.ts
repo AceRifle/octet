@@ -75,6 +75,11 @@ export function signedInNow(program: string, label: string, machine: string | nu
   return machine === null ? `Connected ${program} account "${label}".` : `${machine} is signed in to ${program} now ("${label}").`;
 }
 
+/** Said when an account was signed in again. */
+export function signedInAgain(program: string, label: string, machine: string | null): string {
+  return machine === null ? `Signed in again: ${program} account "${label}".` : `${machine} is signed in to ${program} again ("${label}").`;
+}
+
 /** Said when the other computer cannot be signed in from here, because its Octet is older. */
 export const signInNeedsNewer = (machine: string) =>
   `Octet on ${machine} needs an update before it can be signed in from here. Until then, sign in there itself.`;

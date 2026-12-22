@@ -1013,6 +1013,8 @@ const anyThread = (id: string): ThreadSnapshot | undefined => threads.get(id) ??
 const THREAD_DELETE = "thread_delete";
 /** The projects the engine keeps (`project_list`, `project_set`, `project_remove`, `projects`). */
 const PROJECT_PAGES = "project_pages";
+/** A project removed with its folder and files (`project_remove`'s `files`, `files_removable`). */
+const PROJECT_FILES = "project_files";
 /** A folder as the engine compares it: no separator at the end, and on Windows without regard to case or to `/` and `\`. */
 const projectKey = (dir: string) => dir.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 const PROJECT_BEING_REMOVED = "This project is being removed.";
@@ -1274,8 +1276,12 @@ const CHAT_FILES: Record<string, number> = { t10: 4 };
 // ───────────────────────── automations, and threads to look at ─────────────────────────
 
 /** The next time a schedule comes round after `after` (`next_run` in the engine). */
-function nextRun(schedule: Schedule, after: Date): string {
+function nextRun(schedule: Schedule, after: Date): string | null {
   if (schedule.kind === "every") return new Date(after.getTime() + schedule.minutes * 60_000).toISOString();
+  if (schedule.kind === "once") {
+    const time = Date.parse(schedule.at);
+    return !Number.isNaN(time) && time > after.getTime() ? schedule.at : null;
+  }
   const days = schedule.days ?? [];
   for (let ahead = 0; ahead <= 7; ahead++) {
     const at = new Date(after.getFullYear(), after.getMonth(), after.getDate() + ahead, schedule.hour, schedule.minute);
@@ -1350,6 +1356,10 @@ function automationRefusal(automation: Automation): string | null {
   if (schedule.kind === "daily" && (schedule.hour > 23 || schedule.minute > 59)) return "That is not a time of day.";
   if (schedule.kind === "daily" && (schedule.days ?? []).some((day) => day < 1 || day > 7)) {
     return "The days are numbered 1 (Monday) to 7 (Sunday).";
+  }
+  if (schedule.kind === "once" && automation.enabled && !automation.last_run) {
+    const time = Date.parse(schedule.at);
+    if (Number.isNaN(time) || time <= Date.now()) return "Choose a date and time in the future.";
   }
   if (automation.profile && !profiles.some((profile) => profile.alias === automation.profile)) {
     return `There is no Model Profile called ${automation.profile}.`;
@@ -2159,8 +2169,8 @@ const memories = new Map<string, string>([
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** How long the pretend AI programs take to say an account's limits (`octetMock.usageCheckWait` changes it). */
-let usageCheckWait: number | "fail" = 1200;
+/** How long the pretend AI programs take to say an account's limits (`octetMock.usageCheck` changes it). */
+let usageCheckWait: number | "fail" | "signed_out" | "no_answer" = 1200;
 
 /**
  * As the engine's `usage_check::can_check`: a Claude Code, Codex or Antigravity subscription
@@ -2345,6 +2355,13 @@ const SERVER_CAPABILITIES = [
   "browser_download",
   "request_ids",
   "sign_in",
+  "sign_in_again",
+  "thread_sign_in",
+  "extra_dirs",
+  "side_question",
+  "project_relocate",
+  "draft_sync",
+  "force_stop",
   "stay_on",
   "voice",
   "folders",
@@ -2357,6 +2374,9 @@ const SERVER_CAPABILITIES = [
   "adopt",
   "no_project",
   "pull_requests",
+  "pr_extras",
+  "alert_controls",
+  "automation_extras",
   // Its programs' versions, updated from a device that may act there (an engine with `provider_install` takes `provider_update` so).
   "provider_updates",
   PROVIDER_INSTALL,
@@ -2364,6 +2384,7 @@ const SERVER_CAPABILITIES = [
   SECRETS_KEPT,
   // Checking for and installing Octet's own updates on Server.
   "self_update",
+  "port_forward",
 ];
 const CONNECT_ADDRESS = "wss://server.tail7c21.ts.net";
 const NOT_JOINED = "This computer has not joined a Connect.";
@@ -2469,6 +2490,7 @@ const PC_NAME = PHONE ? "PC" : "This PC";
 const LOOKS = new Set([
   "thread_list",
   "pull_requests",
+  "pull_request_details",
   "thread_subscribe",
   "thread_unsubscribe",
   "catalog",
@@ -3542,6 +3564,41 @@ export function mockBackend(): Backend {
       const found = [...new Set(req.pull_requests.threads)].filter((id) => serverThreads.has(id));
       return { pull_requests: { found: found.map((id) => ({ thread: id, branch: null, pull_request: null, ...SERVER_GIT[id] })) } };
     }
+    if ("pull_request_details" in req) {
+      const pr = SERVER_GIT[req.pull_request_details.thread]?.pull_request;
+      if (!pr) throw new Error("No pull request found for this thread's branch.");
+      return {
+        pull_request_details: {
+          number: pr.number,
+          checks: [
+            {
+              name: "test-suite",
+              state: "FAILURE",
+              bucket: "fail",
+              link: `https://github.com/octet-demo/project/actions/runs/500123/job/1`,
+              workflow: "CI",
+              run_id: "500123",
+            },
+          ],
+          comments: [
+            {
+              id: "mock-c1",
+              author: "reviewer",
+              body: "Please add a test for the edge case.",
+              path: "src/lib.rs",
+              line: 42,
+              created_at: "2026-12-15T10:00:00Z",
+              url: `${pr.url}#discussion_r1`,
+            },
+          ],
+        },
+      };
+    }
+    if ("pull_request_rerun_failed" in req) {
+      const ids = [...new Set(req.pull_request_rerun_failed.run_ids)];
+      if (ids.length === 0) throw new Error("No failed workflow runs to re-run.");
+      return { pull_request_rerun: { count: ids.length } };
+    }
     if ("folders" in req) {
       await pause(120);
       return { folders: serverFolders(req.folders.path, serverFolderMap) };
@@ -3608,6 +3665,14 @@ export function mockBackend(): Backend {
       serverUpdate(req.interrupt.thread, (now) => (now.meta.status = "idle"));
       return "ok";
     }
+    if ("thread_force_stop" in req) {
+      serverEmit(req.thread_force_stop.thread, { type: "turn_completed", stop: "interrupted" });
+      serverUpdate(req.thread_force_stop.thread, (now) => {
+        now.meta.status = "idle";
+        now.meta.last_stop = "interrupted";
+      });
+      return "ok";
+    }
     if ("rename" in req) {
       serverUpdate(req.rename.thread, (now) => (now.meta.title = req.rename.title));
       return "ok";
@@ -3621,6 +3686,15 @@ export function mockBackend(): Backend {
     }
     if ("pin" in req) {
       serverUpdate(req.pin.thread, (now) => (now.meta.pinned = req.pin.pinned));
+      return "ok";
+    }
+    if ("thread_mute" in req) {
+      const { thread: id, muted } = req.thread_mute;
+      serverUpdate(id, (now) => (now.meta.muted = muted));
+      const snap = serverThreads.get(id);
+      return snap !== undefined ? { thread: structuredClone(snap) } : "ok";
+    }
+    if ("desktop_active" in req) {
       return "ok";
     }
     if ("mark_read" in req) {
@@ -3717,7 +3791,10 @@ export function mockBackend(): Backend {
     if ("sign_in_start" in req) {
       const { provider } = req.sign_in_start;
       if (provider !== "claude" && provider !== "codex") throw new Error(`Server cannot sign in to ${provider} from here.`);
-      const wanted = req.sign_in_start.account ?? null;
+      const againId = req.sign_in_start.again ?? null;
+      const againAccount = againId === null ? undefined : serverAccounts.find((account) => account.id === againId);
+      if (againId !== null && againAccount === undefined) throw new Error("There is no such account.");
+      const wanted = againId !== null ? null : (req.sign_in_start.account ?? null);
       if (wanted !== null && serverAccounts.some((account) => account.id === wanted)) {
         throw new Error("That subscription is signed in on Server already.");
       }
@@ -3730,6 +3807,15 @@ export function mockBackend(): Backend {
           : { id, provider, address: "https://openai.example/codex/device", show_code: "QX7P-4LT2K" };
       const finish = (as: string) => {
         if (serverSignIns.delete(id) === false) return;
+        if (againAccount !== undefined) {
+          const current = serverAccounts.find((entry) => entry.id === againAccount.id) ?? againAccount;
+          const { signed_out: _out, usage_check_failed: _failed, ...rest } = current;
+          const account: Account = { ...rest };
+          const at = serverAccounts.findIndex((entry) => entry.id === account.id);
+          if (at >= 0) serverAccounts[at] = account;
+          serverTell({ accounts: [...serverAccounts] }, { sign_in_done: { id, provider, account, note: null } });
+          return;
+        }
         const sameOne = elsewhere !== undefined && elsewhere.identity === as;
         const account: Account = {
           id: sameOne ? elsewhere.account : `sa-${Date.now()}`,
@@ -3862,7 +3948,7 @@ export function mockBackend(): Backend {
    * whole computer's: signed in again, the account it has stays.
    */
   let agyBrowser: AgyBrowser = "goes";
-  const antigravitySignIn = async (device: boolean, codeFree: boolean): Promise<Response> => {
+  const antigravitySignIn = async (device: boolean, codeFree: boolean, againAccount?: Account): Promise<Response> => {
     await pause(900);
     const id = `agy-sign-in-${Date.now()}`;
     const step: SignInStep = {
@@ -3875,8 +3961,18 @@ export function mockBackend(): Backend {
       ends_with_code: true,
     };
     const finish = () => {
-      const had = accounts.find((account) => account.provider === "antigravity");
-      const account: Account = had ?? {
+      const had =
+        againAccount !== undefined
+          ? (accounts.find((account) => account.id === againAccount.id) ?? againAccount)
+          : accounts.find((account) => account.provider === "antigravity");
+      if (had !== undefined) {
+        const { signed_out: _out, usage_check_failed: _failed, ...rest } = had;
+        const account: Account = { ...rest };
+        accounts = accounts.map((entry) => (entry.id === account.id ? account : entry));
+        tell({ accounts }, { sign_in_done: { id, provider: "antigravity", account } });
+        return;
+      }
+      const account: Account = {
         id: `a-${Date.now()}`,
         provider: "antigravity",
         kind: "subscription",
@@ -3891,7 +3987,7 @@ export function mockBackend(): Backend {
         // usage card shows it in place of "No reading yet").
         plan: "Google AI Pro",
       };
-      if (had === undefined) accounts = [...accounts, account];
+      accounts = [...accounts, account];
       tell({ accounts }, { sign_in_done: { id, provider: "antigravity", account } });
     };
     signIns.set(id, finish);
@@ -4096,7 +4192,11 @@ export function mockBackend(): Backend {
       for (const automation of automations) {
         if (!automation.enabled || !automation.next_run || Date.parse(automation.next_run) > now.getTime()) continue;
         automations = automations.map((entry) =>
-          entry.id === automation.id ? { ...entry, next_run: nextRun(entry.schedule, now) } : entry,
+          entry.id === automation.id
+            ? entry.schedule.kind === "once"
+              ? { ...entry, enabled: false, next_run: null }
+              : { ...entry, next_run: nextRun(entry.schedule, now) }
+            : entry,
         );
         runAutomation(automation);
       }
@@ -4208,17 +4308,21 @@ export function mockBackend(): Backend {
     const label = accountLabel(id);
     const again = seconds === null ? "" : seconds < 60 ? `${seconds} seconds` : seconds === 60 ? "1 minute" : `${seconds / 60} minutes`;
     const message =
-      reason === "limit"
-        ? `Octet will carry on by itself at ${clock}, when the limit of “${label}” resets.`
-        : reason === "overloaded"
-          ? `Claude Code is busy. Octet will try again in ${again}.`
-          : "Octet cannot reach Claude Code. It will carry on when the connection is back.";
+      reason === "signed_out"
+        ? `Signed out of ${SUBSCRIPTIONS.find((p) => p.id === snapshot.meta.target.provider)?.name ?? snapshot.meta.target.provider} (${label}). Sign in again to carry on.`
+        : reason === "limit"
+          ? `Octet will carry on by itself at ${clock}, when the limit of “${label}” resets.`
+          : reason === "overloaded"
+            ? `Claude Code is busy. Octet will try again in ${again}.`
+            : "Octet cannot reach Claude Code. It will carry on when the connection is back.";
     const failure: Extract<EventKind, { type: "error" }> =
-      reason === "limit"
-        ? { type: "error", message: `You've hit your limit · resets ${clock}`, kind: "limit" }
-        : reason === "overloaded"
-          ? { type: "error", message: "API Error: 529 Overloaded. The service is too busy right now.", kind: "overloaded" }
-          : { type: "error", message: "Unable to connect to API (ECONNREFUSED)", kind: "offline" };
+      reason === "signed_out"
+        ? { type: "error", message: "Not logged in. Please sign in again.", kind: "auth" }
+        : reason === "limit"
+          ? { type: "error", message: `You've hit your limit · resets ${clock}`, kind: "limit" }
+          : reason === "overloaded"
+            ? { type: "error", message: "API Error: 529 Overloaded. The service is too busy right now.", kind: "overloaded" }
+            : { type: "error", message: "Unable to connect to API (ECONNREFUSED)", kind: "offline" };
     emit(
       id,
       { type: "turn_started", target: snapshot.meta.target, account: snapshot.meta.account },
@@ -4248,6 +4352,7 @@ export function mockBackend(): Backend {
     waitLimit: (id = "t4") => startWait(id, "limit", 1, 12 * 60),
     waitBusy: (id = "t4") => startWait(id, "overloaded", 1, 30),
     waitOffline: (id = "t4") => startWait(id, "offline", 1, null),
+    waitSignedOut: (id = "t4") => startWait(id, "signed_out", 0, null),
     waitAgain: (id = "t4") => startWait(id, "overloaded", 2, 60),
     refuseContinue: (refuses: boolean) => {
       refusesContinue = refuses === true;
@@ -4498,14 +4603,20 @@ export function mockBackend(): Backend {
     const shown = (project: ProjectInfo) => (project.name ?? project.dir.split(/[\\/]/).pop() ?? project.dir).toLowerCase();
     // (As the engine orders them: by the characters' codes, not a language's rules.)
     const byCodes = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    // A folder directly inside the projects folder can go with its project (`project_files`).
+    const projectsFolder = projectKey(settings.projects_dir ?? "C:\\Users\\sam\\Projects");
+    const removable = (key: string) =>
+      capable(PROJECT_FILES) && !missingFolders.has(key) && key.slice(0, key.lastIndexOf("\\")) === projectsFolder;
     return [...found.entries()]
-      .map(([key, project]) => ({ ...project, exists: !missingFolders.has(key) }))
+      .map(([key, project]) => ({ ...project, exists: !missingFolders.has(key), ...(removable(key) ? { files_removable: true } : {}) }))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || byCodes(shown(a), shown(b)) || byCodes(projectKey(a.dir), projectKey(b.dir)));
   };
   /** The projects a Merge all runs for, as compared. */
   const projectsMerging = new Set<string>();
   /** `octetMock.checkFails`: the check after a Merge all fails. */
   let checkFails = false;
+  /** `octetMock.filesKept`: the next removal with its files cannot delete the folder (`project_files_kept`). */
+  let filesKeptNext = false;
   /** `octetMock.clashLater`: these threads clash in a Merge all once a thread before them was merged. */
   const clashesLater = new Map<string, string[]>();
   // Each stand-in starts from the same picture (see MERGE_START).
@@ -4670,10 +4781,13 @@ export function mockBackend(): Backend {
       agyBrowser = how;
       return `Antigravity's sign-in without a code: ${how}.`;
     },
-    /** How long a usage check takes (ms); and whether it fails as a whole (`fail`). */
-    usageCheck: (ms: number | "fail") => {
+    /** How long a usage check takes (ms); or whether it fails (`fail`), finds subscriptions signed out (`signed_out`), or gets no reading (`no_answer`). */
+    usageCheck: (ms: number | "fail" | "signed_out" | "no_answer") => {
       usageCheckWait = ms;
-      return ms === "fail" ? "A usage check now fails." : `A usage check now takes ${ms} ms.`;
+      if (ms === "fail") return "A usage check now fails.";
+      if (ms === "signed_out") return "A usage check now finds subscriptions signed out.";
+      if (ms === "no_answer") return "A usage check now gets no reading.";
+      return `A usage check now takes ${ms} ms.`;
     },
     /** The dev page pretends to be the program on a computer, which saves screenshots (the browser pane's camera shows). */
     savesFiles: (on: boolean) => {
@@ -4799,6 +4913,11 @@ export function mockBackend(): Backend {
     checkFails: (on: boolean) => {
       checkFails = on !== false;
       return checkFails ? "The project's check now fails." : "The project's check passes.";
+    },
+    /** The next project removed with its files keeps its folder: a file in it is held open (`project_files`). */
+    filesKept: (on = true) => {
+      filesKeptNext = on !== false;
+      return filesKeptNext ? "The next project removed with its files keeps its folder." : "Projects removed with their files lose their folder.";
     },
     /** In a Merge all, a thread clashes with what was merged before it (`project_merge`). */
     clashLater: (id = "t12", files: string[] = ["src/invoices/send.ts", "src/invoices/pdf.ts"]) => {
@@ -5173,6 +5292,51 @@ export function mockBackend(): Backend {
       const found = [...new Set(req.pull_requests.threads)].filter((id) => threads.has(id));
       return { pull_requests: { found: found.map(gitOf) } };
     }
+    if ("pull_request_details" in req) {
+      if (!capable("pr_extras")) throw new Error("unknown variant `pull_request_details`");
+      const pr = gitOf(req.pull_request_details.thread).pull_request;
+      if (!pr) throw new Error("No pull request found for this thread's branch.");
+      return {
+        pull_request_details: {
+          number: pr.number,
+          checks: [
+            {
+              name: "test-suite",
+              state: "FAILURE",
+              bucket: "fail",
+              link: `https://github.com/octet-demo/project/actions/runs/500123/job/1`,
+              workflow: "CI",
+              run_id: "500123",
+            },
+            {
+              name: "lint",
+              state: "SUCCESS",
+              bucket: "pass",
+              link: `https://github.com/octet-demo/project/actions/runs/500123/job/2`,
+              workflow: "CI",
+              run_id: "500123",
+            },
+          ],
+          comments: [
+            {
+              id: "mock-c1",
+              author: "reviewer",
+              body: "Please add a test for the edge case.",
+              path: "src/lib.rs",
+              line: 42,
+              created_at: "2026-12-15T10:00:00Z",
+              url: `${pr.url}#discussion_r1`,
+            },
+          ],
+        },
+      };
+    }
+    if ("pull_request_rerun_failed" in req) {
+      if (!capable("pr_extras")) throw new Error("unknown variant `pull_request_rerun_failed`");
+      const ids = [...new Set(req.pull_request_rerun_failed.run_ids)];
+      if (ids.length === 0) throw new Error("No failed workflow runs to re-run.");
+      return { pull_request_rerun: { count: ids.length } };
+    }
     if ("catalog" in req) return { catalog };
     if ("thread_subscribe" in req) {
       const id = req.thread_subscribe.thread;
@@ -5230,13 +5394,38 @@ export function mockBackend(): Backend {
       // An engine from before attachments does not see the field at all.
       const attachments = OLD ? [] : attachmentsFor(req.send.attachments);
       const withFiles = attachments.length > 0 ? { attachments } : {};
+      // While the thread's subscription account is signed out, hold the message in the queue.
+      const threadAccount =
+        (snapshot.meta.account != null ? accounts.find((entry) => entry.id === snapshot.meta.account) : undefined) ??
+        accounts.find((entry) => entry.provider === snapshot.meta.target.provider && entry.kind === "subscription");
+      const signedOut =
+        snapshot.meta.waiting?.reason === "signed_out" ||
+        (threadAccount !== undefined && threadAccount.kind === "subscription" && threadAccount.signed_out === true);
+      if (signedOut) {
+        update(id, (thread) => {
+          if (thread.meta.waiting?.reason !== "signed_out") {
+            const name = SUBSCRIPTIONS.find((p) => p.id === thread.meta.target.provider)?.name ?? thread.meta.target.provider;
+            const label = threadAccount?.label ?? accountLabel(id);
+            thread.meta.waiting = {
+              reason: "signed_out",
+              until: null,
+              since: new Date().toISOString(),
+              attempt: 0,
+              message: `Signed out of ${name} (${label}). Sign in again to carry on.`,
+            };
+          }
+          thread.queue.push({ id: Date.now(), text, queued_at: new Date().toISOString(), ...withFiles });
+          thread.queue_held = true;
+        });
+        return "ok";
+      }
       // A message of the person's ends a wait to carry on, and starts the count again.
       endWait(id, null);
       if (snapshot.meta.status === "running" || snapshot.meta.status === "waiting_approval") {
-        update(id, (thread) => thread.queue.push({ id: Date.now(), text, ...withFiles }));
+        update(id, (thread) => thread.queue.push({ id: Date.now(), text, queued_at: new Date().toISOString(), ...withFiles }));
       } else if (snapshot.queue_held === true && snapshot.queue.length > 0) {
         // A new message lets a held queue go on: what was queued goes first, this one after it.
-        update(id, (thread) => thread.queue.push({ id: Date.now(), text, ...withFiles }));
+        update(id, (thread) => thread.queue.push({ id: Date.now(), text, queued_at: new Date().toISOString(), ...withFiles }));
         releaseQueue(id);
       } else {
         await decideWhereItWorks(id);
@@ -5305,6 +5494,21 @@ export function mockBackend(): Backend {
       if (project !== undefined) tellWork(project);
       return "ok";
     }
+    if ("thread_force_stop" in req) {
+      if (threads.get(req.thread_force_stop.thread)?.meta.waiting != null) {
+        endWait(req.thread_force_stop.thread, "You force-stopped the thread, so Octet will not carry on by itself.");
+      }
+      emit(req.thread_force_stop.thread, { type: "turn_completed", stop: "interrupted" });
+      const stopped = update(req.thread_force_stop.thread, (thread) => {
+        thread.meta.status = "idle";
+        thread.meta.last_stop = "interrupted";
+        thread.meta.asks_question = false;
+        if (thread.queue.length > 0 && capable("queue_held")) thread.queue_held = true;
+      });
+      const project = capable(PROJECT_MERGE) ? copyProject(stopped) : undefined;
+      if (project !== undefined) tellWork(project);
+      return "ok";
+    }
     if ("continue_now" in req || "cancel_wait" in req) {
       if (!carriesOn) throw new Error("unknown variant `continue_now`");
       const id = "continue_now" in req ? req.continue_now.thread : req.cancel_wait.thread;
@@ -5314,6 +5518,9 @@ export function mockBackend(): Backend {
       if ("cancel_wait" in req) {
         endWait(id, "Octet will not carry on by itself: the wait was cancelled.");
         return "ok";
+      }
+      if (waiting.reason === "signed_out") {
+        throw new Error("Sign in again first, then Octet will carry on.");
       }
       if (refusesContinue) {
         const until = waiting.until ? ` until ${clockOf(new Date(waiting.until))}` : "";
@@ -5419,6 +5626,112 @@ export function mockBackend(): Backend {
     }
     // Deleting a thread (`thread_delete`): "Why are invoices sent twice?" (t4) has a copy of
     // its project nobody else uses; "Ideas for the team offsite" (t10) has files in its own folder.
+    if ("thread_extra_dirs_set" in req) {
+      const { thread: id, dirs } = req.thread_extra_dirs_set;
+      const found = threads.get(id);
+      if (found === undefined) throw new Error(NO_SUCH_THREAD);
+      if (found.meta.archived || found.meta.read_only || found.meta.parent !== null) {
+        throw new Error("Extra context folders cannot be changed on this thread.");
+      }
+      found.meta.extra_dirs = [...dirs];
+      found.meta.updated_at = new Date().toISOString();
+      const copy = structuredClone(found);
+      tell({ thread: copy });
+      return { thread: copy };
+    }
+    if ("project_extra_dirs_set" in req) {
+      const { project_dir: projectDir, dirs } = req.project_extra_dirs_set;
+      const map = { ...(settings.project_extra_dirs ?? {}) };
+      if (dirs.length === 0) delete map[projectDir];
+      else map[projectDir] = [...dirs];
+      settings = { ...settings, project_extra_dirs: map };
+      const copy = structuredClone(settings);
+      tell({ settings: copy });
+      return { settings: copy };
+    }
+    if ("thread_move_project" in req && capable("project_relocate")) {
+      const { thread: id, project_dir: projectDir } = req.thread_move_project;
+      const found = anyThread(id);
+      if (found === undefined) throw new Error(NO_SUCH_THREAD);
+      if (found.meta.archived) {
+        throw new Error("This thread is archived. Unarchive it before moving it to another project.");
+      }
+      if (
+        found.meta.status === "running" ||
+        found.meta.status === "waiting_approval"
+      ) {
+        throw new Error("Wait for this thread to finish before moving it to another project.");
+      }
+      if (found.meta.parent !== null) {
+        throw new Error("A sub-agent thread cannot be moved to another project.");
+      }
+      if (found.meta.side_of != null) {
+        throw new Error("A side question thread cannot be moved to another project.");
+      }
+      if (found.meta.workspace !== null) {
+        throw new Error(
+          "This thread has its own git copy of its project. Merge or remove its changes first, or start a new thread in the other project.",
+        );
+      }
+      const nextDir = projectDir.replace(/[\\/]+$/, "");
+      if (found.meta.no_project !== true && projectKey(found.meta.project_dir) === projectKey(nextDir)) {
+        return { thread: structuredClone(found) };
+      }
+      found.meta.project_dir = nextDir;
+      found.meta.no_project = false;
+      found.meta.updated_at = new Date().toISOString();
+      const copy = structuredClone(found);
+      tell({ thread: copy }, { projects: projectList() });
+      return { thread: copy };
+    }
+    if ("project_relocate" in req && capable("project_relocate")) {
+      const fromKey = projectKey(req.project_relocate.from);
+      const nextDir = req.project_relocate.to.replace(/[\\/]+$/, "");
+      const toKey = projectKey(nextDir);
+      if (fromKey === toKey) throw new Error("Choose a different folder to point this project to.");
+      const matching = allThreads().filter(
+        (thread) => thread.meta.no_project !== true && projectKey(thread.meta.project_dir) === fromKey,
+      );
+      for (const thread of matching) {
+        if (
+          thread.meta.status === "running" ||
+          thread.meta.status === "waiting_approval"
+        ) {
+          throw new Error("Wait for all threads in this project to finish before pointing it to a moved folder.");
+        }
+      }
+      const recordIdx = projectRecords.findIndex((kept) => projectKey(kept.dir) === fromKey);
+      if (matching.length === 0 && recordIdx < 0) {
+        throw new Error("No project was found at that folder.");
+      }
+      const notices: Notification[] = [];
+      for (const thread of matching) {
+        thread.meta.project_dir = nextDir;
+        thread.meta.updated_at = new Date().toISOString();
+        notices.push({ thread: structuredClone(thread) });
+      }
+      const keptRecord = recordIdx >= 0 ? projectRecords[recordIdx] : undefined;
+      if (keptRecord !== undefined) {
+        projectRecords[recordIdx] = { ...keptRecord, dir: nextDir };
+      }
+      notices.push({ projects: projectList() });
+      tell(...notices);
+      return { project_relocated: { moved: matching.length } };
+    }
+    if ("thread_draft_set" in req && capable("draft_sync")) {
+      const { thread: id, text, updated_at } = req.thread_draft_set;
+      const found = anyThread(id);
+      if (found === undefined) throw new Error(NO_SUCH_THREAD);
+      const nextDraft = text.length > 0 ? { text, updated_at } : null;
+      const existingTs = found.draft ? Date.parse(found.draft.updated_at) : -Infinity;
+      const incomingTs = Date.parse(updated_at);
+      if (Number.isFinite(existingTs) && Number.isFinite(incomingTs) && existingTs > incomingTs) {
+        return { thread_draft: { thread: id, draft: found.draft ?? null } };
+      }
+      found.draft = nextDraft;
+      tell({ thread_draft: { thread: id, draft: nextDraft } });
+      return { thread_draft: { thread: id, draft: nextDraft } };
+    }
     if ("thread_delete_look" in req && capable(THREAD_DELETE)) {
       const id = req.thread_delete_look.thread;
       const known = anyThread(id);
@@ -5487,7 +5800,11 @@ export function mockBackend(): Backend {
       return { projects: listed };
     }
     if ("project_remove" in req && capable(PROJECT_PAGES)) {
+      // (With `files` the pretend engine takes the project away as without: it has no files to delete,
+      // unless `octetMock.filesKept` says the folder could not be deleted: then the project stays.)
       const key = projectFolder(req.project_remove.dir);
+      const keepsFolder = req.project_remove.files === true && capable(PROJECT_FILES) && filesKeptNext;
+      filesKeptNext = false;
       if (projectsRemoving.has(key)) throw new Error(PROJECT_BEING_REMOVED);
       projectsRemoving.add(key);
       try {
@@ -5504,6 +5821,16 @@ export function mockBackend(): Backend {
           archived.delete(thread);
         }
         const at = projectRecords.findIndex((kept) => projectKey(kept.dir) === key);
+        if (keepsFolder) {
+          // Its threads are gone; the project stays, and the windows are told why.
+          if (at < 0) projectRecords.push({ dir: req.project_remove.dir.replace(/[\\/]+$/, ""), pinned: false });
+          const listed = projectList();
+          const error = `Octet could not delete all of ${req.project_remove.dir}: The process cannot access the file because it is being used by another process. The project is still listed, so you can try again.`;
+          tell(...gone.map((thread): Notification => ({ thread_deleted: { thread } })), { project_files_kept: { dir: req.project_remove.dir, error } }, {
+            projects: listed,
+          });
+          return { projects: listed };
+        }
         if (at >= 0) projectRecords.splice(at, 1);
         // Its servers go with it, and their keys (`project_servers`).
         const serversGone = servers.filter((server) => projectKey(server.project) === key);
@@ -6018,16 +6345,24 @@ export function mockBackend(): Backend {
         }
       }
       // The AI programs take a moment to answer.
-      await pause(usageCheckWait === "fail" ? 400 : usageCheckWait);
+      await pause(typeof usageCheckWait === "number" ? usageCheckWait : 400);
       if (usageCheckWait === "fail") throw new Error("The usage could not be checked.");
       const at = new Date().toISOString();
-      accounts = accounts.map((account) =>
-        account.usage_check === true && !account.paused && (one === undefined || account.id === one)
-          ? account.kind === "api_key"
-            ? { ...account, spend: freshSpend(account), usage_checked_at: at }
-            : { ...account, usage: freshReading(account), usage_checked_at: at }
-          : account,
-      );
+      accounts = accounts.map((account) => {
+        if (!(account.usage_check === true && !account.paused && (one === undefined || account.id === one))) return account;
+        if (usageCheckWait === "signed_out") {
+          if (account.kind !== "subscription") return account;
+          const { usage_check_failed: _failed, ...rest } = account;
+          return { ...rest, signed_out: true };
+        }
+        if (usageCheckWait === "no_answer") {
+          return { ...account, usage_check_failed: true };
+        }
+        const { signed_out: _out, usage_check_failed: _failed, ...rest } = account;
+        return account.kind === "api_key"
+          ? { ...rest, spend: freshSpend(rest), usage_checked_at: at }
+          : { ...rest, usage: freshReading(rest), usage_checked_at: at };
+      });
       tell({ accounts });
       return { accounts };
     }
@@ -6134,6 +6469,34 @@ export function mockBackend(): Backend {
       log(forkId, ...kept, { type: "info", text: `Forked from “${source.meta.title}”.` });
       tell({ thread: fork });
       return { thread: fork };
+    }
+    if ("thread_side_create" in req) {
+      const { thread: id, target = null, account = null, profile = null } = req.thread_side_create;
+      const source = threads.get(id);
+      if (!source) throw new Error("There is no such thread.");
+      if (source.meta.archived) throw new Error("This thread is archived. Unarchive it before opening a side question.");
+      if (source.meta.side_of != null) throw new Error("Cannot open a side question from another side question.");
+      const sideId = `side-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const kept = live(events.get(id) ?? [])
+        .map((event) => event.kind)
+        .filter((kind) => kind.type !== "checkpoint" && kind.type !== "backend_session" && kind.type !== "rate_limit");
+      const side = thread(sideId, `Side question: ${source.meta.title}`, source.meta.project_dir, "idle", 0, {
+        target: target ?? source.meta.target,
+        account: target ? (account ?? null) : (account ?? source.meta.account),
+        permission: source.meta.permission,
+        profile: target ? null : (profile ?? source.meta.profile),
+        read_only: true,
+        isolation: "folder",
+        workspace: source.meta.workspace ?? null,
+        side_of: source.meta.id,
+        side_history_seq: kept.length,
+        ...(source.meta.no_project === true ? { no_project: true } : {}),
+      });
+      side.usage = null;
+      threads.set(sideId, side);
+      if (kept.length > 0) log(sideId, ...kept);
+      tell({ thread: side });
+      return { thread: side };
     }
     if ("diff" in req) {
       const snapshot = reviewable(req.diff.thread, false);
@@ -6294,6 +6657,19 @@ export function mockBackend(): Backend {
       update(id, (thread) => (thread.meta.pinned = pinned));
       return "ok";
     }
+    if ("thread_mute" in req) {
+      if (OLD || !capable("alert_controls")) throw new Error(OLD_ENGINE);
+      const { thread: id, muted } = req.thread_mute;
+      if (threads.get(id)?.meta.parent !== null) throw new Error("A sub-agent's thread cannot be muted. Mute the thread that started it.");
+      update(id, (thread) => (thread.meta.muted = muted));
+      const snap = threads.get(id);
+      if (!snap) throw new Error("There is no such thread.");
+      return { thread: structuredClone(snap) };
+    }
+    if ("desktop_active" in req) {
+      if (OLD || !capable("alert_controls")) throw new Error(OLD_ENGINE);
+      return "ok";
+    }
     if ("export" in req) {
       if (OLD) throw new Error(OLD_ENGINE);
       const snapshot = anyThread(req.export.thread);
@@ -6363,13 +6739,16 @@ export function mockBackend(): Backend {
     if ("sign_in_start" in req) {
       if (OLD) throw new Error(OLD_ENGINE);
       const { provider, device } = req.sign_in_start;
-      if (provider === "antigravity") return antigravitySignIn(device === true, req.sign_in_start.code_free === true);
+      const againId = req.sign_in_start.again ?? null;
+      const againAccount = againId === null ? undefined : accounts.find((account) => account.id === againId);
+      if (againId !== null && againAccount === undefined) throw new Error("There is no such account.");
+      if (provider === "antigravity") return antigravitySignIn(device === true, req.sign_in_start.code_free === true, againAccount);
       if (provider !== "claude" && provider !== "codex") {
         throw new Error(`Octet cannot sign in to ${provider} without a terminal yet. Use this instead: octet account add ${provider}`);
       }
       // The same subscription as on another computer: it gets that id here,
       // unless the person signs in as somebody else.
-      const wanted = req.sign_in_start.account ?? null;
+      const wanted = againId !== null ? null : (req.sign_in_start.account ?? null);
       const elsewhere = wanted === null ? undefined : ELSEWHERE.find((entry) => entry.account === wanted);
       if (wanted !== null && accounts.some((account) => account.id === wanted)) {
         throw new Error("That subscription is signed in on this computer already.");
@@ -6391,8 +6770,32 @@ export function mockBackend(): Backend {
           : device === true
             ? { id, provider, address: "https://openai.example/codex/device", show_code: "NJ2W-3MV9V" }
             : { id, provider, local_address: "https://openai.example/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455", opened: true };
+      const resumeSignedOut = (account: Account) => {
+        for (const snapshot of threads.values()) {
+          if (snapshot.meta.archived || snapshot.meta.waiting?.reason !== "signed_out") continue;
+          const matches =
+            snapshot.meta.account === account.id ||
+            (snapshot.meta.account == null && snapshot.meta.target.provider === account.provider);
+          if (!matches) continue;
+          const hasQueued = snapshot.queue.length > 0;
+          update(snapshot.meta.id, (thread) => {
+            thread.meta.waiting = null;
+          });
+          if (hasQueued) releaseQueue(snapshot.meta.id);
+          else carryOnNow(snapshot.meta.id);
+        }
+      };
       const finish = () => {
         if (signIns.delete(id) === false) return;
+        if (againAccount !== undefined) {
+          const current = accounts.find((entry) => entry.id === againAccount.id) ?? againAccount;
+          const { signed_out: _out, usage_check_failed: _failed, ...rest } = current;
+          const account: Account = { ...rest };
+          accounts = accounts.map((entry) => (entry.id === account.id ? account : entry));
+          tell({ accounts }, { sign_in_done: { id, provider, account, note: null } });
+          resumeSignedOut(account);
+          return;
+        }
         const account: Account = {
           id: sameOne ? elsewhere!.account : `a-${Date.now()}`,
           provider,
@@ -6412,6 +6815,7 @@ export function mockBackend(): Backend {
             ? `You signed in as ${signedInAs}, not as ${elsewhere.identity} as on ${nameOf(elsewhere.devices[0] ?? MOCK_SERVER)}, so it was added as an account of its own.`
             : null;
         tell({ accounts }, { sign_in_done: { id, provider, account, note } });
+        resumeSignedOut(account);
         if (elsewhere !== undefined) tell({ accounts_elsewhere: elsewhereNow() });
       };
       signIns.set(id, finish);
@@ -6641,7 +7045,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "pull_requests", "provider_updates", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];
@@ -6695,6 +7099,13 @@ export function mockBackend(): Backend {
       if (machine !== MOCK_SERVER || !serverKnown()) throw new Error(NOT_PART);
       return serverCapabilities();
     },
+    portForwardStart: async (machine, port) => {
+      if (port <= 0 || port > 65535) throw new Error("Port 0 cannot be forwarded.");
+      if (joinedAs === null) throw new Error(NOT_JOINED);
+      if (machine !== MOCK_SERVER || !serverKnown()) throw new Error(NOT_PART);
+      return 40000 + (port % 10000);
+    },
+    portForwardStop: async () => undefined,
     connectInfo: async () => connectNow(),
     connectShared: async () => {
       if (joinedAs === null) throw new Error(NOT_JOINED);
@@ -6994,6 +7405,51 @@ export function mockBackend(): Backend {
       throw new Error("Command notification_opened not found");
     },
     pickFolder: async () => "C:\\Users\\sam\\Projects\\new-idea",
+    classifyPaths: async (paths) => ({
+      files: paths.filter((p) => /\.[a-z0-9]{1,8}$/i.test(p)),
+      dirs: paths.filter((p) => !/\.[a-z0-9]{1,8}$/i.test(p)),
+    }),
+    setThreadExtraDirs: async (thread, dirs) => {
+      const answer = await request({ thread_extra_dirs_set: { thread, dirs } });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response.");
+    },
+    setProjectExtraDirs: async (projectDir, dirs) => {
+      const answer = await request({ project_extra_dirs_set: { project_dir: projectDir, dirs } });
+      if (typeof answer === "object" && answer !== null && "settings" in answer) return answer.settings;
+      throw new Error("Unexpected response.");
+    },
+    moveThreadProject: async (thread, projectDir) => {
+      const answer = await request({ thread_move_project: { thread, project_dir: projectDir } });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response.");
+    },
+    relocateProject: async (from, to) => {
+      const answer = await request({ project_relocate: { from, to } });
+      if (typeof answer === "object" && answer !== null && "project_relocated" in answer) {
+        return answer.project_relocated;
+      }
+      throw new Error("Unexpected response.");
+    },
+    setThreadDraft: async (thread, text, updatedAt) => {
+      const answer = await request({ thread_draft_set: { thread, text, updated_at: updatedAt } });
+      if (typeof answer === "object" && answer !== null && "thread_draft" in answer) {
+        return answer.thread_draft.draft ?? null;
+      }
+      throw new Error("Unexpected response.");
+    },
+    createSideThread: async (thread, options) => {
+      const answer = await request({
+        thread_side_create: {
+          thread,
+          target: options?.target ?? null,
+          account: options?.account ?? null,
+          profile: options?.profile ?? null,
+        },
+      });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response.");
+    },
     signIn: async () => undefined,
     openExternal: async (url) => console.info("open", url),
     openFolder: async (path) => console.info("open folder", path),
@@ -7705,7 +8161,7 @@ export function mockBackend(): Backend {
     throw new Error(`Command ${command} not found`);
   };
   return {
-    request: async (req, machine) => {
+    request: async (req, machine, requestId) => {
       if (machine == null || machine === "") throw new Error(PHONE_NO_THREADS);
       joinedFirst();
       if (machine === PC_ID) {
@@ -7719,7 +8175,7 @@ export function mockBackend(): Backend {
         if (rights === "look" && !LOOKS.has(asked)) throw new Error(MAY_ONLY_LOOK);
         return dictationAt(req, MOCK_SERVER);
       }
-      return computer.request(req, machine);
+      return computer.request(req, machine, requestId);
     },
     capabilities: async (machine) => {
       if (machine == null || machine === "") throw new Error(PHONE_NO_THREADS);
@@ -7728,6 +8184,8 @@ export function mockBackend(): Backend {
       if (machine === MOCK_SERVER) return withServices(await computer.capabilities(machine), serverOld);
       return computer.capabilities(machine);
     },
+    portForwardStart: unknown("port_forward_start"),
+    portForwardStop: async () => undefined,
     appInfo: async () => ({ version: "0.3.0", phone: true, home: null, providers: [], computer_name: MOCK_PHONE_NAME }),
     connectInfo: async () => phoneInfo(),
     connectJoin: async (link, name) => {
@@ -7922,6 +8380,13 @@ export function mockBackend(): Backend {
     },
     // Nothing else of the program is there on a phone.
     pickFolder: unknown("pick_folder"),
+    classifyPaths: unknown("classify_paths"),
+    setThreadExtraDirs: unknown("set_thread_extra_dirs"),
+    setProjectExtraDirs: unknown("set_project_extra_dirs"),
+    moveThreadProject: unknown("thread_move_project"),
+    relocateProject: unknown("project_relocate"),
+    createSideThread: unknown("thread_side_create"),
+    setThreadDraft: unknown("thread_draft_set"),
     signIn: unknown("sign_in"),
     openFolder: unknown("open_folder"),
     openPath: unknown("open_path"),

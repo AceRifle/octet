@@ -3,13 +3,17 @@
 //! For subscriptions, only the vendor's own program is asked, started for
 //! nothing else and ended afterwards, the way the model list and the signed-in
 //! name are asked: Codex's `account/rateLimits/read` (documented), Claude
-//! Code's `get_usage` control request (undocumented; whether a Claude Code
-//! that has run no turn answers it is untried with the real program, so no
-//! answer in a short time is simply no reading), and Antigravity's own status
-//! line (`agy --settings`, stage 12; see `agy_status`). No message is sent to
-//! a model and no login, token or cookie is read. For API keys, providers with
-//! a documented read-only key/balance endpoint (`openrouter`, `moonshot-api`)
-//! are asked over HTTP using that account's key (`api::spend`).
+//! Code's `initialize` and `get_usage` control requests (undocumented; tried
+//! against Claude Code 2.1.339: never signed in and expired/refused-renewal
+//! logins both answer `initialize` with `account.tokenSource: "none"` →
+//! [`Reading::SignedOut`] without asking `get_usage`; a login refused by the
+//! service but not yet expired locally names `subscriptionType` with no
+//! `tokenSource` and `rate_limits: null` → `None`; a healthy login returns its
+//! `rate_limits` windows), and Antigravity's own status line (`agy --settings`,
+//! stage 12; see `agy_status`). No message is sent to a model and no login,
+//! token or cookie is read. For API keys, providers with a documented
+//! read-only key/balance endpoint (`openrouter`, `moonshot-api`) are asked
+//! over HTTP using that account's key (`api::spend`).
 
 use std::path::Path;
 
@@ -65,7 +69,7 @@ pub async fn check_reading(
     } else if provider == CLAUDE.id {
         crate::claude::usage_now(profile_dir).await
     } else if provider == ANTIGRAVITY.id {
-        crate::agy_status::read(paths).await.map(|windows| Reading::UsageWindows { windows })
+        crate::agy_status::read_reading(paths).await
     } else if matches!(provider, "openrouter" | "moonshot-api") {
         crate::api::spend::check(provider, api?).await.map(Reading::Spend)
     } else {

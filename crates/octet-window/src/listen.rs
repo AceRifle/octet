@@ -7,7 +7,9 @@
 //! machine and asks Connect nothing: each alert the hub passes on is handed
 //! to the callback, with what happens to the line.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use octet_connect::files::Joined;
 use octet_connect::{Alert, Kind, PrivateKey, Session, SessionOptions, State};
@@ -76,6 +78,17 @@ pub fn listen(
     Ok(Listening { session, _end: end })
 }
 
+const DEDUP_CAP: usize = 64;
+const DEDUP_WINDOW: Duration = Duration::from_secs(30);
+
+fn alert_dedup_key(alert: &Alert) -> String {
+    if let Some(id) = alert.id.as_deref().filter(|id| !id.is_empty()) {
+        format!("id:{id}")
+    } else {
+        format!("{}\0{:?}\0{}\0{}", alert.machine, alert.thread, alert.title, alert.text)
+    }
+}
+
 /// Hand on what a session hears until it stops (or the line is dropped).
 /// When a session ends, its alerts close and its state says `Stopped`, in
 /// either order: the `Stopped` is said whichever comes first.
@@ -87,11 +100,26 @@ async fn forward(
 ) {
     let mut was: Option<Heard> = None;
     let mut alerts_open = true;
+    let mut seen: VecDeque<(String, Instant)> = VecDeque::with_capacity(DEDUP_CAP);
     loop {
         tokio::select! {
             _ = ended.changed() => return,
             alert = alerts.recv(), if alerts_open => match alert {
-                Some(alert) => heard(Heard::Alert(alert)),
+                Some(alert) => {
+                    let now = Instant::now();
+                    while seen.front().is_some_and(|(_, at)| now.duration_since(*at) >= DEDUP_WINDOW) {
+                        seen.pop_front();
+                    }
+                    let key = alert_dedup_key(&alert);
+                    if seen.iter().any(|(existing, _)| existing == &key) {
+                        continue;
+                    }
+                    if seen.len() >= DEDUP_CAP {
+                        seen.pop_front();
+                    }
+                    seen.push_back((key, now));
+                    heard(Heard::Alert(alert));
+                }
                 // (The session has ended: its state is still to be heard.)
                 None => alerts_open = false,
             },
@@ -156,5 +184,56 @@ mod tests {
                 "alerts first: {alerts_first}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_alerts_by_id_or_fallback_are_forwarded_once() {
+        let (alert_tx, alert_rx) = mpsc::unbounded_channel::<Alert>();
+        let (state_tx, state_rx) = watch::channel(State::Connecting);
+        let (_end, ended) = watch::channel(());
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let keep = said.clone();
+        let task =
+            tokio::spawn(forward(alert_rx, state_rx, ended, move |heard| keep.lock().unwrap().push(heard)));
+
+        let first = Alert {
+            id: Some("alert-1".into()),
+            machine: "m1".into(),
+            name: "PC".into(),
+            thread: Some("t1".into()),
+            title: "Finished: Build".into(),
+            text: "Done.".into(),
+        };
+        let dup_same_id = Alert { title: "Finished: Build (retry)".into(), ..first.clone() };
+        let distinct_id = Alert { id: Some("alert-2".into()), ..first.clone() };
+        let no_id = Alert { id: None, ..first.clone() };
+        let dup_no_id = no_id.clone();
+
+        alert_tx.send(first.clone()).unwrap();
+        alert_tx.send(dup_same_id).unwrap();
+        alert_tx.send(distinct_id.clone()).unwrap();
+        alert_tx.send(no_id.clone()).unwrap();
+        alert_tx.send(dup_no_id).unwrap();
+        drop(alert_tx);
+        // Let `forward` drain the closed alerts channel before signaling Stopped.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state_tx.send_replace(State::Stopped { why: "done".into() });
+        drop(state_tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("forward did not finish")
+            .unwrap();
+
+        let forwarded: Vec<Alert> = said
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| match item {
+                Heard::Alert(alert) => Some(alert.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forwarded, vec![first, distinct_id, no_id]);
     }
 }

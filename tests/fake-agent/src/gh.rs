@@ -126,9 +126,30 @@ pub fn run(folder: &Path, args: &[String]) -> i32 {
             1
         }
         ["pr", "view", ..] => view(folder, args),
+        ["pr", "checks", ..] => checks(folder),
         ["pr", "create", ..] => {
             println!("Creating pull request for the branch into main\n\n{CREATED}");
             0
+        }
+        ["api", endpoint, ..] if endpoint.ends_with("/comments") => {
+            match std::fs::read_to_string(folder.join("pr-inline-comments.json")) {
+                Ok(json) => {
+                    println!("{}", json.trim());
+                    0
+                }
+                Err(_) => {
+                    println!("[]");
+                    0
+                }
+            }
+        }
+        ["run", "rerun", ..] => {
+            if folder.join("run-rerun-fail").exists() {
+                eprintln!("could not re-run workflow");
+                1
+            } else {
+                0
+            }
         }
         // What `pr view` starts when it is to hang (see the top).
         ["hang-child"] => hang(folder, "hang-child.pid"),
@@ -175,6 +196,18 @@ fn view(folder: &Path, args: &[String]) -> i32 {
         eprintln!("Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.");
         return 4;
     }
+    if args.windows(2).any(|w| w[0] == "--json" && w[1] == "comments,reviews") {
+        return match std::fs::read_to_string(folder.join("pr-comments.json")) {
+            Ok(json) => {
+                println!("{}", json.trim());
+                0
+            }
+            Err(_) => {
+                println!(r#"{{"comments":[],"reviews":[]}}"#);
+                0
+            }
+        };
+    }
     match std::fs::read_to_string(folder.join("pr-view.json")) {
         Ok(json) => {
             println!("{}", json.trim());
@@ -182,6 +215,23 @@ fn view(folder: &Path, args: &[String]) -> i32 {
         }
         Err(_) => {
             eprintln!("no pull requests found for branch \"the-branch\"");
+            1
+        }
+    }
+}
+
+fn checks(folder: &Path) -> i32 {
+    let code = std::fs::read_to_string(folder.join("pr-checks-exit"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    match std::fs::read_to_string(folder.join("pr-checks.json")) {
+        Ok(json) => {
+            println!("{}", json.trim());
+            code
+        }
+        Err(_) => {
+            eprintln!("no checks reported on the branch");
             1
         }
     }

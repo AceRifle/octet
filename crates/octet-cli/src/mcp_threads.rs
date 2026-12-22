@@ -18,7 +18,10 @@ use octet_engine::client::NewThread;
 use octet_routing::resolve::{resolve_choice, with_effort, Choice};
 use serde_json::{json, Value};
 
-use crate::mcp::{lock, watch_from, Out, Running};
+use crate::mcp::{lock, watch_from, Out, Running, RunningTarget, WatchOptions};
+
+const MACHINE_DESC: &str =
+    "Optional. Name or ID of another computer in your Octet Connect. Leave out for this computer.";
 
 /// Maximum characters returned by `thread_read` or `thread_diff` so a single
 /// tool call never floods the calling model's context window.
@@ -36,13 +39,18 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
             "title": "List threads",
             "description": "List Octet threads with their IDs, titles, statuses, models, and branches. \
                 Shows your own thread ID at the top. Defaults to threads in this project; set `project` \
-                to false to list threads across all projects, or pass `query` to search titles and messages.",
+                to false to list threads across all projects, pass `project_dir` to filter to one folder, \
+                `query` to search titles and messages, or `machine` to list threads on another computer in Connect.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": {
                         "type": "boolean",
-                        "description": "Optional, true when left out. Only list threads in this project folder.",
+                        "description": "Optional, true when left out (false when `query` or `machine` is set). Only list threads in this project folder.",
+                    },
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Optional. Only list threads in this specific project folder path.",
                     },
                     "include_archived": {
                         "type": "boolean",
@@ -55,6 +63,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                     "query": {
                         "type": "string",
                         "description": "Optional. Search threads by words in titles or messages.",
+                    },
+                    "machine": {
+                        "type": "string",
+                        "description": MACHINE_DESC,
                     },
                 },
                 "additionalProperties": false,
@@ -84,6 +96,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                         "type": "boolean",
                         "description": "Optional, false when left out. Also include tool call and result summaries.",
                     },
+                    "machine": {
+                        "type": "string",
+                        "description": MACHINE_DESC,
+                    },
                 },
                 "required": ["thread"],
                 "additionalProperties": false,
@@ -106,6 +122,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                     "stat_only": {
                         "type": "boolean",
                         "description": "Optional, false when left out. Only return the list of changed files without the full patch.",
+                    },
+                    "machine": {
+                        "type": "string",
+                        "description": MACHINE_DESC,
                     },
                 },
                 "required": ["thread"],
@@ -156,6 +176,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                             "type": "boolean",
                             "description": "Optional, false when left out. When `prompt` is set and `wait` is true, wait for its turn to finish and return its reply.",
                         },
+                        "machine": {
+                            "type": "string",
+                            "description": MACHINE_DESC,
+                        },
                     },
                     "additionalProperties": false,
                 },
@@ -187,6 +211,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                             "type": "boolean",
                             "description": "Optional, false when left out. Wait for the target thread's turn to finish and return its answer.",
                         },
+                        "machine": {
+                            "type": "string",
+                            "description": MACHINE_DESC,
+                        },
                     },
                     "required": ["thread", "message"],
                     "additionalProperties": false,
@@ -204,6 +232,10 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                         "thread": {
                             "type": "string",
                             "description": "The target thread's ID (or unique prefix). Cannot be the current thread.",
+                        },
+                        "machine": {
+                            "type": "string",
+                            "description": MACHINE_DESC,
                         },
                     },
                     "required": ["thread"],
@@ -235,7 +267,8 @@ pub fn normalize_thread_ref(raw: &str) -> &str {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    debug_assert!(prefix.is_ascii());
+    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -288,20 +321,92 @@ pub async fn call_thread_tool(
     };
     let flag = |name: &str, default: bool| arguments[name].as_bool().unwrap_or(default);
 
-    let (client, mut notifications) = octet_engine::connect(paths).await?;
-    let all_threads = client.threads(true).await?;
-    let current = all_threads.iter().find(|t| t.meta.id == current_thread);
-    let read_only = current.is_some_and(|t| t.meta.read_only);
+    // Always read caller permissions/read_only from the local engine first
+    // before contacting any remote Connect machine.
+    let (local_client, local_notifications) = octet_engine::connect(paths).await?;
+    let local_threads = local_client.threads(true).await?;
+    let current = local_threads.iter().find(|t| t.meta.id == current_thread).cloned();
+    let read_only = current.as_ref().is_some_and(|t| t.meta.read_only);
+
+    let read_only_op = match tool {
+        "thread_list" | "thread_read" | "thread_diff" => true,
+        "thread_create" => {
+            if read_only {
+                bail!("A read-only thread cannot create other threads.");
+            }
+            false
+        }
+        "thread_send" => {
+            if read_only {
+                bail!("A read-only thread cannot send messages to other threads.");
+            }
+            false
+        }
+        "thread_stop" => {
+            if read_only {
+                bail!("A read-only thread cannot stop other threads.");
+            }
+            false
+        }
+        _ => bail!("Unknown thread tool `{tool}`."),
+    };
+
+    struct RemoteInfo {
+        id: String,
+        name: String,
+        copy: Option<bool>,
+    }
+
+    let (client, mut notifications, all_threads, remote) = match text("machine") {
+        Some(wanted) => match crate::reach::connect_machine(paths, &wanted, read_only_op).await? {
+            Some(conn) => {
+                let threads = conn.client.threads(true).await?;
+                let info = RemoteInfo { id: conn.machine_id, name: conn.machine_name, copy: conn.copy };
+                (conn.client, conn.notifications, threads, Some(info))
+            }
+            None => (local_client, local_notifications, local_threads, None),
+        },
+        None => (local_client, local_notifications, local_threads, None),
+    };
+    let machine_name = remote.as_ref().map(|r| r.name.as_str());
+    let machine_id = remote.as_ref().map(|r| r.id.as_str());
+    let is_remote = remote.is_some();
+    let with_copy_note = |body: String| -> String {
+        if let Some(RemoteInfo { name, copy: Some(closed), .. }) = &remote {
+            format!("{}\n\n{body}", crate::reach::reading_copy(name, *closed))
+        } else {
+            body
+        }
+    };
+    let machine_prefix = match machine_name {
+        Some(name) => format!("Machine: {name}\n"),
+        None => String::new(),
+    };
 
     match tool {
         "thread_list" => {
             let include_archived = flag("include_archived", false);
             let include_sub_agents = flag("include_sub_agents", false);
             let query = text("query");
-            // When searching with a query, default to searching all projects
-            // unless `project: true` was explicitly passed.
-            let same_project = arguments["project"].as_bool().unwrap_or(query.is_none());
-            let my_project = current.map(|t| t.meta.project_dir.as_path());
+            let filter_dir = text("project_dir").map(PathBuf::from);
+            // When `project_dir` is given, always filter to that path.
+            // On a remote machine without `project_dir`, default to all projects
+            // because the local calling thread's project path does not exist there.
+            // Locally without `project_dir`, default to this project unless `query` is set.
+            let same_project = if filter_dir.is_some() {
+                true
+            } else if is_remote {
+                false
+            } else {
+                arguments["project"].as_bool().unwrap_or(query.is_none())
+            };
+            let target_project = filter_dir.as_deref().or_else(|| {
+                if is_remote {
+                    None
+                } else {
+                    current.as_ref().map(|t| t.meta.project_dir.as_path())
+                }
+            });
 
             let snippets: HashMap<String, String> = match &query {
                 Some(q) => {
@@ -317,12 +422,13 @@ pub async fn call_thread_tool(
             let mut list: Vec<&ThreadSnapshot> = all_threads
                 .iter()
                 .filter(|t| include_archived || !t.meta.archived)
+                .filter(|t| t.meta.side_of.is_none())
                 .filter(|t| include_sub_agents || t.meta.parent.is_none())
                 .filter(|t| {
                     if !same_project {
                         return true;
                     }
-                    match my_project {
+                    match target_project {
                         Some(dir) => same_path(&t.meta.project_dir, dir),
                         None => true,
                     }
@@ -331,7 +437,7 @@ pub async fn call_thread_tool(
                 .collect();
             list.sort_by_key(|a| std::cmp::Reverse(a.meta.updated_at));
 
-            Ok((format_thread_list(current_thread, &list, &snippets), false))
+            Ok((with_copy_note(format_thread_list(current_thread, &list, &snippets, machine_name)), false))
         }
         "thread_read" => {
             let Some(wanted) = text("thread") else {
@@ -346,7 +452,16 @@ pub async fn call_thread_tool(
 
             let (snapshot, events) = client.subscribe(&target.meta.id, 0).await?;
             let _ = client.unsubscribe(&target.meta.id).await;
-            Ok((format_thread_transcript(&snapshot, events, limit, include_tools), false))
+            Ok((
+                with_copy_note(format_thread_transcript(
+                    &snapshot,
+                    events,
+                    limit,
+                    include_tools,
+                    machine_name,
+                )),
+                false,
+            ))
         }
         "thread_diff" => {
             let Some(wanted) = text("thread") else {
@@ -355,17 +470,23 @@ pub async fn call_thread_tool(
             let target = resolve_thread_id(&wanted, &all_threads)?;
             let stat_only = flag("stat_only", false);
             let diff = client.diff(&target.meta.id).await?;
-            Ok((format_thread_diff(target, &diff, stat_only), false))
+            Ok((with_copy_note(format_thread_diff(target, &diff, stat_only, machine_name)), false))
         }
         "thread_create" => {
-            if read_only {
-                bail!("A read-only thread cannot create other threads.");
-            }
-            let caller =
-                current.ok_or_else(|| anyhow!("Could not find the calling thread `{current_thread}`."))?;
+            let caller = current
+                .as_ref()
+                .ok_or_else(|| anyhow!("Could not find the calling thread `{current_thread}`."))?;
             let project_dir = match text("project_dir") {
                 Some(path) => PathBuf::from(path),
-                None => caller.meta.project_dir.clone(),
+                None => {
+                    if let Some(name) = machine_name {
+                        bail!(
+                            "Pass `project_dir` (a folder path on {name}) when creating a thread on another \
+                             computer. Use `thread_list` with `machine: \"{name}\"` to see projects there."
+                        );
+                    }
+                    caller.meta.project_dir.clone()
+                }
             };
             let isolation = match text("isolation").as_deref() {
                 None | Some("auto") => Some(Isolation::Auto),
@@ -374,7 +495,7 @@ pub async fn call_thread_tool(
                 Some(other) => bail!("Unknown isolation `{other}`. Use `auto`, `copy`, or `folder`."),
             };
             let (profile, target, account) =
-                resolve_thread_model(&client, caller, text("model"), text("effort")).await?;
+                resolve_thread_model(&client, caller, text("model"), text("effort"), is_remote).await?;
 
             let created = client
                 .start_thread(NewThread {
@@ -397,15 +518,35 @@ pub async fn call_thread_tool(
                 client.send(&id, &prompt).await?;
                 if wait {
                     let key = request_id.to_string();
-                    lock(running).insert(key.clone(), id.clone());
-                    let report = watch_from(paths, client, &mut notifications, &id, 0, progress, out).await;
+                    lock(running).insert(
+                        key.clone(),
+                        RunningTarget { thread: id.clone(), machine: machine_id.map(str::to_string) },
+                    );
+                    let report = watch_from(
+                        paths,
+                        client,
+                        &mut notifications,
+                        &id,
+                        WatchOptions {
+                            start_seq: 0,
+                            subject: "thread",
+                            machine: machine_name,
+                            awaiting_user_message: None,
+                        },
+                        progress,
+                        out,
+                    )
+                    .await;
                     lock(running).remove(&key);
                     let (reply, failed) = report?;
-                    return Ok((format!("Thread `{id}` ({shown_title}) finished:\n\n{reply}"), failed));
+                    return Ok((
+                        format!("{machine_prefix}Thread `{id}` ({shown_title}) finished:\n\n{reply}"),
+                        failed,
+                    ));
                 }
                 return Ok((
                     format!(
-                        "Started thread `{id}` (\"{shown_title}\") in {}.\n\
+                        "{machine_prefix}Started thread `{id}` (\"{shown_title}\") in {}.\n\
                          Use `thread_read` or `thread_diff` with thread `{id}` to inspect it.",
                         project_dir.display()
                     ),
@@ -414,7 +555,7 @@ pub async fn call_thread_tool(
             }
             Ok((
                 format!(
-                    "Created thread `{id}` (\"{shown_title}\") in {}.\n\
+                    "{machine_prefix}Created thread `{id}` (\"{shown_title}\") in {}.\n\
                      Use `thread_send` with thread `{id}` to give it a task.",
                     project_dir.display()
                 ),
@@ -422,9 +563,6 @@ pub async fn call_thread_tool(
             ))
         }
         "thread_send" => {
-            if read_only {
-                bail!("A read-only thread cannot send messages to other threads.");
-            }
             let Some(wanted) = text("thread") else {
                 bail!("Pass the target thread's ID as `thread`.");
             };
@@ -432,7 +570,7 @@ pub async fn call_thread_tool(
                 bail!("Pass the message to send as `message`.");
             };
             let target = resolve_thread_id(&wanted, &all_threads)?;
-            if target.meta.id == current_thread {
+            if !is_remote && target.meta.id == current_thread {
                 bail!("A thread cannot send messages to itself.");
             }
             if target.meta.archived {
@@ -458,28 +596,47 @@ pub async fn call_thread_tool(
 
             if wait {
                 let key = request_id.to_string();
-                lock(running).insert(key.clone(), target_id.clone());
-                let report =
-                    watch_from(paths, client, &mut notifications, &target_id, start_seq, progress, out).await;
+                lock(running).insert(
+                    key.clone(),
+                    RunningTarget { thread: target_id.clone(), machine: machine_id.map(str::to_string) },
+                );
+                let report = watch_from(
+                    paths,
+                    client,
+                    &mut notifications,
+                    &target_id,
+                    WatchOptions {
+                        start_seq,
+                        subject: "thread",
+                        machine: machine_name,
+                        awaiting_user_message: (!steer).then_some(message.as_str()),
+                    },
+                    progress,
+                    out,
+                )
+                .await;
                 lock(running).remove(&key);
                 let (reply, failed) = report?;
-                return Ok((format!("Thread `{target_id}` (\"{title}\") replied:\n\n{reply}"), failed));
+                return Ok((
+                    format!("{machine_prefix}Thread `{target_id}` (\"{title}\") replied:\n\n{reply}"),
+                    failed,
+                ));
             }
-            Ok((format!("Sent message to thread `{target_id}` (\"{title}\")."), false))
+            Ok((format!("{machine_prefix}Sent message to thread `{target_id}` (\"{title}\")."), false))
         }
         "thread_stop" => {
-            if read_only {
-                bail!("A read-only thread cannot stop other threads.");
-            }
             let Some(wanted) = text("thread") else {
                 bail!("Pass the target thread's ID as `thread`.");
             };
             let target = resolve_thread_id(&wanted, &all_threads)?;
-            if target.meta.id == current_thread {
+            if !is_remote && target.meta.id == current_thread {
                 bail!("A thread cannot stop itself.");
             }
             client.interrupt(&target.meta.id).await?;
-            Ok((format!("Stopped thread `{}` (\"{}\").", target.meta.id, target.meta.title), false))
+            Ok((
+                format!("{machine_prefix}Stopped thread `{}` (\"{}\").", target.meta.id, target.meta.title),
+                false,
+            ))
         }
         _ => bail!("Unknown thread tool `{tool}`."),
     }
@@ -490,8 +647,14 @@ async fn resolve_thread_model(
     caller: &ThreadSnapshot,
     model: Option<String>,
     effort: Option<String>,
+    is_remote: bool,
 ) -> Result<(Option<String>, Option<octet_core::model::Target>, Option<String>)> {
     let Some(model_text) = model else {
+        if is_remote {
+            // Do not pass local account/profile/target IDs to a remote computer;
+            // let the remote engine choose its own valid default.
+            return Ok((None, None, None));
+        }
         let mut target = caller.meta.target.clone();
         if let Some(effort) = effort {
             let catalogs = client.catalog(false).await.unwrap_or_default();
@@ -506,7 +669,7 @@ async fn resolve_thread_model(
         Choice::Target(target) => {
             let target = with_effort(target, &catalogs, effort.as_deref());
             let accounts = client.accounts().await.unwrap_or_default();
-            let account = if target.provider == caller.meta.target.provider {
+            let account = if !is_remote && target.provider == caller.meta.target.provider {
                 caller.meta.account.clone()
             } else {
                 accounts.iter().find(|a| a.provider == target.provider && !a.paused).map(|a| a.id.clone())
@@ -516,12 +679,35 @@ async fn resolve_thread_model(
     }
 }
 
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+fn normalize_path_for_compare(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
     } else {
-        a == b
+        raw.into_owned()
+    };
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
     }
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
 fn status_word(status: ThreadStatus) -> &'static str {
@@ -537,8 +723,12 @@ pub fn format_thread_list(
     current_thread: &str,
     threads: &[&ThreadSnapshot],
     snippets: &HashMap<String, String>,
+    machine: Option<&str>,
 ) -> String {
-    let mut out = format!("Current thread: {current_thread}\n");
+    let mut out = match machine {
+        Some(name) => format!("Machine: {name}\nCurrent thread (local): {current_thread}\n"),
+        None => format!("Current thread: {current_thread}\n"),
+    };
     if threads.is_empty() {
         out.push_str("\nNo matching threads found.");
         return out;
@@ -546,7 +736,7 @@ pub fn format_thread_list(
     out.push_str(&format!("\nThreads ({}):\n", threads.len()));
     for thread in threads {
         let meta = &thread.meta;
-        let current_tag = if meta.id == current_thread { " (current)" } else { "" };
+        let current_tag = if machine.is_none() && meta.id == current_thread { " (current)" } else { "" };
         let archived_tag = if meta.archived { " [archived]" } else { "" };
         let parent_tag = match &meta.parent {
             Some(parent) => format!(" [sub-agent of {parent}]"),
@@ -581,10 +771,15 @@ pub fn format_thread_transcript(
     events: Vec<Event>,
     limit: usize,
     include_tools: bool,
+    machine: Option<&str>,
 ) -> String {
     let meta = &snapshot.meta;
+    let machine_line = match machine {
+        Some(name) => format!("Machine: {name}\n"),
+        None => String::new(),
+    };
     let mut header = format!(
-        "Thread: {}\nTitle: {}\nStatus: {}\nProject: {}\nModel: {}",
+        "{machine_line}Thread: {}\nTitle: {}\nStatus: {}\nProject: {}\nModel: {}",
         meta.id,
         meta.title,
         status_word(meta.status),
@@ -657,9 +852,18 @@ pub fn format_thread_transcript(
     clip(&full, MAX_OUTPUT_CHARS)
 }
 
-pub fn format_thread_diff(target: &ThreadSnapshot, diff: &DiffView, stat_only: bool) -> String {
+pub fn format_thread_diff(
+    target: &ThreadSnapshot,
+    diff: &DiffView,
+    stat_only: bool,
+    machine: Option<&str>,
+) -> String {
+    let machine_line = match machine {
+        Some(name) => format!("Machine: {name}\n"),
+        None => String::new(),
+    };
     let mut out = format!(
-        "Thread: {} (\"{}\")\nWork dir: {}",
+        "{machine_line}Thread: {} (\"{}\")\nWork dir: {}",
         target.meta.id,
         target.meta.title,
         diff.work_dir.display()
@@ -738,10 +942,16 @@ mod tests {
                 title_auto: false,
                 no_project: false,
                 asks_question: false,
+                last_stop: None,
+                extra_dirs: Vec::new(),
+                side_of: None,
+                side_history_seq: None,
+                muted: false,
             },
             queue: Vec::new(),
             usage: None,
             queue_held: false,
+            draft: None,
         }
     }
 
@@ -796,9 +1006,86 @@ mod tests {
             ev(5, EventKind::said("second", false, Vec::new())),
             ev(6, EventKind::AssistantMessage { text: "answer 2".into() }),
         ];
-        let text = format_thread_transcript(&thread, events, 2, false);
+        let text = format_thread_transcript(&thread, events, 2, false, None);
         assert!(text.contains("2 earlier items omitted"), "{text}");
         assert!(text.contains("second") && text.contains("answer 2"), "{text}");
         assert!(!text.contains("mistake"), "{text}");
+    }
+
+    #[test]
+    fn formatters_include_machine_header_and_omit_current_tag_on_remote() {
+        let thread = sample_thread("t-1", "Remote thread");
+        let list = format_thread_list("t-1", &[&thread], &HashMap::new(), Some("Server"));
+        assert!(list.starts_with("Machine: Server\n"), "{list}");
+        assert!(!list.contains("(current)"), "remote thread should not be marked current:\n{list}");
+
+        let local_list = format_thread_list("t-1", &[&thread], &HashMap::new(), None);
+        assert!(!local_list.contains("Machine:"), "{local_list}");
+        assert!(local_list.contains("(current)"), "{local_list}");
+
+        let transcript = format_thread_transcript(&thread, Vec::new(), 10, false, Some("Server"));
+        assert!(transcript.starts_with("Machine: Server\nThread: t-1"), "{transcript}");
+
+        let diff = DiffView {
+            work_dir: PathBuf::from("/work/app"),
+            branch: Some("main".into()),
+            ..Default::default()
+        };
+        let diff_text = format_thread_diff(&thread, &diff, false, Some("Server"));
+        assert!(diff_text.starts_with("Machine: Server\nThread: t-1"), "{diff_text}");
+    }
+
+    #[test]
+    fn normalize_thread_ref_handles_non_ascii_without_panicking() {
+        assert_eq!(normalize_thread_ref("你好"), "你好");
+        assert_eq!(normalize_thread_ref("🚀test"), "🚀test");
+        assert_eq!(normalize_thread_ref("MCP:你好"), "你好");
+        assert_eq!(normalize_thread_ref("Thread_🚀test"), "🚀test");
+    }
+
+    #[test]
+    fn same_path_normalizes_verbatim_prefix_and_slashes() {
+        use std::path::Path;
+        assert!(same_path(Path::new(r"\\?\C:\work\app"), Path::new(r"C:\work\app\")));
+        assert!(same_path(Path::new(r"\\?\C:\work\app\"), Path::new("C:/work/app")));
+        assert!(same_path(Path::new("/work/app/"), Path::new("/work/app")));
+        assert!(!same_path(Path::new("/work/app"), Path::new("/work/other")));
+        if cfg!(windows) {
+            assert!(same_path(Path::new(r"C:\Work\App"), Path::new(r"c:/work/app/")));
+        }
+    }
+
+    #[test]
+    fn all_thread_tools_expose_machine_and_thread_list_exposes_project_dir() {
+        let full = thread_tools(false);
+        assert_eq!(full.len(), 6);
+        for tool in &full {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let props = schema["properties"].as_object().unwrap();
+            assert_eq!(
+                props.get("machine").and_then(|v| v["type"].as_str()),
+                Some("string"),
+                "{name} missing optional machine"
+            );
+        }
+        let list = full.iter().find(|t| t["name"] == "thread_list").unwrap();
+        assert_eq!(
+            list["inputSchema"]["properties"]["project_dir"]["type"].as_str(),
+            Some("string"),
+            "thread_list missing optional project_dir"
+        );
+
+        let ro = thread_tools(true);
+        assert_eq!(ro.len(), 3);
+        for tool in &ro {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["machine"]["type"].as_str(),
+                Some("string"),
+                "read-only {name} missing optional machine"
+            );
+        }
     }
 }

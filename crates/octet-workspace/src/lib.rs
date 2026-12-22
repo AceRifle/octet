@@ -33,12 +33,12 @@ pub mod github;
 pub mod send;
 pub mod together;
 
-pub use github::AsAccount;
+pub use github::{extract_actions_run_id, pull_request_details, rerun_failed_checks, AsAccount};
 
 pub use bring::{bring_ignored, Brought, Limits, BRING_LIMITS, INCLUDE_FILE};
 pub use clone::{
-    check_address, check_branch, clone, gh_status, git_version, is_clone_of, origin, project_name, Cloned,
-    Cloning, GhStatus, SAID_EVERY, STOPPED,
+    check_address, check_branch, clone, gh_status, git_version, is_clone_of, origin, project_name,
+    remove_folder, Cloned, Cloning, GhStatus, SAID_EVERY, STOPPED,
 };
 pub use send::{check_place, pack, unpack, Packing, Unpacking, EXCLUDE_MOST, SEND_STOPPED};
 
@@ -246,6 +246,15 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
         command.arg("--force");
     }
     command.arg(path);
+    run(command)?;
+    Ok(())
+}
+
+/// Repair git's links between a moved repository (`repo`) and an existing
+/// worktree (`path`). Best-effort after a project folder moves on disk.
+pub fn repair_worktree(repo: &Path, path: &Path) -> Result<()> {
+    let mut command = git_command(repo);
+    command.args(["worktree", "repair"]).arg(path);
     run(command)?;
     Ok(())
 }
@@ -702,9 +711,7 @@ fn look_with(
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(pipe) = pipe {
             std::thread::spawn(move || {
-                let mut said = Vec::new();
-                let _ = pipe.take(SAID_MOST).read_to_end(&mut said);
-                let _ = tx.send(String::from_utf8_lossy(&said).into_owned());
+                let _ = tx.send(read_capped(pipe, SAID_MOST));
             });
         }
         rx
@@ -730,6 +737,20 @@ fn look_with(
         return read_pull_request(&said).map_or(PullRequestLook::Unknown, PullRequestLook::Found);
     }
     after_failure(status.code(), &complained)
+}
+
+/// Read at most `limit` bytes from `pipe` and decode as UTF-8 without
+/// splitting a multi-byte character at the cap boundary.
+pub(crate) fn read_capped(pipe: impl std::io::Read, limit: u64) -> String {
+    use std::io::Read;
+    let mut said = Vec::new();
+    let _ = pipe.take(limit).read_to_end(&mut said);
+    let slice = if said.len() as u64 == limit {
+        octet_core::text::trim_trailing_incomplete_utf8(&said)
+    } else {
+        &said
+    };
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 /// `gh pr view` in `dir`, as [`look_with`] starts it. The git it runs to
@@ -1419,6 +1440,17 @@ mod tests {
         // The temp folder itself is not expected to be inside a repository.
         if repo_root(&dir).is_none() {
             assert!(snapshot(&dir, "x", "refs/octet/checkpoints/x").is_err());
+        }
+    }
+
+    #[test]
+    fn read_capped_never_splits_multibyte_utf8() {
+        for sample in ["é", "你好", "🚀"] {
+            let full = sample.repeat(10);
+            for limit in 1..=12u64 {
+                let text = read_capped(std::io::Cursor::new(full.as_bytes()), limit);
+                assert!(!text.contains('\u{FFFD}'), "sample={sample:?} limit={limit} text={text:?}");
+            }
         }
     }
 }

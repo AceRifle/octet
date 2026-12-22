@@ -16,10 +16,22 @@ export const ASK_AFTER_MS = 5 * 60 * 1000;
 export const CARD_TITLE = "Usage";
 export const CHECK_NOW = "Check now";
 export const NO_READING = "No reading yet";
-export const SIGNED_OUT = "Signed out — sign in again";
-export const SIGN_IN_AGAIN = "Sign in";
+export const SIGNED_OUT = "Signed out.";
+export const SIGN_IN_AGAIN = "Sign in again";
 export const PAID_PER_USE = "Paid per use";
 export const ALL_USAGE = "All usage";
+
+/** What is said under an account whose last check got no reading. `program`: the program's name. */
+export function noAnswerWords(account: Account, program: string): string {
+  return account.kind === "api_key"
+    ? "No answer from the service just now."
+    : `No answer from ${program} just now. If this keeps happening, sign in again.`;
+}
+
+/** True when the last check got no reading for this account and no stronger notice is shown. */
+export function checkFailed(account: Account): boolean {
+  return account.usage_check_failed === true && account.signed_out !== true && !account.paused;
+}
 
 /** "checked 5m ago", "checked just now". */
 export function ageWords(when: string, now = Date.now()): string {

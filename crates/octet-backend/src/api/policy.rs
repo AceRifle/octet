@@ -16,13 +16,23 @@ pub struct Place {
     pub path: PathBuf,
     /// Inside the project folder, links followed.
     pub inside: bool,
+    /// Inside one of the thread's linked extra read-context folders, links followed.
+    pub in_extra: bool,
 }
 
 /// Work out where `given` really points. Relative paths start at `cwd`.
 /// Whether it is inside the project is decided on the real location: links
 /// are followed, and for something that does not exist yet its nearest
 /// existing folder decides, so neither `..` nor a link leads outside unseen.
+#[cfg(test)]
 pub fn locate(cwd: &Path, given: &str) -> Result<Place, String> {
+    locate_with_extras(cwd, &[], given)
+}
+
+/// Like [`locate`], also reporting whether the resolved path falls inside any
+/// linked extra read-context folder (`in_extra`). `inside` remains strictly
+/// whether the path is inside `cwd`.
+pub fn locate_with_extras(cwd: &Path, extra_dirs: &[PathBuf], given: &str) -> Result<Place, String> {
     let given = given.trim();
     if given.is_empty() {
         return Err("No path was given.".into());
@@ -54,7 +64,9 @@ pub fn locate(cwd: &Path, given: &str) -> Result<Place, String> {
         }
     }
     let inside = path.starts_with(&root);
-    Ok(Place { path, inside })
+    let in_extra =
+        extra_dirs.iter().any(|dir| dir.canonicalize().is_ok_and(|extra_root| path.starts_with(&extra_root)));
+    Ok(Place { path, inside, in_extra })
 }
 
 /// How a path is shown to the model and the user: below the working folder
@@ -451,5 +463,46 @@ mod tests {
         ] {
             assert!(!is_read_only_command(command), "{command}");
         }
+    }
+
+    #[test]
+    fn extra_dirs_allow_reads_but_keep_writes_outside_project() {
+        let root = scratch("extra_dirs_policy");
+        let project = root.join("project");
+        let extra = root.join("extra_docs");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let extra_file = extra.join("spec.md");
+        std::fs::write(&extra_file, "hello").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "nope").unwrap();
+
+        let place_extra =
+            locate_with_extras(&project, std::slice::from_ref(&extra), extra_file.to_str().unwrap()).unwrap();
+        assert!(!place_extra.inside, "extra dir is not inside the project folder");
+        assert!(place_extra.in_extra, "extra dir must be recognized as in_extra");
+
+        // Read in extra dir is treated as inside-allowed across all modes.
+        let read_access = Access::Read { inside: place_extra.inside || place_extra.in_extra };
+        for mode in [Ask, AcceptEdits, Plan, FullAuto] {
+            assert_eq!(decide(mode, false, read_access), Verdict::Allow);
+            assert_eq!(decide(mode, true, read_access), Verdict::Allow);
+        }
+
+        // Write in extra dir MUST still use `place.inside` only (outside-project!).
+        let write_access = Access::Write { inside: place_extra.inside };
+        assert!(matches!(decide(FullAuto, false, write_access), Verdict::Refuse(_)));
+        assert_eq!(decide(Ask, false, write_access), Verdict::Ask("write:outside"));
+        assert_eq!(decide(AcceptEdits, false, write_access), Verdict::Ask("write:outside"));
+        assert!(matches!(decide(Plan, false, write_access), Verdict::Refuse(_)));
+
+        // Unlinked outside folder is neither inside nor in_extra.
+        let place_out = locate_with_extras(&project, &[extra], outside_file.to_str().unwrap()).unwrap();
+        assert!(!place_out.inside);
+        assert!(!place_out.in_extra);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

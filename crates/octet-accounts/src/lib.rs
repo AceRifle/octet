@@ -38,7 +38,11 @@ pub fn sign_in(provider: &ProviderSpec, profile_dir: Option<&Path>, options: Sig
     let mut command = program.std_command();
     match provider.id {
         "claude" => {
-            command.args(["auth", "login", "--claudeai"]);
+            command.env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT).args([
+                "auth",
+                "login",
+                "--claudeai",
+            ]);
         }
         "codex" => {
             command.arg("login");
@@ -94,16 +98,43 @@ pub async fn identity(provider: &ProviderSpec, profile_dir: Option<&Path>) -> Re
 }
 
 async fn claude_identity(profile_dir: Option<&Path>) -> Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
     let mut command = find_program(&CLAUDE)?.command();
-    command.args(["auth", "status", "--json"]).stdin(std::process::Stdio::null());
+    command
+        .current_dir(std::env::temp_dir())
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT)
+        .args(["auth", "status", "--json"])
+        .stdin(std::process::Stdio::null());
     if let Some(profile) = profile_dir {
         command.env(CLAUDE.profile_env, profile);
     }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut run =
+        octet_backend::process::ShortRun::new(command.spawn().context("could not start Claude Code")?);
+    let mut stdout = run.child().stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+    let mut stderr = run.child().stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
+    let asked = async {
+        let read_out = async {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes).await;
+            bytes
+        };
+        let drain_err = async {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes).await;
+        };
+        let (out, (), status) = tokio::join!(read_out, drain_err, run.child().wait());
+        status.map(|status| (status, out))
+    };
+    let (status, out) = tokio::time::timeout(std::time::Duration::from_secs(30), asked)
         .await
         .map_err(|_| anyhow!("Claude Code took too long to answer"))?
         .context("could not start Claude Code")?;
-    Ok(parse_claude_status(&String::from_utf8_lossy(&output.stdout), output.status.success()))
+    run.end().await;
+    Ok(parse_claude_status(&String::from_utf8_lossy(&out), status.success()))
 }
 
 fn parse_claude_status(stdout: &str, succeeded: bool) -> Option<String> {
@@ -135,21 +166,28 @@ pub fn connected_already(spec: &ProviderSpec) -> String {
 
 /// The name a new subscription account gets when the user gave none: who
 /// signed in (the part of `identity` before any plan, e.g. the email), or
-/// the program's name where it does not say who. A name that is taken
-/// already gets a number.
+/// the program's name where it does not say who. When that name is taken
+/// already, the whole identity (with its plan, e.g. `me@example.com (max)`)
+/// is used if it has one and is free; only when that is taken too does it
+/// get a number.
 pub fn default_label(spec: &ProviderSpec, identity: &str, accounts: &[Account]) -> String {
     // (Antigravity's sign-in is still checked its old way, which says
     // "Google account …".)
-    let who = if spec.is_acp() && !spec.old_adapter {
+    let unnamed = spec.is_acp() && !spec.old_adapter;
+    let who = if unnamed {
         spec.name.to_string()
     } else {
-        identity.split(" (").next().unwrap_or(identity).to_string()
+        identity.split(" (").next().unwrap_or(identity).trim().to_string()
     };
-    if accounts.iter().any(|account| account.label == who) {
-        format!("{who} {}", accounts.iter().filter(|account| account.provider == spec.id).count() + 1)
-    } else {
-        who
+    let taken = |label: &str| accounts.iter().any(|account| account.label == label);
+    if !taken(&who) {
+        return who;
     }
+    let full = identity.trim();
+    if !unnamed && full != who && !taken(full) {
+        return full.to_string();
+    }
+    format!("{who} {}", accounts.iter().filter(|account| account.provider == spec.id).count() + 1)
 }
 
 /// The name a subscription is signed in as, from what [`identity`] said
@@ -173,7 +211,7 @@ pub fn same_sign_in(one: &str, other: &str) -> bool {
 }
 
 /// The providers a subscription account can be added for.
-pub fn sign_in_providers() -> [&'static ProviderSpec; 8] {
+pub fn sign_in_providers() -> [&'static ProviderSpec; PROVIDERS.len()] {
     PROVIDERS
 }
 
@@ -215,5 +253,38 @@ mod tests {
         assert!(same_sign_in("me@example.com (max)", "ME@example.com (pro)"), "the plan is no part of it");
         assert!(!same_sign_in("me@example.com", "you@example.com"));
         assert!(!same_sign_in("signed in", "signed in"), "saying nobody twice is not the same person");
+    }
+
+    #[test]
+    fn default_label_uses_plan_before_a_number() {
+        let acct = |id: &str, provider: &str, label: &str| -> Account {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "provider": provider,
+                "kind": "subscription",
+                "label": label,
+                "created_at": "2026-12-01T09:00:00Z"
+            }))
+            .unwrap()
+        };
+        // Free name -> the name.
+        assert_eq!(default_label(&CLAUDE, "me@example.com (max)", &[]), "me@example.com");
+        // Name taken -> name with plan.
+        let one = vec![acct("a1", "claude", "me@example.com")];
+        assert_eq!(default_label(&CLAUDE, "me@example.com (max)", &one), "me@example.com (max)");
+        // Both taken -> the number.
+        let two = vec![acct("a1", "claude", "me@example.com"), acct("a2", "claude", "me@example.com (max)")];
+        assert_eq!(default_label(&CLAUDE, "me@example.com (max)", &two), "me@example.com 3");
+        // No plan part -> the number when taken.
+        assert_eq!(default_label(&CLAUDE, "me@example.com", &one), "me@example.com 2");
+        // A program that names nobody (ACP without old_adapter) -> as today.
+        let cursor = &octet_backend::provider::CURSOR;
+        assert!(cursor.is_acp() && !cursor.old_adapter);
+        assert_eq!(default_label(cursor, "signed in on this computer (Cursor Agent 1.4)", &[]), "Cursor");
+        let has_cursor = vec![acct("c1", "cursor", "Cursor")];
+        assert_eq!(
+            default_label(cursor, "signed in on this computer (Cursor Agent 1.4)", &has_cursor),
+            "Cursor 2"
+        );
     }
 }

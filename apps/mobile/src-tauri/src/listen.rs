@@ -13,6 +13,7 @@
 //! `stop` closes it. Nothing it hears is logged.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
@@ -27,8 +28,12 @@ use tokio::sync::mpsc;
 /// The line that runs: where it is told to check itself. Dropping it ends
 /// the line's thread, and the line with it.
 static RUNNING: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
+/// Monotonic generation counter: a dying listener thread whose generation no
+/// longer matches never fires a duplicate JNI callback after a stop/restart.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn stop_running() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut running) = RUNNING.lock() {
         running.take();
     }
@@ -66,6 +71,7 @@ pub extern "system" fn Java_app_octet_mobile_Listener_start<'l>(
         return said(&mut env, "The quiet line could not reach the app.");
     };
     stop_running();
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => return said(&mut env, &format!("{err:#}")),
@@ -73,7 +79,12 @@ pub extern "system" fn Java_app_octet_mobile_Listener_start<'l>(
     // Opened here, so that an address Octet would not connect to is said at once.
     let listening = {
         let _inside = runtime.enter();
-        listen(&joined, key, None, move |heard| tell(&vm, &events, heard))
+        listen(&joined, key, None, move |heard| {
+            if GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            tell(&vm, &events, heard);
+        })
     };
     let listening = match listening {
         Ok(listening) => listening,

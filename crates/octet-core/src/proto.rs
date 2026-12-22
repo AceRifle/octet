@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ApprovalDecision, Event, EventKind, Question, QuestionAnswer, Usage};
+pub use crate::model::ThreadDraft;
 use crate::model::{
     Account, AccountId, AccountKind, AgentInfo, Attachment, CommandInfo, Isolation, LibraryAgent,
     LibraryItem, LibraryKind, McpServerInfo, PermissionMode, Profile, ProviderCatalog, ProviderId,
@@ -239,7 +240,52 @@ pub struct Welcome {
 ///   itself (`Request::OctetUpdateCheck`), install and hand over to a newer
 ///   version (`Request::OctetUpdate`, `Notification::OctetUpdate`), and keep
 ///   itself up to date automatically (`Settings::auto_update`)
-pub const CAPABILITIES: [&str; 45] = [
+/// - `sign_in_again`: an account of this computer whose sign-in ran out can
+///   be signed in again in its own folder without adding a new account
+///   (`SignInStart::again`)
+/// - `project_files`: a project in this computer's projects folder can be
+///   removed with its folder and files, deleted for good after its threads
+///   (`Request::ProjectRemove::files`, `ProjectInfo::files_removable`); a
+///   folder that could not be deleted whole is said
+///   (`Notification::ProjectFilesKept`)
+/// - `thread_sign_in`: a thread whose subscription account is signed out waits
+///   with `WaitReason::SignedOut`, holds messages sent meanwhile in its queue,
+///   and automatically carries on once the account signs in again
+/// - `extra_dirs`: extra folders can be linked to a project or thread as read
+///   context (`ThreadMeta::extra_dirs`, `Settings::project_extra_dirs`,
+///   `Request::ThreadExtraDirsSet`, `Request::ProjectExtraDirsSet`)
+/// - `auto_compact`: threads can compact automatically once their context
+///   reaches a chosen fullness (`Settings::auto_compact_percent`,
+///   `Settings::auto_compact_by_provider`)
+/// - `side_question`: a read-only side question thread can be opened beside an
+///   existing thread with its own model and a snapshot of the thread's history
+///   (`Request::ThreadSideCreate`, `ThreadMeta::side_of`, `ThreadMeta::side_history_seq`)
+/// - `project_relocate`: a thread without a git worktree copy can be moved to
+///   another project folder (`Request::ThreadMoveProject`), and a project whose
+///   folder moved on disk can be re-pointed to the new folder
+///   (`Request::ProjectRelocate`, `Response::ProjectRelocated`)
+/// - `draft_sync`: unsent composer drafts sync across devices via the thread's
+///   engine (`ThreadSnapshot::draft`, `Request::ThreadDraftSet`,
+///   `Response::ThreadDraft`, `Notification::ThreadDraft`)
+/// - `force_stop`: a hung or silent turn can be force-stopped immediately
+///   without waiting for graceful shutdown (`Request::ThreadForceStop`,
+///   `Notification::HelperSilent`, `EventKind::HelperSilent`)
+/// - `pr_extras`: checks and review comments of a thread's pull request can
+///   be inspected (`Request::PullRequestDetails`), and failed GitHub Actions
+///   workflow runs can be re-run (`Request::PullRequestRerunFailed`)
+/// - `port_forward`: a window on another computer can open a loopback-only
+///   TCP tunnel to a local dev server port on this computer
+///   (`Request::PortOpen`, `PortWrite`, `PortClose`; `Response::PortOpened`;
+///   `Notification::PortData`, `PortClosed`)
+/// - `alert_controls`: phone alerts can be paused while active at this
+///   computer (`Request::DesktopActive`, `Settings::alert_prefs`), filtered by
+///   kind (`AlertKind`), and muted per thread (`ThreadMeta::muted`,
+///   `Request::ThreadMute`)
+/// - `automation_extras`: automations can run once at a chosen date and time
+///   (`Schedule::Once`), reuse the same thread with a fresh conversation
+///   (`Automation::reuse_thread`, `Automation::thread_id`), and override
+///   reasoning effort (`Automation::effort`)
+pub const CAPABILITIES: [&str; 58] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -285,7 +331,26 @@ pub const CAPABILITIES: [&str; 45] = [
     "questions",
     "project_send",
     "self_update",
+    "sign_in_again",
+    "project_files",
+    "thread_sign_in",
+    "extra_dirs",
+    "auto_compact",
+    "side_question",
+    "project_relocate",
+    "draft_sync",
+    "force_stop",
+    "pr_extras",
+    "port_forward",
+    "alert_controls",
+    "automation_extras",
 ];
+
+/// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
+pub const PORT_WRITE_MAX_BYTES: usize = 64 * 1024;
+
+/// The largest unsent thread draft accepted by `Request::ThreadDraftSet` (256 KiB).
+pub const DRAFT_MAX_BYTES: usize = 256 * 1024;
 
 /// The longest a project's name may be, in characters (`Request::ProjectSet`).
 pub const PROJECT_NAME_MAX: usize = 80;
@@ -394,6 +459,20 @@ impl Request {
             // A piece that was taken already is taken again as nothing: the
             // copy knows by its own id and the piece's number.
             | Request::ProjectTake { .. }
+            // Setting the full list of extra context folders is idempotent.
+            | Request::ThreadExtraDirsSet { .. }
+            | Request::ProjectExtraDirsSet { .. }
+            // Moving a thread to a project folder is idempotent.
+            | Request::ThreadMoveProject { .. }
+            // Setting a thread's draft with a timestamp is idempotent (newest wins).
+            | Request::ThreadDraftSet { .. }
+            // Force-stopping an already stopped thread is idempotent.
+            | Request::ThreadForceStop { .. }
+            // Closing a forwarded tunnel is idempotent.
+            | Request::PortClose { .. }
+            // Muting/unmuting a thread and desktop-active heartbeats are idempotent.
+            | Request::ThreadMute { .. }
+            | Request::DesktopActive {}
             // A piece that was taken already is taken again as nothing: the
             // upload knows by its own id and the piece's number.
             | Request::AttachmentPut { .. }
@@ -441,6 +520,7 @@ impl Request {
             // What is known of the threads' branches and pull requests is
             // only read (a look it may start changes nothing either).
             | Request::PullRequests { .. }
+            | Request::PullRequestDetails { .. }
             // The versions of the programs are only read (a look it may
             // start changes nothing either).
             | Request::ProviderVersions { .. }
@@ -501,6 +581,7 @@ impl Request {
             | Request::Commit { thread, .. }
             | Request::Push { thread }
             | Request::PullRequest { thread, .. }
+            | Request::PullRequestRerunFailed { thread, .. }
             | Request::Merge { thread }
             // Bringing the project's work in twice brings it in once (the
             // second finds it there); undoing twice undoes once.
@@ -508,6 +589,7 @@ impl Request {
             | Request::ThreadUpdateUndo { thread }
             | Request::Rewind { thread, .. }
             | Request::Fork { thread, .. }
+            | Request::ThreadSideCreate { thread, .. }
             | Request::Compact { thread }
             | Request::Pin { thread, .. }
             | Request::MarkRead { thread, .. }
@@ -558,6 +640,8 @@ impl Request {
             | Request::ProjectSet { .. }
             // As `ThreadDelete`: answered as the first, its threads gone.
             | Request::ProjectRemove { .. }
+            // Sent again, it is answered as the first: one relocation.
+            | Request::ProjectRelocate { .. }
             // Sent again, it is answered as the first: one merge of the
             // threads, one check run, one push.
             | Request::ProjectMergeAll { .. }
@@ -583,7 +667,9 @@ impl Request {
             // with it), the secrets locked. No answer holds a value.
             | Request::SecretChange { .. }
             | Request::SecretRemove { .. }
-            | Request::SecretLock {} => Repeat::Engine,
+            | Request::SecretLock {}
+            // Opening a loopback port forward tunnel creates one tunnel.
+            | Request::PortOpen { .. } => Repeat::Engine,
 
             Request::TerminalInput { .. } | Request::SignInStart { .. } | Request::SignInCode { .. } => {
                 Repeat::Unwritten
@@ -633,6 +719,9 @@ impl Request {
             // question, and what it carries and answers is the AI's and the
             // person's business only: never written down.
             Request::AskTool { .. } => Repeat::Unwritten,
+            // Raw TCP bytes written to a forwarded loopback dev server:
+            // never logged or written down.
+            Request::PortWrite { .. } => Repeat::Unwritten,
         }
     }
 }
@@ -697,6 +786,10 @@ impl Request {
             // only a window at this computer reads, and dropping it cleans
             // that file up.
             Request::ProjectPack { .. } | Request::ProjectPackDrop { .. } => Access::Here,
+            // Desktop presence is reported only by windows sitting at this
+            // computer; another device through Connect must never mark this
+            // computer as active.
+            Request::DesktopActive {} => Access::Here,
 
             Request::ThreadList { .. }
             | Request::ThreadSubscribe { .. }
@@ -747,6 +840,7 @@ impl Request {
             // The branch of each thread and its pull request, as a thread's
             // own page shows them.
             | Request::PullRequests { .. }
+            | Request::PullRequestDetails { .. }
             // Which version of each program is here, and the newest one.
             | Request::ProviderVersions { .. }
             // Which version of Octet runs here, and whether a newer signed release is out.
@@ -784,6 +878,7 @@ impl Request {
             | Request::EditQueued { .. }
             | Request::Clear { .. }
             | Request::Interrupt { .. }
+            | Request::ThreadForceStop { .. }
             // Sending Octet's own message now, and calling the wait off.
             | Request::ContinueNow { .. }
             | Request::CancelWait { .. }
@@ -840,9 +935,11 @@ impl Request {
             | Request::Commit { .. }
             | Request::Push { .. }
             | Request::PullRequest { .. }
+            | Request::PullRequestRerunFailed { .. }
             | Request::Merge { .. }
             | Request::Rewind { .. }
             | Request::Fork { .. }
+            | Request::ThreadSideCreate { .. }
             | Request::SetHouseRules { .. }
             // As the working rules: what every thread's AI is offered.
             | Request::LibrarySave { .. }
@@ -855,6 +952,7 @@ impl Request {
             | Request::Remember { .. }
             | Request::Compact { .. }
             | Request::Pin { .. }
+            | Request::ThreadMute { .. }
             | Request::Import { .. }
             | Request::AutomationPut { .. }
             | Request::AutomationRemove { .. }
@@ -913,6 +1011,18 @@ impl Request {
             // Downloading, verifying and installing a signed Octet release on
             // this computer, then handing over to the new version.
             | Request::OctetUpdate {}
+            // Linking extra read-context folders changes a thread or project setting.
+            | Request::ThreadExtraDirsSet { .. }
+            | Request::ProjectExtraDirsSet { .. }
+            // Moving a thread to another project or re-pointing a moved project folder.
+            | Request::ThreadMoveProject { .. }
+            | Request::ProjectRelocate { .. }
+            // Updating a thread's unsent draft.
+            | Request::ThreadDraftSet { .. }
+            // Forwarding a local loopback dev server port over Connect.
+            | Request::PortOpen { .. }
+            | Request::PortWrite { .. }
+            | Request::PortClose { .. }
             // It starts a program of the account's (and uses a little of its
             // allowance).
             | Request::Propose { .. } => Access::Act,
@@ -1007,6 +1117,13 @@ pub enum Request {
         thread: ThreadId,
     },
     Interrupt {
+        thread: ThreadId,
+    },
+    /// Immediately kill a hung or silent turn without waiting for graceful
+    /// shutdown (`END_GRACE` / `INTERRUPT_GRACE`), falling back to killing the
+    /// runner process tree if it does not report `Idle` promptly.
+    /// Capability `force_stop`.
+    ThreadForceStop {
         thread: ThreadId,
     },
     /// The thread waits to carry on by itself (`ThreadMeta::waiting`):
@@ -1182,6 +1299,17 @@ pub enum Request {
         #[serde(default)]
         seq: Option<u64>,
     },
+    /// Open a read-only side question thread beside `thread`, starting with a
+    /// snapshot of `thread`'s conversation history and its own optional model/account/profile.
+    ThreadSideCreate {
+        thread: ThreadId,
+        #[serde(default)]
+        target: Option<Target>,
+        #[serde(default)]
+        account: Option<AccountId>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
     /// The skills a thread working in a project folder can use.
     Skills {
         #[serde(default)]
@@ -1288,6 +1416,15 @@ pub enum Request {
         thread: ThreadId,
         pinned: bool,
     },
+    /// Mute or unmute alerts for a single thread (capability `alert_controls`).
+    ThreadMute {
+        thread: ThreadId,
+        muted: bool,
+    },
+    /// Report that the person is actively using Octet at this computer,
+    /// pausing phone alerts for a short quiet window (`Access::Here`,
+    /// capability `alert_controls`).
+    DesktopActive {},
     /// The conversation of a thread as a Markdown document (answers with
     /// `text`).
     Export {
@@ -1420,6 +1557,14 @@ pub enum Request {
         /// (an older window): the code way, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         code_free: bool,
+        /// Sign this account of this computer in again, in the login folder it
+        /// has: the vendor's own sign-in runs there, the account keeps its id,
+        /// its name and its threads, and nothing is added. For an account whose
+        /// sign-in ran out. `label` is not used then, and `account` must be left
+        /// out. Left out: a new account, as before. (Capability `sign_in_again`;
+        /// an engine without it does not know the field and would add an account.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        again: Option<AccountId>,
     },
     /// The one-time code the vendor's page showed, for a sign-in that
     /// wants one (`SignInStep::wants_code`).
@@ -1866,6 +2011,18 @@ pub enum Request {
         #[serde(default)]
         fresh: bool,
     },
+    /// Inspect checks and review comments for a thread's pull request
+    /// (`Response::PullRequestDetails`). Capability `pr_extras`.
+    PullRequestDetails {
+        thread: ThreadId,
+    },
+    /// Re-run failed GitHub Actions workflow runs for a thread's pull request
+    /// (`Response::PullRequestRerun`). Capability `pr_extras`.
+    PullRequestRerunFailed {
+        thread: ThreadId,
+        #[serde(default)]
+        run_ids: Vec<String>,
+    },
     /// The version of each subscription's program installed here, the
     /// newest its maker has out and how it is updated, as far as the engine
     /// knows them now (`Response::ProviderVersions`). Answered at once,
@@ -1949,6 +2106,58 @@ pub enum Request {
     ThreadDeleteLook {
         thread: ThreadId,
     },
+    /// Set the extra context folders linked to a thread (`Response::Thread`).
+    /// Capability `extra_dirs`.
+    ThreadExtraDirsSet {
+        thread: ThreadId,
+        dirs: Vec<PathBuf>,
+    },
+    /// Set the extra context folders linked to a project (`Response::Settings`).
+    /// Capability `extra_dirs`.
+    ProjectExtraDirsSet {
+        project_dir: PathBuf,
+        dirs: Vec<PathBuf>,
+    },
+    /// Move an idle thread (without its own git worktree copy) to another
+    /// existing project folder (`Response::Thread`). Capability `project_relocate`.
+    ThreadMoveProject {
+        thread: ThreadId,
+        project_dir: PathBuf,
+    },
+    /// Re-point a project whose folder moved on disk from `from` to `to`,
+    /// migrating its threads, project settings, servers and automations and
+    /// repairing git worktrees (`Response::ProjectRelocated`). Capability
+    /// `project_relocate`.
+    ProjectRelocate {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// Save or clear a thread's unsent draft (`Response::ThreadDraft`).
+    /// Newest `updated_at` wins; an empty `text` clears the draft while
+    /// recording a tombstone timestamp. Capability `draft_sync`.
+    ThreadDraftSet {
+        thread: ThreadId,
+        text: String,
+        updated_at: DateTime<Utc>,
+    },
+    /// Open a loopback-only TCP tunnel to `127.0.0.1:<port>` (or `[::1]:<port>`
+    /// fallback on IPv4 refusal) on this computer (`Response::PortOpened`).
+    /// Capability `port_forward`.
+    PortOpen {
+        port: u16,
+    },
+    /// Write base64-encoded bytes (max [`PORT_WRITE_MAX_BYTES`] decoded) to an
+    /// open loopback tunnel owned by this connection. Never logged.
+    /// Capability `port_forward`.
+    PortWrite {
+        tunnel: String,
+        data: String,
+    },
+    /// Close an open loopback tunnel owned by this connection.
+    /// Capability `port_forward`.
+    PortClose {
+        tunnel: String,
+    },
     /// The projects of this computer (`Response::Projects`): every folder a
     /// thread works for (not a sub-agent's, not a thread without a
     /// project's own folder, never one of Octet's copies), and every folder
@@ -1981,14 +2190,23 @@ pub enum Request {
     /// Remove a project: every thread working for its folder is deleted
     /// exactly as `ThreadDelete` with `worktree` deletes it (archived ones
     /// and sub-agents too, each thread's own copy when it is its alone),
-    /// and its record is forgotten. The project's folder and its files are
-    /// never touched, whether the folder is there or not. Answered with the
-    /// new list (`Response::Projects`) once the threads are gone; every
-    /// window that asked for the projects is told (`Notification::Projects`),
-    /// and of each thread (`Notification::ThreadDeleted`). Capability
-    /// `project_pages`.
+    /// and its record is forgotten. Without `files` the project's folder
+    /// and its files are never touched, whether the folder is there or not.
+    /// Answered with the new list (`Response::Projects`) once the threads
+    /// are gone; every window that asked for the projects is told
+    /// (`Notification::Projects`), and of each thread
+    /// (`Notification::ThreadDeleted`). Capability `project_pages`.
     ProjectRemove {
         dir: PathBuf,
+        /// Also delete the project's folder and its files for good, after
+        /// its threads are gone, only when the folder may be deleted
+        /// (`ProjectInfo::files_removable`); otherwise refused before
+        /// anything is touched. A folder already gone counts as deleted. One
+        /// that could not be deleted whole leaves the project listed
+        /// (`Notification::ProjectFilesKept`), and the answer is still the
+        /// new list. Capability `project_files`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        files: bool,
     },
     /// A project's branch and its threads together (`Response::ProjectWork`):
     /// what each thread that has a copy of its own has to merge and whether
@@ -2703,6 +2921,12 @@ pub struct ProjectInfo {
     /// person's own setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_account: Option<String>,
+    /// This engine would delete the folder with the project
+    /// (`Request::ProjectRemove::files`): it is there, a real folder (not a
+    /// link) directly inside this computer's projects folder. Capability
+    /// `project_files`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub files_removable: bool,
 }
 
 impl Default for ProjectInfo {
@@ -2717,6 +2941,7 @@ impl Default for ProjectInfo {
             remote: None,
             over_ssh: false,
             github_account: None,
+            files_removable: false,
         }
     }
 }
@@ -3254,6 +3479,18 @@ pub struct Automation {
     /// When it runs next. Filled in by the engine; nothing while switched off.
     #[serde(default)]
     pub next_run: Option<DateTime<Utc>>,
+    /// Reuse the same thread on each run, clearing the conversation first.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reuse_thread: bool,
+    /// Reused thread's ID once created (when `reuse_thread` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Optional reasoning effort override for this automation (e.g. "low", "medium", "high").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Why the latest run was skipped or failed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// When an automation runs.
@@ -3270,6 +3507,8 @@ pub enum Schedule {
         #[serde(default)]
         days: Vec<u8>,
     },
+    /// Run once at a specific UTC instant (chosen in local date & time).
+    Once { at: DateTime<Utc> },
 }
 
 fn thirty() -> u32 {
@@ -3285,6 +3524,10 @@ pub struct Settings {
     pub failover: bool,
     #[serde(default = "yes")]
     pub notifications: bool,
+    /// Which alert kinds to send, and whether to pause phone alerts while
+    /// active at this computer (capability `alert_controls`). Shared.
+    #[serde(default)]
+    pub alert_prefs: AlertPrefs,
     /// Keep the computer from sleeping while threads are working.
     #[serde(default = "yes")]
     pub keep_awake: bool,
@@ -3398,6 +3641,102 @@ pub struct Settings {
     /// never shared.
     #[serde(default, skip_serializing_if = "RemovedBuiltins::is_empty")]
     pub removed_builtins: RemovedBuiltins,
+    /// Extra folders linked to a project as read context, keyed by the
+    /// project's folder path. Per machine, never shared across Connect.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_extra_dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// Automatically compact a thread after a completed turn once its context
+    /// reaches this fullness percentage (`50..=95`). `None` = off by default.
+    /// Shared across Connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_percent: Option<u8>,
+    /// Per-provider override for [`Self::auto_compact_percent`].
+    /// `Some(None)` disables auto-compact for that provider even when the
+    /// global threshold is set; `Some(Some(p))` uses `p` (`50..=95`). Shared.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_compact_by_provider: BTreeMap<String, Option<u8>>,
+}
+
+/// What kind of event caused an alert (`Notification::Alert::kind`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    Finished,
+    Approval,
+    Failed,
+    OutOfUsage,
+}
+
+/// Which alerts to send and whether to pause phone alerts while active at
+/// this computer (`Settings::alert_prefs`, capability `alert_controls`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AlertPrefs {
+    #[serde(default = "yes")]
+    pub finished: bool,
+    #[serde(default = "yes")]
+    pub approval: bool,
+    #[serde(default = "yes")]
+    pub failed: bool,
+    #[serde(default = "yes")]
+    pub out_of_usage: bool,
+    #[serde(default = "yes")]
+    pub quiet_at_desktop: bool,
+}
+
+impl Default for AlertPrefs {
+    fn default() -> Self {
+        Self { finished: true, approval: true, failed: true, out_of_usage: true, quiet_at_desktop: true }
+    }
+}
+
+impl AlertPrefs {
+    /// Whether alerts of `kind` are enabled.
+    pub fn allows(&self, kind: AlertKind) -> bool {
+        match kind {
+            AlertKind::Finished => self.finished,
+            AlertKind::Approval => self.approval,
+            AlertKind::Failed => self.failed,
+            AlertKind::OutOfUsage => self.out_of_usage,
+        }
+    }
+}
+
+/// Lowest allowed percentage for [`Settings::auto_compact_percent`].
+pub const AUTO_COMPACT_MIN: u8 = 50;
+/// Highest allowed percentage for [`Settings::auto_compact_percent`].
+pub const AUTO_COMPACT_MAX: u8 = 95;
+/// Plain-language error when an auto-compact fullness percentage is out of range.
+pub const AUTO_COMPACT_RANGE_ERR: &str = "Auto-compact fullness must be between 50% and 95%.";
+
+impl Settings {
+    /// Effective auto-compact threshold for `provider`, taking any per-provider
+    /// override (`Some(None)` = off, `Some(Some(p))` = `p%`) before the global
+    /// default [`Self::auto_compact_percent`].
+    pub fn auto_compact_for(&self, provider: &str) -> Option<u8> {
+        match self.auto_compact_by_provider.get(provider) {
+            Some(override_val) => *override_val,
+            None => self.auto_compact_percent,
+        }
+    }
+
+    /// Check that `auto_compact_percent` and every `Some(p)` in
+    /// `auto_compact_by_provider` lie within `AUTO_COMPACT_MIN..=AUTO_COMPACT_MAX`.
+    pub fn validate_auto_compact(&self) -> Result<(), &'static str> {
+        let valid = |p: u8| (AUTO_COMPACT_MIN..=AUTO_COMPACT_MAX).contains(&p);
+        if let Some(p) = self.auto_compact_percent {
+            if !valid(p) {
+                return Err(AUTO_COMPACT_RANGE_ERR);
+            }
+        }
+        for value in self.auto_compact_by_provider.values() {
+            if let Some(p) = *value {
+                if !valid(p) {
+                    return Err(AUTO_COMPACT_RANGE_ERR);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How long Octet waits for a limit to reset at the most
@@ -3465,6 +3804,7 @@ impl Default for Settings {
         Self {
             failover: false,
             notifications: true,
+            alert_prefs: AlertPrefs::default(),
             keep_awake: true,
             sub_agents: true,
             agent_models: BTreeMap::new(),
@@ -3488,6 +3828,9 @@ impl Default for Settings {
             provider_updates: true,
             auto_update: true,
             removed_builtins: RemovedBuiltins::default(),
+            project_extra_dirs: BTreeMap::new(),
+            auto_compact_percent: None,
+            auto_compact_by_provider: BTreeMap::new(),
         }
     }
 }
@@ -3665,6 +4008,15 @@ pub enum Response {
         #[serde(default)]
         found: Vec<ThreadGit>,
     },
+    /// Checks and review comments of a thread's pull request
+    /// (`Request::PullRequestDetails`).
+    PullRequestDetails(PullRequestDetails),
+    /// How many failed workflow runs were asked to re-run
+    /// (`Request::PullRequestRerunFailed`).
+    PullRequestRerun {
+        #[serde(default)]
+        count: usize,
+    },
     /// The subscriptions' programs installed here, with their versions
     /// (`Request::ProviderVersions`).
     ProviderVersions {
@@ -3722,6 +4074,24 @@ pub enum Response {
     /// (`Request::OctetUpdateCheck`, `Request::OctetUpdate`). Capability
     /// `self_update`.
     OctetUpdate(OctetUpdateStatus),
+    /// How many threads moved when re-pointing a project folder
+    /// (`Request::ProjectRelocate`). Capability `project_relocate`.
+    ProjectRelocated {
+        #[serde(default)]
+        moved: usize,
+    },
+    /// Current synced unsent draft for a thread (`Request::ThreadDraftSet`).
+    /// Capability `draft_sync`.
+    ThreadDraft {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<ThreadDraft>,
+    },
+    /// A loopback port-forward tunnel opened (`Request::PortOpen`).
+    /// Capability `port_forward`.
+    PortOpened {
+        tunnel: String,
+    },
 }
 
 /// What Octet's own self-updater is doing right now (`OctetUpdateStatus::phase`).
@@ -3949,6 +4319,53 @@ pub enum PullRequestState {
     Other,
 }
 
+/// One status check on a pull request (`Request::PullRequestDetails`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrCheck {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// One review or general comment on a pull request (`Request::PullRequestDetails`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrComment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Checks and review comments of a pull request (`Request::PullRequestDetails`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestDetails {
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub checks: Vec<PrCheck>,
+    #[serde(default)]
+    pub comments: Vec<PrComment>,
+}
+
 /// A server one of a thread's own programs is running on this computer.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LocalServer {
@@ -4136,6 +4553,9 @@ pub struct ThreadSnapshot {
     /// carries it); missing from an engine from before this.
     #[serde(default)]
     pub queue_held: bool,
+    /// Unsent composer draft synced across devices (capability `draft_sync`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<ThreadDraft>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -4193,8 +4613,14 @@ pub enum Notification {
     /// Something the user may want to know about while looking elsewhere:
     /// a thread finished, needs an answer, or ran out of usage.
     Alert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(default)]
         thread: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<AlertKind>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        quiet_phone: bool,
         title: String,
         text: String,
     },
@@ -4349,6 +4775,15 @@ pub enum Notification {
     /// (any of the three requests) on this connection, so that a window
     /// from before never gets it. Capability `project_pages`.
     Projects(Vec<ProjectInfo>),
+    /// A project's threads went, but its folder could not be deleted whole
+    /// (`Request::ProjectRemove::files`): the project is still listed.
+    /// `error` says why, in a plain sentence. Sent before the new list
+    /// (`Notification::Projects`), to the same windows. Capability
+    /// `project_files`.
+    ProjectFilesKept {
+        dir: PathBuf,
+        error: String,
+    },
     /// A project's work changed through the engine (a commit, an update, a
     /// merge, a Merge all, a push, a turn of one of its threads ending).
     /// Sent only to the windows that asked for that project's work
@@ -4377,6 +4812,40 @@ pub enum Notification {
     /// Octet's own self-update status changed on this computer (sent to every
     /// window). Capability `self_update`.
     OctetUpdate(OctetUpdateStatus),
+    /// A thread's unsent draft changed or was cleared (sent to every window).
+    /// Capability `draft_sync`.
+    ThreadDraft {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<ThreadDraft>,
+    },
+    /// A delegated sub-agent (`child`) never started or stayed silent for the
+    /// watchdog limit (default 10 minutes). Sent once per silent helper.
+    HelperSilent {
+        parent: ThreadId,
+        child: ThreadId,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        silent_secs: u64,
+        #[serde(default)]
+        started: bool,
+    },
+    /// Bytes read from a loopback port-forward tunnel (base64-encoded).
+    /// Delivered ONLY to the connection that opened `tunnel`.
+    /// Capability `port_forward`.
+    PortData {
+        tunnel: String,
+        data: String,
+    },
+    /// A loopback port-forward tunnel closed on the remote side.
+    /// Delivered ONLY to the connection that opened `tunnel`.
+    /// Capability `port_forward`.
+    PortClosed {
+        tunnel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 // ───────────────────────── a thread's browser ─────────────────────────
@@ -5189,6 +5658,9 @@ pub struct RunnerConfig {
     /// before; each account still carries on in its own threads.
     #[serde(default = "yes")]
     pub codex_shared: bool,
+    /// Effective extra context folders linked to the thread or its project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// The part of an account a runner needs.
@@ -5248,6 +5720,10 @@ pub enum RunnerCommand {
         /// runner from before this queues it as the user's.
         #[serde(default, skip_serializing_if = "is_false")]
         by_octet: bool,
+        /// Queue this message and hold the queue without starting a turn
+        /// (e.g., while waiting for the thread's account to sign in again).
+        #[serde(default, skip_serializing_if = "is_false")]
+        hold: bool,
     },
     Steer {
         #[serde(default)]
@@ -5354,6 +5830,12 @@ pub enum RunnerCommand {
         #[serde(default)]
         dismissed: bool,
     },
+    /// Immediately kill the live backend process tree without waiting for
+    /// `INTERRUPT_GRACE` or `END_GRACE`, close any active turn as
+    /// `StopReason::Interrupted`, and return to `Idle`.
+    /// A runner from before this ignores it (and the engine's 3-second
+    /// fallback kills the runner tree).
+    ForceStop,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -5426,6 +5908,10 @@ pub struct RunnerState {
     /// against them). A runner from before this never says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<OpenQuestion>,
+    /// The vendor program reports background work (e.g. a shell command
+    /// still running after the turn ended). A runner from before this never says.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
 }
 
 #[cfg(test)]
@@ -5623,6 +6109,7 @@ mod tests {
             reset_sessions: false,
             queue_held: false,
             questions: vec![OpenQuestion { id: "q-1".into(), questions: vec![asked] }],
+            background: false,
         };
         assert_eq!(written(&state)["questions"][0]["id"], "q-1");
         assert_eq!(serde_json::from_value::<RunnerState>(written(&state)).unwrap(), state);
@@ -6021,6 +6508,7 @@ mod tests {
             reset_sessions: true,
             queue_held: false,
             questions: Vec::new(),
+            background: false,
         };
         assert_eq!(
             written(&state),
@@ -6113,6 +6601,7 @@ mod tests {
             note: None,
             lines: Vec::new(),
             by_octet: false,
+            hold: false,
         };
         assert_eq!(written(&send), json!({ "send": { "text": "/debug it", "prompt": "Use the skill" } }));
         // An engine from before this says nothing about it.
@@ -6126,6 +6615,7 @@ mod tests {
             prompt: None,
             attachments: Vec::new(),
             by_octet: false,
+            queued_at: None,
         };
         assert_eq!(written(&plain), json!({ "id": 1, "text": "hi" }));
         let expanded = QueuedMessage {
@@ -6134,6 +6624,7 @@ mod tests {
             prompt: Some("Use the skill".into()),
             attachments: Vec::new(),
             by_octet: false,
+            queued_at: None,
         };
         assert_eq!(written(&expanded), json!({ "id": 2, "text": "/debug it", "prompt": "Use the skill" }));
         let old: QueuedMessage = serde_json::from_value(json!({ "id": 3, "text": "old" })).unwrap();
@@ -6312,6 +6803,7 @@ mod tests {
             note: None,
             lines: Vec::new(),
             by_octet: false,
+            hold: false,
         };
         assert_eq!(
             written(&send),
@@ -6335,6 +6827,7 @@ mod tests {
             prompt: None,
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
+            queued_at: None,
         };
         assert_eq!(written(&queued), json!({ "id": 3, "text": "look", "attachments": [shot] }));
     }
@@ -6467,9 +6960,114 @@ mod tests {
                 "secrets",
                 "questions",
                 "project_send",
-                "self_update"
+                "self_update",
+                "sign_in_again",
+                "project_files",
+                "thread_sign_in",
+                "extra_dirs",
+                "auto_compact",
+                "side_question",
+                "project_relocate",
+                "draft_sync",
+                "force_stop",
+                "pr_extras",
+                "port_forward",
+                "alert_controls",
+                "automation_extras"
             ])
         );
+
+        let thread_mute = Request::ThreadMute { thread: "t1".into(), muted: true };
+        assert_eq!((thread_mute.access(), thread_mute.repeat()), (Access::Act, Repeat::Again));
+        let thread_mute_back: Request = serde_json::from_value(written(&thread_mute)).unwrap();
+        assert!(matches!(
+            thread_mute_back,
+            Request::ThreadMute { ref thread, muted: true } if thread == "t1"
+        ));
+        let desktop_active = Request::DesktopActive {};
+        assert_eq!((desktop_active.access(), desktop_active.repeat()), (Access::Here, Repeat::Again));
+        let desktop_active_back: Request = serde_json::from_value(written(&desktop_active)).unwrap();
+        assert!(matches!(desktop_active_back, Request::DesktopActive {}));
+        let prefs = AlertPrefs::default();
+        assert!(prefs.allows(AlertKind::Finished));
+        assert!(prefs.allows(AlertKind::Approval));
+        assert!(prefs.allows(AlertKind::Failed));
+        assert!(prefs.allows(AlertKind::OutOfUsage));
+        assert!(prefs.quiet_at_desktop);
+        let old_alert: Notification = serde_json::from_value(json!({
+            "alert": { "title": "Done", "text": "Ready" }
+        }))
+        .unwrap();
+        assert!(matches!(old_alert, Notification::Alert { kind: None, quiet_phone: false, .. }));
+
+        let port_open = Request::PortOpen { port: 5173 };
+        assert_eq!((port_open.access(), port_open.repeat()), (Access::Act, Repeat::Engine));
+        let port_open_back: Request = serde_json::from_value(written(&port_open)).unwrap();
+        assert!(matches!(port_open_back, Request::PortOpen { port: 5173 }));
+        let port_write = Request::PortWrite { tunnel: "pf-1".into(), data: "aGVsbG8=".into() };
+        assert_eq!((port_write.access(), port_write.repeat()), (Access::Act, Repeat::Unwritten));
+        let port_write_back: Request = serde_json::from_value(written(&port_write)).unwrap();
+        assert!(matches!(
+            port_write_back,
+            Request::PortWrite { ref tunnel, ref data } if tunnel == "pf-1" && data == "aGVsbG8="
+        ));
+        let port_close = Request::PortClose { tunnel: "pf-1".into() };
+        assert_eq!((port_close.access(), port_close.repeat()), (Access::Act, Repeat::Again));
+        let port_opened = Response::PortOpened { tunnel: "pf-1".into() };
+        assert_eq!(written(&port_opened), json!({ "port_opened": { "tunnel": "pf-1" } }));
+        let port_data = Notification::PortData { tunnel: "pf-1".into(), data: "aGVsbG8=".into() };
+        assert_eq!(written(&port_data), json!({ "port_data": { "tunnel": "pf-1", "data": "aGVsbG8=" } }));
+        let port_closed = Notification::PortClosed { tunnel: "pf-1".into(), error: None };
+        assert_eq!(written(&port_closed), json!({ "port_closed": { "tunnel": "pf-1" } }));
+
+        let pr_details = Request::PullRequestDetails { thread: "t1".into() };
+        assert_eq!((pr_details.access(), pr_details.repeat()), (Access::Look, Repeat::Again));
+        let pr_details_back: Request = serde_json::from_value(written(&pr_details)).unwrap();
+        assert!(matches!(pr_details_back, Request::PullRequestDetails { ref thread } if thread == "t1"));
+
+        let pr_rerun = Request::PullRequestRerunFailed { thread: "t1".into(), run_ids: vec!["42".into()] };
+        assert_eq!((pr_rerun.access(), pr_rerun.repeat()), (Access::Act, Repeat::Thread("t1")));
+        let pr_rerun_back: Request = serde_json::from_value(written(&pr_rerun)).unwrap();
+        assert!(matches!(
+            pr_rerun_back,
+            Request::PullRequestRerunFailed { ref thread, ref run_ids }
+                if thread == "t1" && run_ids == &["42"]
+        ));
+
+        let force_stop = Request::ThreadForceStop { thread: "t1".into() };
+        assert_eq!((force_stop.access(), force_stop.repeat()), (Access::Act, Repeat::Again));
+        let force_stop_back: Request = serde_json::from_value(written(&force_stop)).unwrap();
+        assert!(matches!(force_stop_back, Request::ThreadForceStop { ref thread } if thread == "t1"));
+        let cmd_back: RunnerCommand = serde_json::from_value(written(&RunnerCommand::ForceStop)).unwrap();
+        assert!(matches!(cmd_back, RunnerCommand::ForceStop));
+        let silent = Notification::HelperSilent {
+            parent: "p1".into(),
+            child: "c1".into(),
+            title: "worker".into(),
+            silent_secs: 600,
+            started: true,
+        };
+        let silent_back: Notification = serde_json::from_value(written(&silent)).unwrap();
+        assert!(
+            matches!(silent_back, Notification::HelperSilent { ref parent, ref child, ref title, silent_secs: 600, started: true }
+                if parent == "p1" && child == "c1" && title == "worker")
+        );
+
+        let draft_ts = "2026-12-21T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let set_draft =
+            Request::ThreadDraftSet { thread: "t1".into(), text: "hello".into(), updated_at: draft_ts };
+        assert_eq!((set_draft.access(), set_draft.repeat()), (Access::Act, Repeat::Again));
+        let set_draft_back: Request = serde_json::from_value(written(&set_draft)).unwrap();
+        assert!(
+            matches!(set_draft_back, Request::ThreadDraftSet { ref thread, ref text, updated_at } if thread == "t1" && text == "hello" && updated_at == draft_ts)
+        );
+        let draft_resp = Response::ThreadDraft {
+            thread: "t1".into(),
+            draft: Some(ThreadDraft { text: "hello".into(), updated_at: draft_ts }),
+        };
+        assert_eq!(written(&draft_resp)["thread_draft"]["draft"]["text"], json!("hello"));
+        let draft_note = Notification::ThreadDraft { thread: "t1".into(), draft: None };
+        assert_eq!(written(&draft_note), json!({ "thread_draft": { "thread": "t1" } }));
 
         // The projects: listing looks; naming, pinning and removing act,
         // and are answered as the first when sent again.
@@ -6496,9 +7094,27 @@ mod tests {
         assert!(
             matches!(&unnamed, Request::ProjectSet { name: Some(name), pinned: None, .. } if name.is_empty())
         );
-        let remove = Request::ProjectRemove { dir: "/work/site".into() };
+        let remove = Request::ProjectRemove { dir: "/work/site".into(), files: false };
         assert_eq!(written(&remove), json!({ "project_remove": { "dir": "/work/site" } }));
         assert_eq!((remove.access(), remove.repeat()), (Access::Act, Repeat::Engine));
+        // With its files (capability `project_files`): an old message reads
+        // as without, and `false` is never written.
+        assert!(CAPABILITIES.contains(&"project_files"));
+        let old: Request = serde_json::from_value(json!({ "project_remove": { "dir": "/w" } })).unwrap();
+        assert!(matches!(&old, Request::ProjectRemove { dir, files: false } if dir == &PathBuf::from("/w")));
+        let with_files = Request::ProjectRemove { dir: "/w".into(), files: true };
+        assert_eq!(written(&with_files), json!({ "project_remove": { "dir": "/w", "files": true } }));
+        assert_eq!((with_files.access(), with_files.repeat()), (Access::Act, Repeat::Engine));
+        let removable = ProjectInfo { dir: "/w".into(), files_removable: true, ..ProjectInfo::default() };
+        assert_eq!(
+            written(&removable),
+            json!({ "dir": "/w", "pinned": false, "exists": true, "files_removable": true })
+        );
+        let kept = Notification::ProjectFilesKept { dir: "/w".into(), error: "Held open.".into() };
+        assert_eq!(
+            written(&EngineFrame::Notify(kept)),
+            json!({ "notify": { "project_files_kept": { "dir": "/w", "error": "Held open." } } })
+        );
         assert_eq!(
             remove.access(),
             Request::ThreadDelete { thread: "t1".into(), worktree: true }.access(),
@@ -7131,6 +7747,7 @@ mod tests {
             reset_sessions: false,
             queue_held: true,
             questions: Vec::new(),
+            background: false,
         };
         assert_eq!(written(&state)["queue_held"], true);
         let old: RunnerState = serde_json::from_value(json!({ "status": "idle" })).unwrap();
@@ -7226,6 +7843,7 @@ mod tests {
             note: None,
             lines: Vec::new(),
             by_octet: true,
+            hold: false,
         };
         assert_eq!(written(&send)["send"]["by_octet"], true);
         let old: RunnerCommand = serde_json::from_value(json!({ "send": { "text": "hi" } })).unwrap();
@@ -7276,6 +7894,32 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_again_keeps_its_shape() {
+        assert!(CAPABILITIES.contains(&"sign_in_again"));
+        // A frame without `again` reads as None and is written without the key.
+        let old: Request =
+            serde_json::from_value(json!({ "sign_in_start": { "provider": "claude" } })).unwrap();
+        assert!(matches!(old, Request::SignInStart { again: None, .. }));
+        assert!(!written(&old)["sign_in_start"].as_object().unwrap().contains_key("again"));
+        // One with `again` round-trips.
+        let asked = Request::SignInStart {
+            provider: "claude".into(),
+            label: None,
+            device: true,
+            account: None,
+            code_free: false,
+            again: Some("acct-1".into()),
+        };
+        let encoded = written(&asked);
+        assert_eq!(encoded["sign_in_start"]["again"], "acct-1");
+        let decoded: Request = serde_json::from_value(encoded).unwrap();
+        assert!(
+            matches!(decoded, Request::SignInStart { ref again, .. } if again.as_deref() == Some("acct-1"))
+        );
+        assert_eq!((decoded.access(), decoded.repeat()), (Access::Act, Repeat::Unwritten));
+    }
+
+    #[test]
     fn accounts_elsewhere_keep_their_shape() {
         let asked: Request = serde_json::from_value(json!({ "accounts_elsewhere": {} })).unwrap();
         assert_eq!((asked.access(), asked.repeat()), (Access::Look, Repeat::Again));
@@ -7292,6 +7936,7 @@ mod tests {
             device: true,
             account: Some("a1".into()),
             code_free: false,
+            again: None,
         };
         assert_eq!(written(&new)["sign_in_start"]["account"], "a1");
         assert_eq!(new.access(), Access::Act, "signing in for another machine's account acts all the same");
@@ -7325,6 +7970,7 @@ mod tests {
             note: Some("Skipped Codex.".into()),
             lines: Vec::new(),
             by_octet: false,
+            hold: false,
         };
         assert_eq!(
             written(&send),
@@ -7337,6 +7983,7 @@ mod tests {
             note: None,
             lines: Vec::new(),
             by_octet: false,
+            hold: false,
         };
         assert_eq!(written(&plain), json!({ "send": { "text": "hi", "prompt": null } }));
     }
@@ -8218,6 +8865,7 @@ mod tests {
             note: None,
             lines: vec![EventKind::Info { text: "Brought .env.".into() }],
             by_octet: false,
+            hold: false,
         };
         assert_eq!(
             written(&send),
@@ -8443,6 +9091,93 @@ mod tests {
             };
             let back: Defaults = serde_json::from_value(written(&defaults)).unwrap();
             assert_eq!(back, defaults);
+        }
+    }
+
+    #[test]
+    fn extra_dirs_requests_round_trip_and_classify() {
+        assert!(CAPABILITIES.contains(&"extra_dirs"));
+
+        let thread_req = Request::ThreadExtraDirsSet {
+            thread: "t1".into(),
+            dirs: vec![PathBuf::from("/extra/one"), PathBuf::from("/extra/two")],
+        };
+        assert_eq!(thread_req.repeat(), Repeat::Again);
+        assert_eq!(thread_req.access(), Access::Act);
+        let thread_back: Request = serde_json::from_value(written(&thread_req)).unwrap();
+        assert!(matches!(
+            thread_back,
+            Request::ThreadExtraDirsSet { ref thread, ref dirs }
+                if thread == "t1" && dirs == &vec![PathBuf::from("/extra/one"), PathBuf::from("/extra/two")]
+        ));
+
+        let project_req = Request::ProjectExtraDirsSet {
+            project_dir: PathBuf::from("/proj"),
+            dirs: vec![PathBuf::from("/shared/docs")],
+        };
+        assert_eq!(project_req.repeat(), Repeat::Again);
+        assert_eq!(project_req.access(), Access::Act);
+        let project_back: Request = serde_json::from_value(written(&project_req)).unwrap();
+        assert!(matches!(
+            project_back,
+            Request::ProjectExtraDirsSet { ref project_dir, ref dirs }
+                if project_dir == &PathBuf::from("/proj") && dirs == &vec![PathBuf::from("/shared/docs")]
+        ));
+
+        // Append-only: Settings without project_extra_dirs deserializes empty; non-empty round-trips.
+        let legacy_settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert!(legacy_settings.project_extra_dirs.is_empty());
+        let mut settings = Settings::default();
+        settings.project_extra_dirs.insert(PathBuf::from("/proj"), vec![PathBuf::from("/shared/docs")]);
+        let settings_back: Settings = serde_json::from_value(written(&settings)).unwrap();
+        assert_eq!(settings_back.project_extra_dirs, settings.project_extra_dirs);
+    }
+
+    #[test]
+    fn auto_compact_settings_precedence_validation_and_round_trip() {
+        assert!(CAPABILITIES.contains(&"auto_compact"));
+        assert_eq!(AUTO_COMPACT_MIN, 50);
+        assert_eq!(AUTO_COMPACT_MAX, 95);
+
+        // Append-only: legacy settings without auto_compact fields default to off.
+        let legacy: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.auto_compact_percent, None);
+        assert!(legacy.auto_compact_by_provider.is_empty());
+        assert_eq!(legacy.auto_compact_for("claude"), None);
+        assert!(legacy.validate_auto_compact().is_ok());
+
+        // Global threshold applies to all providers without an override.
+        let mut settings = Settings { auto_compact_percent: Some(80), ..Settings::default() };
+        assert_eq!(settings.auto_compact_for("claude"), Some(80));
+        assert_eq!(settings.auto_compact_for("codex"), Some(80));
+
+        // Per-provider Some(None) disables even when global is set.
+        settings.auto_compact_by_provider.insert("codex".into(), None);
+        assert_eq!(settings.auto_compact_for("codex"), None);
+        assert_eq!(settings.auto_compact_for("claude"), Some(80));
+
+        // Per-provider Some(Some(p)) overrides global.
+        settings.auto_compact_by_provider.insert("claude".into(), Some(90));
+        assert_eq!(settings.auto_compact_for("claude"), Some(90));
+        assert_eq!(settings.auto_compact_for("antigravity"), Some(80));
+
+        // Round-trips cleanly (including explicit null value in map).
+        let back: Settings = serde_json::from_value(written(&settings)).unwrap();
+        assert_eq!(back.auto_compact_percent, Some(80));
+        assert_eq!(back.auto_compact_by_provider.get("codex"), Some(&None));
+        assert_eq!(back.auto_compact_by_provider.get("claude"), Some(&Some(90)));
+
+        // Validation: 50 and 95 are allowed; 49 and 96 are rejected.
+        for ok in [50, 80, 95] {
+            let s = Settings { auto_compact_percent: Some(ok), ..Settings::default() };
+            assert!(s.validate_auto_compact().is_ok(), "{ok}");
+        }
+        for bad in [0, 49, 96, 100] {
+            let global_bad = Settings { auto_compact_percent: Some(bad), ..Settings::default() };
+            assert!(global_bad.validate_auto_compact().is_err(), "global {bad}");
+            let mut prov_bad = Settings::default();
+            prov_bad.auto_compact_by_provider.insert("claude".into(), Some(bad));
+            assert!(prov_bad.validate_auto_compact().is_err(), "provider {bad}");
         }
     }
 }

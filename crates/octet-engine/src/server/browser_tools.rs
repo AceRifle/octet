@@ -1621,10 +1621,14 @@ mod tests {
                 "th".into(),
                 Slot {
                     phase: Phase::Connected { conn: RUNNER, tx, version: version.into() },
+                    pid: None,
                     pending: Vec::new(),
                     resume_queue: false,
                     handover: false,
                     instructions: None,
+                    background: false,
+                    work_pending: false,
+                    last_work_at: None,
                 },
             );
             rx

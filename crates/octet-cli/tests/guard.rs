@@ -264,16 +264,18 @@ async fn a_program_started_while_the_guard_is_off_is_not_given_the_hook() {
     assert_eq!(answer(&h.ask(&claude, "[run:octet-guard-test]").await), "Ran: octet-guard-test");
     assert_eq!(answer(&h.ask(&codex, "[run:octet-guard-test]").await), "Ran: octet-guard-test");
 
-    // Started as before the guard: no `--settings`, no `hooks=`, and
-    // nothing said about it.
-    let args_of = |who: &str| -> Vec<String> {
-        let started =
-            h.fake_record().into_iter().find(|entry| entry["who"] == who && entry.get("args").is_some());
-        serde_json::from_value(started.unwrap()["args"].clone()).unwrap()
+    // Started without the guard hook: Claude's settings carry no hooks,
+    // Codex has no `hooks=`, and nothing is said about it.
+    let started_of = |who: &str| -> Value {
+        h.fake_record().into_iter().find(|entry| entry["who"] == who && entry.get("args").is_some()).unwrap()
     };
-    let claude_args = args_of("claude");
-    assert!(!claude_args.iter().any(|arg| arg == "--settings"), "{claude_args:?}");
-    let codex_args = args_of("codex");
+    let claude_start = started_of("claude");
+    assert!(
+        claude_start["settings"].get("hooks").is_none()
+            && !claude_start["settings"].to_string().contains("PreToolUse"),
+        "{claude_start}"
+    );
+    let codex_args: Vec<String> = serde_json::from_value(started_of("codex")["args"].clone()).unwrap();
     assert!(!codex_args.iter().any(|arg| arg.starts_with("hooks=")), "{codex_args:?}");
 
     // Switched on, a program already running without the hook goes on as

@@ -8,6 +8,7 @@
 // for the search to find it, and to open the section at it and mark it.
 
 import type { IconName } from "../components/ui";
+import { ALERT_CONTROLS } from "./alertcontrols";
 import { CARRY_ON, LONGEST_ABOUT, LONGEST_TITLE, WAIT_ABOUT, WAIT_TITLE } from "./carryon";
 import { CODEX_SHARED, CODEX_SHARED_ABOUT, CODEX_SHARED_TITLE } from "./codexshared";
 import { GUARD_ABOUT, GUARD_TITLE } from "./guard";
@@ -30,6 +31,7 @@ import { WRITTEN_ABOUT, WRITTEN_TEXTS, WRITTEN_TITLE } from "./written";
 /** The sections of Settings, in their order (the command palette lists them too). */
 export const SECTIONS: { id: SettingsTab; label: string; icon: IconName }[] = [
   { id: "general", label: "General", icon: "settings" },
+  { id: "shortcuts", label: "Shortcuts", icon: "keyboard" },
   { id: "voice", label: "Voice", icon: "mic" },
   { id: "accounts", label: "Accounts", icon: "user" },
   { id: "usage", label: "Usage", icon: "chart" },
@@ -77,6 +79,14 @@ function table<const T extends Record<string, Entry>>(tab: SettingsTab, entries:
   };
 }
 
+/** Words for the Auto-compact setting controls (kept here per AGENTS.md). */
+export const AUTO_COMPACT_TEXTS = {
+  off: "Off",
+  followDefault: "Follow default",
+  byProgramHeading: "Per-program overrides",
+  percent: (value: number) => `${value}%`,
+} as const;
+
 export const GENERAL = table("general", {
   failover: {
     title: "Carry on with the next account",
@@ -88,6 +98,41 @@ export const GENERAL = table("general", {
   notifications: {
     title: "Notifications",
     about: "Tell me when a thread finishes, needs an answer, or has run out of usage.",
+  },
+  alertQuietAtDesktop: {
+    title: "Pause phone alerts while active at this computer",
+    about: "Hold back alerts on your phone while you are actively using Octet at this computer.",
+    needs: ALERT_CONTROLS,
+    words: "quiet desktop active phone notifications pause",
+  },
+  alertFinished: {
+    title: "Thread finished",
+    about: "Alert when a thread finishes an answer.",
+    needs: ALERT_CONTROLS,
+    words: "notifications alert finished done",
+  },
+  alertApproval: {
+    title: "Needs your answer / approval",
+    about: "Alert when a thread waits for your approval or answer to a question.",
+    needs: ALERT_CONTROLS,
+    words: "notifications alert approval question permission",
+  },
+  alertFailed: {
+    title: "Stopped with a problem",
+    about: "Alert when a thread stops with an error or could not start.",
+    needs: ALERT_CONTROLS,
+    words: "notifications alert failed error problem",
+  },
+  alertOutOfUsage: {
+    title: "Out of usage / sign-in needed",
+    about: "Alert when an account runs out of usage or needs to sign in again.",
+    needs: ALERT_CONTROLS,
+    words: "notifications alert usage limit quota sign in",
+  },
+  finish_sound: {
+    title: "Sound when a thread finishes",
+    about: "Play a short chime when a thread finishes an answer.",
+    words: "audio chime ding bell",
   },
   awake: {
     title: "Keep the computer awake",
@@ -103,6 +148,13 @@ export const GENERAL = table("general", {
     about: "Let a thread start helpers on other models.",
   },
   written: { title: WRITTEN_TITLE, about: WRITTEN_ABOUT, needs: WRITTEN_TEXTS },
+  autoCompact: {
+    title: "Auto-compact at context fullness",
+    about:
+      "Automatically free up memory after a finished turn once a conversation reaches the chosen context fullness.",
+    needs: "auto_compact",
+    words: "compact memory context fullness threshold percent",
+  },
   keepsMemory: { title: KEEPS_TITLE, about: KEEPS_ABOUT, needs: KEEPS_MEMORY },
   codexShared: { title: CODEX_SHARED_TITLE, about: CODEX_SHARED_ABOUT, needs: CODEX_SHARED },
   programUpdates: { title: PROVIDER_UPDATES_TITLE, about: PROVIDER_UPDATES_ABOUT, needs: PROVIDER_UPDATES, only: "computer" },
@@ -117,6 +169,15 @@ export const GENERAL = table("general", {
   enterSteers: { title: ENTER_STEERS_TITLE, about: ENTER_STEERS_ABOUT },
   thisPhone: { title: "This phone", about: "", heading: true, only: "phone" },
   stayConnected: { title: STAY_CONNECTED, about: STAY_CONNECTED_ABOUT, only: "phone" },
+});
+
+export const SHORTCUTS = table("shortcuts", {
+  keyboard: {
+    title: "Keyboard shortcuts",
+    about: "Change or unassign keyboard shortcuts on this device.",
+    words:
+      "shortcuts keybinds keys hotkeys Ctrl+Tab recent threads send and go next thread jump back to my last message new thread command palette search sidebar settings terminal browser dictation put message aside",
+  },
 });
 
 export const VOICE = table("voice", {
@@ -163,6 +224,7 @@ export const ACCOUNTS = table("accounts", {
 
 export const USAGE = table("usage", {
   limitsNow: { title: "Limits right now", about: "", heading: true },
+  resetsThisWeek: { title: "Resets this week", about: "", heading: true, words: "timeline schedule reset" },
   used: { title: "What was used", about: "", heading: true, words: "history tokens" },
 });
 
@@ -294,6 +356,7 @@ export const UPDATES = table("updates", {
 /** Every section's table (a section without one has only the names of the person's things). */
 export const TABLES: Partial<Record<SettingsTab, Record<string, SettingText>>> = {
   general: GENERAL,
+  shortcuts: SHORTCUTS,
   voice: VOICE,
   accounts: ACCOUNTS,
   usage: USAGE,

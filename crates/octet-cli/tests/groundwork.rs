@@ -378,6 +378,7 @@ async fn signing_in_from_another_device_is_a_short_conversation() {
         device: true,
         account: None,
         code_free: false,
+        again: None,
     };
     let Response::SignIn(step) = h.client.request_as("sign-in-1", start()).await.unwrap() else { panic!() };
     let Response::SignIn(same) = h.client.request_as("sign-in-1", start()).await.unwrap() else { panic!() };
@@ -601,4 +602,42 @@ fn the_account_command_signs_in_the_same_way() {
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     assert_eq!(listed.lines().count(), 3, "{listed}");
     let _ = octet(&["engine", "stop"]).stdin(Stdio::null()).output();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_request_as_deduplicates_send_across_reconnect() {
+    let mut h = Harness::start("send-dedup").await;
+    h.account("claude", "mine").await;
+    let thread = h.thread().await;
+
+    let req =
+        Request::Send { thread: thread.clone(), text: "only send once".into(), attachments: Vec::new() };
+    let request_id = "send-dedup-test-id-1";
+
+    // First send succeeds and runs one turn.
+    let first = h.client.request_as(request_id, req.clone()).await.unwrap();
+    assert!(matches!(first, Response::Ok), "{first:?}");
+    let events = h.turn(&thread).await;
+    assert!(answer(&events).contains("only send once"), "{events:?}");
+
+    // Reconnect a brand-new local Client and replay the exact same request_id:
+    // the engine must return the cached Ok without sending a second message.
+    let (client2, _rx2) = octet_engine::connect(&h.paths).await.unwrap();
+    let second = client2.request_as(request_id, req).await.unwrap();
+    assert!(matches!(second, Response::Ok), "{second:?}");
+
+    // Give the runner a moment in case a duplicate had erroneously been queued.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let all = octet_core::eventlog::read(&h.paths.events_file(&thread), 0).unwrap();
+    let user_messages: Vec<_> = all
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "only send once"))
+        .collect();
+    assert_eq!(
+        user_messages.len(),
+        1,
+        "replayed request_id must not send a second message: {user_messages:?}"
+    );
+
+    h.finish().await;
 }

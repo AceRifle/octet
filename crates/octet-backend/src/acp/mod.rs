@@ -36,7 +36,7 @@ use tokio::process::Child;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::mcp::Handed;
-use crate::process::{find_program, provider_env};
+use crate::process::{find_acp, provider_env};
 use crate::provider::ProviderSpec;
 use crate::rpc::{self, Incoming, Rpc};
 use crate::{Backend, BackendOut, OutTx, SessionConfig, SteerOutcome, ToolServer, TOOL_SERVER};
@@ -57,6 +57,7 @@ const PROTOCOL_VERSION: u64 = 1;
 /// A started program that has answered `initialize`.
 struct Connection {
     child: Child,
+    job: Option<crate::process::ChildJob>,
     rpc: Rpc,
     incoming: UnboundedReceiver<Incoming>,
     /// What it said about itself.
@@ -118,29 +119,29 @@ impl Connection {
     /// End the session when the program has a way to, then the program.
     async fn end(mut self, session: Option<&str>) {
         let session = session.filter(|_| self.capability(&["sessionCapabilities", "close"]));
-        stop(&self.rpc, &mut self.child, session).await;
+        stop(&self.rpc, &mut self.child, &mut self.job, session).await;
     }
 }
 
 /// Close the session, then the program's input; a program that has not
-/// gone three seconds later is ended, on Windows with everything it
-/// started (as the old way of running Antigravity ends it).
-async fn stop(rpc: &Rpc, child: &mut Child, close_session: Option<&str>) {
+/// gone within its grace is ended with everything it started, and its job
+/// object is dropped afterwards so any orphaned grandchild shells go too.
+async fn stop(
+    rpc: &Rpc,
+    child: &mut Child,
+    job: &mut Option<crate::process::ChildJob>,
+    close_session: Option<&str>,
+) {
     let pid = child.id();
     if let Some(session) = close_session {
         let close = rpc.call("session/close", json!({ "sessionId": session }));
         let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
     }
     rpc.close().await;
-    if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-        #[cfg(windows)]
+    if tokio::time::timeout(crate::process::end_grace(), child.wait()).await.is_err() {
         crate::process::kill_tree(pid, child).await;
-        #[cfg(not(windows))]
-        {
-            let _ = pid;
-            let _ = child.kill().await;
-        }
     }
+    drop(job.take());
 }
 
 /// Start the program in ACP mode and shake hands. A program that wants a
@@ -155,8 +156,9 @@ async fn connect(
     let flags = probe::listed_flags(spec).await;
     let (cmd, temp) = command(spec, &flags, profile_dir, cwd, temp_root)?;
     let rpc::Server { child, rpc, incoming } = rpc::start(cmd, spec.name, true)?;
+    let job = crate::process::ChildJob::assign(&child);
     let about = initialize(spec, &rpc).await?;
-    Ok(Connection { child, rpc, incoming, about, temp })
+    Ok(Connection { child, job, rpc, incoming, about, temp })
 }
 
 /// The command that starts the program in ACP mode, as every start of it
@@ -171,7 +173,9 @@ fn command(
     cwd: &Path,
     temp_root: Option<&Path>,
 ) -> Result<(tokio::process::Command, Option<OwnTemp>)> {
-    let mut cmd = find_program(spec)?.command();
+    let mut cmd = find_acp(spec)?.command();
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(spec.acp_args).args(flags).current_dir(cwd);
     provider_env(&mut cmd, spec);
     if let Some(profile) = profile_dir.filter(|_| spec.has_profiles()) {
@@ -408,6 +412,7 @@ fn stopped(name: &str, stderr: &str) -> String {
 pub struct AcpBackend {
     spec: &'static ProviderSpec,
     child: Child,
+    job: Option<crate::process::ChildJob>,
     rpc: Rpc,
     /// The session; none when nobody is signed in.
     session: Option<String>,
@@ -493,7 +498,7 @@ impl AcpBackend {
             }
         };
         let can_close = connection.capability(&["sessionCapabilities", "close"]);
-        let Connection { mut child, rpc, incoming, temp, .. } = connection;
+        let Connection { mut child, mut job, rpc, incoming, temp, .. } = connection;
         let mut shared = Shared::default();
         if spec.id == crate::provider::ANTIGRAVITY.id {
             shared.translator = Translator::reading_limits();
@@ -517,7 +522,7 @@ impl AcpBackend {
                 // Nothing can be done until the user has signed in: say so
                 // when a message comes, and leave.
                 shared.fault = Some((ErrorKind::Auth, sign_in_first(spec.name, spec.id)));
-                stop(&rpc, &mut child, None).await;
+                stop(&rpc, &mut child, &mut job, None).await;
                 None
             }
         };
@@ -539,6 +544,7 @@ impl AcpBackend {
         Ok(Self {
             spec,
             child,
+            job,
             rpc,
             session,
             can_close,
@@ -1000,8 +1006,16 @@ impl Backend for AcpBackend {
 
     async fn shutdown(&mut self) {
         let session = self.session.clone().filter(|_| self.can_close);
-        stop(&self.rpc, &mut self.child, session.as_deref()).await;
+        stop(&self.rpc, &mut self.child, &mut self.job, session.as_deref()).await;
         // The program has stopped: its temporary files go now.
+        drop(self.temp.take());
+    }
+
+    async fn force_kill(&mut self) {
+        let pid = self.child.id();
+        self.rpc.close().await;
+        crate::process::kill_tree(pid, &mut self.child).await;
+        drop(self.job.take());
         drop(self.temp.take());
     }
 }

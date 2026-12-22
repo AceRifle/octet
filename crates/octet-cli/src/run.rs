@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Result};
 use clap::Args;
 use octet_core::event::{live, question_title, tool_summary, ApprovalDecision, Event, EventKind, StopReason};
-use octet_core::model::{Isolation, PermissionMode, ThreadStatus, Waiting};
+use octet_core::model::{Isolation, PermissionMode, ThreadStatus, WaitReason, Waiting};
 use octet_core::paths::Paths;
 use octet_core::proto::Notification;
 use octet_engine::{Client, NewThread, Notifications};
@@ -366,10 +366,14 @@ pub(crate) fn exit_code(ended: &Ended) -> u8 {
         Ended::Turn(StopReason::Completed, _) => 0,
         Ended::Turn(StopReason::Failed, Some(waiting)) => {
             eprintln!("{}", waiting.message);
-            eprintln!(
-                "Octet is waiting to carry on. See it with: octet threads   (or carry on now in the thread: \
-                 /continue)"
-            );
+            if waiting.reason == WaitReason::SignedOut {
+                eprintln!("Octet is waiting for you to sign in again. See it with: octet threads");
+            } else {
+                eprintln!(
+                    "Octet is waiting to carry on. See it with: octet threads   (or carry on now in the thread: \
+                     /continue)"
+                );
+            }
             3
         }
         Ended::Turn(StopReason::Failed, None) => 1,

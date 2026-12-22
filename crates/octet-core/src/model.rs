@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::event::StopReason;
+
 pub type ThreadId = String;
 pub type AccountId = String;
 /// Short provider key such as `claude`, `codex`, `fake`.
@@ -243,7 +245,31 @@ pub struct ThreadMeta {
     /// before. Capability `questions`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks_question: bool,
+    /// How the most recent completed turn ended (`completed`, `interrupted`, `failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop: Option<StopReason>,
+    /// Extra folders linked to this thread as read context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<PathBuf>,
+    /// If this thread is a read-only side question opened beside another thread,
+    /// the parent thread's ID. Hidden from the main thread list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<ThreadId>,
+    /// Last copied event sequence number from the parent thread's history, so UIs
+    /// can separate inherited background context from new side-question messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_history_seq: Option<u64>,
+    /// Alerts for this thread are muted (capability `alert_controls`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted: bool,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// An unsent message draft for a thread, synced across devices over Connect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadDraft {
+    pub text: String,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -278,6 +304,8 @@ pub enum WaitReason {
     Overloaded,
     /// The service could not be reached.
     Offline,
+    /// The thread's subscription account is signed out.
+    SignedOut,
 }
 
 #[cfg(test)]
@@ -299,6 +327,7 @@ mod waiting_tests {
             (WaitReason::Limit, "limit"),
             (WaitReason::Overloaded, "overloaded"),
             (WaitReason::Offline, "offline"),
+            (WaitReason::SignedOut, "signed_out"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), word);
         }
@@ -313,7 +342,15 @@ mod waiting_tests {
         let queued: QueuedMessage =
             serde_json::from_value(serde_json::json!({ "id": 1, "text": "hi" })).unwrap();
         assert!(!queued.by_octet);
+        assert_eq!(queued.queued_at, None);
         assert!(serde_json::to_value(&queued).unwrap().get("by_octet").is_none());
+        assert!(serde_json::to_value(&queued).unwrap().get("queued_at").is_none());
+        let stamped: QueuedMessage = serde_json::from_value(serde_json::json!({
+            "id": 2, "text": "later", "queued_at": now
+        }))
+        .unwrap();
+        assert_eq!(stamped.queued_at, Some(now));
+        assert!(serde_json::to_value(&stamped).unwrap().get("queued_at").is_some());
     }
 }
 
@@ -360,6 +397,16 @@ pub struct QueuedMessage {
     /// Octet's own message (carrying on by itself), not the user's.
     #[serde(default, skip_serializing_if = "is_false")]
     pub by_octet: bool,
+    /// When the message was put in the queue. Missing from older queues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<DateTime<Utc>>,
+}
+
+impl QueuedMessage {
+    /// Current UTC timestamp for stamping `queued_at`.
+    pub fn now() -> DateTime<Utc> {
+        Utc::now()
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -555,6 +602,11 @@ pub struct Account {
     /// lists it shows; never stored. Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
+    /// The last usage check a window asked for got no reading from this
+    /// account's program. Filled in by the engine on the lists it shows;
+    /// never stored. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_check_failed: bool,
 }
 
 /// Spending or credit balance reported for an API-key account.

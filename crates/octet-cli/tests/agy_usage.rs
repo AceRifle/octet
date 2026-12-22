@@ -25,6 +25,14 @@ async fn start(name: &str) -> Harness {
     h
 }
 
+/// Start a harness where fake `agy` plays an older build without `agy usage --json`
+/// so Octet exercises the `--settings` status-line fallback.
+async fn start_status_line(name: &str) -> Harness {
+    let h = start(name).await;
+    std::fs::write(h.paths.root().join("fake-agy-no-usage-cmd"), "").unwrap();
+    h
+}
+
 fn find(accounts: &[Account], id: &str) -> Account {
     accounts.iter().find(|account| account.id == id).cloned().expect("the account is listed")
 }
@@ -132,7 +140,7 @@ fn four() -> Vec<(String, Option<f64>)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn check_now_gives_its_four_windows_and_keeps_nothing_else() {
-    let h = start("agy-usage-check").await;
+    let h = start_status_line("agy-usage-check").await;
     let account = checkable(&h, "google").await;
     assert!(account.usage.is_empty() && account.usage_checked_at.is_none());
 
@@ -172,7 +180,7 @@ async fn check_now_gives_its_four_windows_and_keeps_nothing_else() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn its_odd_ways_give_no_reading_in_time_and_leave_nothing_running() {
-    let h = start("agy-usage-odd").await;
+    let h = start_status_line("agy-usage-odd").await;
     let account = checkable(&h, "google").await;
     // A first reading, which the odd ways must leave as it is.
     let first = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
@@ -201,7 +209,7 @@ async fn its_odd_ways_give_no_reading_in_time_and_leave_nothing_running() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_asks_once_and_the_reading_replaces_a_reached_limit() {
-    let mut h = start("agy-usage-turn").await;
+    let mut h = start_status_line("agy-usage-turn").await;
     let account = checkable(&h, "google").await;
     let thread =
         h.client.create_thread(&h.project, Some(Target::new("antigravity", "default")), None, None).await;
@@ -268,5 +276,70 @@ async fn an_antigravity_without_the_setting_is_never_asked() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(status_starts(&h).is_empty());
     assert_eq!(seen(&h, "agy-help").len(), 1, "asked once for this program file");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn official_agy_usage_json_reads_four_windows_without_status_folder() {
+    let h = start("agy-usage-official").await;
+    let account = checkable(&h, "google").await;
+    assert!(account.usage.is_empty() && account.usage_checked_at.is_none());
+
+    let before = chrono::Utc::now();
+    let checked = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert_eq!(names_and_used(&checked), four());
+    assert!(checked.usage_checked_at.unwrap() >= before);
+    assert!(!checked.signed_out && !checked.usage_check_failed);
+
+    // Ran `agy usage --json`, never PTY `--settings`, and left no status folders.
+    let official: Vec<_> = h.fake_record().into_iter().filter(|e| e["agy_usage"] == true).collect();
+    assert_eq!(official.len(), 1, "{official:?}");
+    assert!(status_starts(&h).is_empty(), "must not spawn PTY --settings when usage --json is supported");
+    assert!(check_folders(&h).is_empty(), "must not create any status-line folder");
+    assert!(h.client.threads(true).await.unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn official_agy_usage_signed_out_marks_account_and_recovers() {
+    let h = start("agy-usage-signed-out").await;
+    let account = checkable(&h, "google").await;
+
+    std::fs::write(h.paths.root().join("fake-agy-usage"), "signed-out").unwrap();
+    let out = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(out.signed_out, "signed-out exit must set signed_out: true");
+    assert!(!out.usage_check_failed, "signed-out must not set usage_check_failed");
+
+    std::fs::write(h.paths.root().join("fake-agy-usage"), "good").unwrap();
+    let recovered = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert!(!recovered.signed_out && !recovered.usage_check_failed);
+    assert_eq!(names_and_used(&recovered), four());
+    assert!(status_starts(&h).is_empty());
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn official_agy_usage_unexpected_argument_falls_back_to_status_line() {
+    let h = start("agy-usage-fallback").await;
+    let account = checkable(&h, "google").await;
+
+    std::fs::write(h.paths.root().join("fake-agy-usage"), "old").unwrap();
+    let checked = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert_eq!(names_and_used(&checked), four());
+    assert_eq!(status_starts(&h).len(), 1, "should have fallen back to --settings status line");
+    nothing_left(&h).await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_line_waits_past_empty_quota_tick_b5() {
+    let h = start_status_line("agy-usage-empty-first").await;
+    std::fs::write(h.paths.root().join("fake-agy-status"), "empty-first").unwrap();
+    let account = checkable(&h, "google").await;
+
+    let checked = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
+    assert_eq!(names_and_used(&checked), four());
+    assert_eq!(status_starts(&h).len(), 1);
+    nothing_left(&h).await;
     h.finish().await;
 }

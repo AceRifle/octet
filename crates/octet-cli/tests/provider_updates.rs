@@ -723,3 +723,37 @@ async fn winget_and_homebrew_installs_are_updated_with_their_package_managers() 
     assert_eq!(pages.count(CLAUDE_STABLE), 1);
     h.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_thread_with_background_work_is_not_put_to_rest() {
+    let pages = Pages::start();
+    pages.set(CLAUDE_LATEST, 200, "2.1.400");
+    pages.set(CODEX_LATEST, 200, r#"{"tag_name":"rust-v0.170.0"}"#);
+    let root = scratch("background-rest");
+    let claude = program(&root.join(".local/bin").join(format!("claude{EXE}")), "2.1.326 (Claude Code)");
+    let codex = program(&root.join("other").join(format!("codex{EXE}")), "codex-cli 0.169.0");
+    let mut h = start("upkeep-bg", &pages, &claude, &codex, &[]).await;
+    h.account("claude", "mine").await;
+
+    let thread = h.thread().await;
+    h.client.send(&thread, "[background]").await.unwrap();
+    let events = h.turn(&thread).await;
+    assert!(answer(&events).contains("Left a command running."), "{events:?}");
+
+    // The turn finished, but Claude Code still has background work running:
+    // provider_updates must treat the thread as working (not idle) and refuse to update.
+    versions(&h, false).await;
+    let during = wait_version(&h, "claude", |v| v.newest.is_some()).await;
+    assert!(during.in_use.is_some(), "background work should keep thread in use: {during:?}");
+    assert_eq!(during.idle_threads, 0, "background work must not count as idle: {during:?}");
+    let refused = h.client.provider_update("claude").await.unwrap_err().to_string();
+    assert!(refused.contains("is working"), "{refused}");
+
+    // Once the background work finishes, the thread becomes idle and can be rested for an update.
+    std::fs::write(h.paths.root().join("fake-background-done"), "").unwrap();
+    let after = wait_version(&h, "claude", |v| v.in_use.is_none() && v.idle_threads == 1).await;
+    assert!(after.in_use.is_none(), "{after:?}");
+    assert_eq!(after.idle_threads, 1, "{after:?}");
+
+    h.finish().await;
+}

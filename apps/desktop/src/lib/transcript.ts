@@ -51,6 +51,8 @@ export type Item = Placed &
         command?: string;
         /** Full, untruncated primary input text for non-command tools when multi-line or longer than `summary`. */
         inputText?: string;
+        /** Raw structured tool input preserved for callers that inspect tool payloads (e.g. task lists). */
+        input?: unknown;
         /** A use of one of the project's servers (Octet's server tools): which, where, and its line. Missing: another tool. */
         server?: ServerUse;
         /** A use of this computer's secrets (Octet's secret tools): which, the secrets its command names, and its line. Missing: another tool. */
@@ -91,6 +93,8 @@ export type Item = Placed &
     | { type: "cleared" }
     /** The conversation was compacted (`/compact`): drawn as a divider, with an optional expandable summary. */
     | { type: "compacted"; summary: string }
+    /** A delegated sub-agent never started or stayed silent for the watchdog limit. */
+    | { type: "helper_silent"; child: string; title: string; silentSecs: number; started: boolean }
   );
 
 /** The divider where a new conversation starts in a thread (`CLEARED_DIVIDER` in event.rs). */
@@ -176,6 +180,15 @@ export function openQuestion(transcript: Transcript | undefined): OpenQuestion |
 /** The position after the newest stored event seen, for catching up. */
 export function nextSeq(transcript: Transcript): number {
   return transcript.lastSeq === null ? 0 : transcript.lastSeq + 1;
+}
+
+/** The `key` of the last message sent by the user (skipping Octet's own carry-on messages), or `null`. */
+export function lastUserMessageKey(items: readonly Item[]): number | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.type === "user" && item.byOctet !== true) return item.key;
+  }
+  return null;
 }
 
 /** Apply events in order. The transcript passed in is left untouched. */
@@ -325,6 +338,7 @@ export function applyEvents(before: Transcript, events: readonly OctetEvent[]): 
           ...(label !== undefined ? { label } : {}),
           ...(command !== undefined ? { command } : {}),
           ...(inputText !== undefined ? { inputText } : {}),
+          ...(kind.input !== undefined ? { input: kind.input } : {}),
           ...(server !== null ? { server } : {}),
           ...(secret !== null ? { secret } : {}),
         });
@@ -436,6 +450,17 @@ export function applyEvents(before: Transcript, events: readonly OctetEvent[]): 
         flush();
         push({ type: "compacted", summary: (kind.summary ?? "").trim() });
         break;
+      case "helper_silent":
+        changed = true;
+        flush();
+        push({
+          type: "helper_silent",
+          child: kind.child,
+          title: kind.title,
+          silentSecs: kind.silent_secs,
+          started: kind.started,
+        });
+        break;
       // Another model or account took over in the middle of the work (the
       // line saying so comes as its own event). Questions the earlier one
       // asked went away with it.
@@ -543,6 +568,17 @@ function startOf(message: string): string {
 export function rewoundText(item: { message: string; files: boolean }): string {
   const what = item.message === "" ? "Went back to an earlier message" : `Went back to before “${item.message}”`;
   return `${what} ${item.files ? "(files were put back too)" : "(files left as they are)"}`;
+}
+
+/** Plain-language summary for a silent-helper watchdog notice. */
+export function helperSilentText(item: { title: string; silentSecs: number; started: boolean }): string {
+  const name = item.title.trim() || "sub-agent";
+  if (!item.started) {
+    return `Helper “${name}” never started.`;
+  }
+  const mins = Math.round(item.silentSecs / 60);
+  const span = mins >= 2 ? `${mins} minutes` : mins === 1 ? "1 minute" : `${item.silentSecs} seconds`;
+  return `Helper “${name}” hasn't answered for ${span}.`;
 }
 
 function sameTurn(a: Turn, b: Turn): boolean {
@@ -943,4 +979,74 @@ export function toolHeadline(
     return { primary: running ? "Running sub-agent" : "Ran sub-agent", secondary: detail };
   }
   return { primary: item.name, secondary: detail };
+}
+
+/**
+ * Very long output is cut in the middle: its start and its end matter most.
+ * Snaps head/tail indices away from splitting a UTF-16 surrogate pair.
+ */
+export function clipOutput(output: string, limit = 20_000): string {
+  if (output.length <= limit) return output;
+  const half = Math.floor(limit / 2);
+  let headEnd = half;
+  if (headEnd > 0) {
+    const code = output.charCodeAt(headEnd - 1);
+    if (code >= 0xd800 && code <= 0xdbff) headEnd -= 1;
+  }
+  let tailStart = output.length - half;
+  if (tailStart < output.length) {
+    const code = output.charCodeAt(tailStart);
+    if (code >= 0xdc00 && code <= 0xdfff) tailStart += 1;
+  }
+  if (headEnd >= tailStart) return output;
+  const hidden = tailStart - headEnd;
+  return `${output.slice(0, headEnd)}\n\n… ${hidden.toLocaleString()} characters not shown …\n\n${output.slice(tailStart)}`;
+}
+
+/** Fast first non-empty line scan without splitting the entire string. */
+export function firstNonEmptyLine(text: string, maxLen = 200): string {
+  const len = text.length;
+  let i = 0;
+  // Skip leading whitespace (spaces, tabs, CR, LF).
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (i >= len) return "";
+  // Find end of this line (cap scan window to avoid scanning megabytes on a single line).
+  const scanLimit = Math.min(len, i + maxLen + 64);
+  let lineEnd = scanLimit;
+  let hitNewline = false;
+  for (let j = i; j < scanLimit; j++) {
+    const c = text.charCodeAt(j);
+    if (c === 10 || c === 13) {
+      lineEnd = j;
+      hitNewline = true;
+      break;
+    }
+  }
+  // Trim trailing spaces/tabs if we found the actual end of the line.
+  let end = lineEnd;
+  if (hitNewline || lineEnd === len) {
+    while (end > i) {
+      const c = text.charCodeAt(end - 1);
+      if (c === 32 || c === 9) {
+        end--;
+      } else {
+        break;
+      }
+    }
+  }
+  const truncated = end - i > maxLen || (!hitNewline && lineEnd < len);
+  if (!truncated) return text.slice(i, end);
+  let cut = Math.min(end, i + maxLen);
+  if (cut > i) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return `${text.slice(i, cut)}…`;
 }

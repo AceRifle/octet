@@ -11,6 +11,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { UNTRIED_ABOUT, UNTRIED_TAG } from "../lib/accounts";
 import { permissionChip } from "../lib/composerbar";
 import { asListed, PERMISSIONS, profileRowLabel } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import {
   API_MARK,
   effortColumn,
@@ -470,7 +471,7 @@ function PickerContent({
                   aria-activedescendant={highlighted >= 0 ? `mp-row-${highlighted}` : undefined}
                   onChange={(event) => setQuery(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.nativeEvent.isComposing) return;
+                    if (isImeEvent(event)) return;
                     move("search", event);
                   }}
                 />

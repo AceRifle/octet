@@ -735,6 +735,7 @@ fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
     Some(match name {
         "failover" => json!(settings.failover),
         "notifications" => json!(settings.notifications),
+        "alert_prefs" => json!(settings.alert_prefs),
         "sub_agents" => json!(settings.sub_agents),
         "house_rules" => json!(settings.house_rules),
         "agent_models" => json!(settings.agent_models),
@@ -745,6 +746,8 @@ fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
         "wait_for_reset" => json!(settings.wait_for_reset),
         "longest_wait" => json!(settings.longest_wait),
         "written_names" => json!(settings.written_names),
+        "auto_compact_percent" => json!(settings.auto_compact_percent),
+        "auto_compact_by_provider" => json!(settings.auto_compact_by_provider),
         _ => return None,
     })
 }
@@ -776,6 +779,7 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
     match name {
         "failover" => settings.failover = take(name, content, built_in.failover)?,
         "notifications" => settings.notifications = take(name, content, built_in.notifications)?,
+        "alert_prefs" => settings.alert_prefs = take(name, content, built_in.alert_prefs)?,
         "sub_agents" => settings.sub_agents = take(name, content, built_in.sub_agents)?,
         "house_rules" => settings.house_rules = take(name, content, built_in.house_rules)?,
         "agent_models" => settings.agent_models = take(name, content, built_in.agent_models)?,
@@ -788,6 +792,28 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
         "wait_for_reset" => settings.wait_for_reset = take(name, content, built_in.wait_for_reset)?,
         "longest_wait" => settings.longest_wait = take(name, content, built_in.longest_wait)?,
         "written_names" => settings.written_names = take(name, content, built_in.written_names)?,
+        "auto_compact_percent" => {
+            let value: Option<u8> = take(name, content, built_in.auto_compact_percent)?;
+            if let Some(p) = value {
+                if !(octet_core::proto::AUTO_COMPACT_MIN..=octet_core::proto::AUTO_COMPACT_MAX).contains(&p) {
+                    bail!("{}", octet_core::proto::AUTO_COMPACT_RANGE_ERR);
+                }
+            }
+            settings.auto_compact_percent = value;
+        }
+        "auto_compact_by_provider" => {
+            let value: BTreeMap<String, Option<u8>> = take(name, content, built_in.auto_compact_by_provider)?;
+            for entry in value.values() {
+                if let Some(p) = *entry {
+                    if !(octet_core::proto::AUTO_COMPACT_MIN..=octet_core::proto::AUTO_COMPACT_MAX)
+                        .contains(&p)
+                    {
+                        bail!("{}", octet_core::proto::AUTO_COMPACT_RANGE_ERR);
+                    }
+                }
+            }
+            settings.auto_compact_by_provider = value;
+        }
         // Everything else stays with its machine, whatever arrives.
         _ => bail!("`{name}` is not a setting that is shared between your machines."),
     }
@@ -1078,6 +1104,7 @@ impl Engine {
                                     plan: None,
                                     spend: None,
                                     signed_out: false,
+                                    usage_check_failed: false,
                                 },
                             };
                             engine.add_account(account).map(|_| ())
@@ -1449,6 +1476,17 @@ mod tests {
         set_setting(&mut settings, "written_names", Some(&json!(false))).unwrap();
         assert!(!settings.written_names);
         assert_eq!(setting_item(&settings, "written_names"), Some(json!(false)));
+        set_setting(&mut settings, "auto_compact_percent", Some(&json!(80))).unwrap();
+        assert_eq!(settings.auto_compact_percent, Some(80));
+        assert_eq!(setting_item(&settings, "auto_compact_percent"), Some(json!(80)));
+        set_setting(&mut settings, "auto_compact_by_provider", Some(&json!({ "claude": 85, "codex": null })))
+            .unwrap();
+        assert_eq!(settings.auto_compact_by_provider.get("claude"), Some(&Some(85)));
+        assert_eq!(settings.auto_compact_by_provider.get("codex"), Some(&None));
+        assert_eq!(
+            setting_item(&settings, "auto_compact_by_provider"),
+            Some(json!({ "claude": 85, "codex": null }))
+        );
         assert_eq!(setting_item(&settings, "failover"), Some(json!(true)));
         assert_eq!(setting_item(&settings, "notifications"), Some(json!(false)));
         assert_eq!(setting_item(&settings, "disabled_skills"), Some(json!(["debug", "tdd"])));
@@ -1480,6 +1518,7 @@ mod tests {
             "keep_awake",
             "trusted_mcp_projects",
             "trusted_setup",
+            "project_extra_dirs",
             "projects_dir",
             "voice",
             "voice_model",
@@ -1507,6 +1546,8 @@ mod tests {
             ("wait_for_reset", json!("off")),
             ("longest_wait", json!("forever")),
             ("written_names", json!("on")),
+            ("auto_compact_percent", json!("80")),
+            ("auto_compact_by_provider", json!(["claude"])),
         ] {
             let refused = set_setting(&mut settings, name, Some(&wrong)).unwrap_err().to_string();
             assert!(refused.contains("came in a form"), "{name} {wrong}: {refused}");

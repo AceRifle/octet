@@ -277,6 +277,9 @@ async fn with_a_code(
     // Scrubbed environment, no window, everything piped.
     let mut command = program.command();
     command.args(arguments).env("NO_COLOR", "1");
+    if spec.id == "claude" {
+        command.env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT);
+    }
     if let Some(profile) = profile {
         command.env(spec.profile_env, profile);
     }
@@ -412,6 +415,17 @@ fn for_the_person(line: &str, codes: &[String]) -> Option<String> {
     passed.then(|| line.chars().take(300).collect())
 }
 
+/// Decode a chunk of streamed UTF-8 bytes, holding back up to 3 trailing
+/// bytes of an incomplete multi-byte character in `pending` until the next
+/// chunk arrives.
+fn decode_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    pending.extend_from_slice(chunk);
+    let complete_len = octet_core::text::trim_trailing_incomplete_utf8(pending).len();
+    let text = String::from_utf8_lossy(&pending[..complete_len]).into_owned();
+    pending.drain(..complete_len);
+    text
+}
+
 /// Pass on what the program prints, in pieces as they come: a prompt has
 /// no line end.
 fn follow<R>(pipe: Option<R>, is_err: bool, said: mpsc::UnboundedSender<(bool, String)>)
@@ -421,10 +435,16 @@ where
     let Some(mut pipe) = pipe else { return };
     tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
+        let mut pending = Vec::new();
         while let Ok(count) = pipe.read(&mut buffer).await {
-            if count == 0
-                || said.send((is_err, String::from_utf8_lossy(&buffer[..count]).into_owned())).is_err()
-            {
+            if count == 0 {
+                if !pending.is_empty() {
+                    let _ = said.send((is_err, String::from_utf8_lossy(&pending).into_owned()));
+                }
+                break;
+            }
+            let text = decode_stream_chunk(&mut pending, &buffer[..count]);
+            if !text.is_empty() && said.send((is_err, text)).is_err() {
                 break;
             }
         }
@@ -776,5 +796,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "https://vendor.example/a?b=c");
         assert!(!report_address(&dir.join("none.txt"), ["--version".to_string()].into_iter()));
         assert!(!dir.join("none.txt").exists());
+    }
+
+    #[test]
+    fn decode_stream_chunk_preserves_multibyte_chars_across_boundaries() {
+        let full = "café 你好 🚀 done";
+        for chunk_size in 1..=5 {
+            let mut pending = Vec::new();
+            let mut out = String::new();
+            for chunk in full.as_bytes().chunks(chunk_size) {
+                out.push_str(&decode_stream_chunk(&mut pending, chunk));
+            }
+            assert!(pending.is_empty());
+            assert!(!out.contains('\u{FFFD}'), "chunk_size={chunk_size} out={out:?}");
+            assert_eq!(out, full);
+        }
     }
 }

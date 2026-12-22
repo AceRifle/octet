@@ -21,11 +21,20 @@
 //! Removing a project deletes its threads with `ThreadDelete`'s own
 //! machinery (`delete.rs`), each with its own copy when that is its alone,
 //! and then forgets the record. The project's folder and its files are
-//! never touched. That the project goes is written down (`removing` in its
-//! record) before any thread is asked to go: an engine that stops at any
-//! point leaves it to the next start, which finishes it (the threads that
-//! are left are deleted once the workers that were running have found the
-//! new engine; a record whose threads are all gone is forgotten at once).
+//! never touched, unless the removal asks for them too (`files`, capability
+//! `project_files`): then, once every thread is gone, the folder is deleted
+//! for good, off the loop, before the record is forgotten. Only a real
+//! folder (not a link) directly inside this computer's projects folder is
+//! ever deleted ([`may_delete`]); anything else is refused before anything
+//! is touched, and so is a folder that holds another project or a clone
+//! under way. A folder that could not be deleted whole leaves the project
+//! listed (`Notification::ProjectFilesKept`). That the project goes is
+//! written down (`removing`, and `files`, in its record) before any thread
+//! is asked to go: an engine that stops at any point leaves it to the next
+//! start, which finishes it (the threads that are left are deleted once the
+//! workers that were running have found the new engine; a record whose
+//! threads are all gone is forgotten at once, or once its folder is
+//! deleted when that was asked).
 
 use octet_core::proto::{GithubRepository, ProjectInfo};
 use octet_workspace::github as hub;
@@ -44,6 +53,8 @@ const NOT_FULL_PATH: &str = "That is not a folder's full path.";
 const OCTETS_OWN: &str = "That folder is one of Octet's own, not a project.";
 const NOT_REMOVED: &str =
     "Octet could not remove every thread of the project. Details are in the logs folder.";
+const CLONE_UNDER_WAY: &str =
+    "A project is being cloned or copied into this folder right now. Nothing was removed.";
 
 /// What the engine keeps of a project.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -59,6 +70,9 @@ struct Record {
     /// Its removal was asked for and is not over yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     removing: bool,
+    /// That removal also deletes its folder and files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    files: bool,
     /// Its repository on GitHub, as named (`github`); this computer's own,
     /// never shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +91,7 @@ impl Record {
             pinned: false,
             check: None,
             removing: false,
+            files: false,
             repository: None,
             github_account: None,
         }
@@ -86,12 +101,18 @@ impl Record {
 /// A removal under way.
 struct Removal {
     key: String,
+    /// The folder, as written down.
+    dir: PathBuf,
     /// The threads asked to go (their sub-agents go with them).
     threads: Vec<String>,
     replies: Vec<Reply>,
     /// Its threads were asked to go. One an earlier engine left is started
     /// once the workers that were running then have found this engine.
     started: bool,
+    /// The folder and its files go too, once the threads have.
+    files: bool,
+    /// The folder is being deleted (off the loop).
+    deleting: bool,
 }
 
 #[derive(Default)]
@@ -115,20 +136,102 @@ struct Entry {
     check: Option<String>,
     repository: Option<GithubRepository>,
     github_account: Option<String>,
+    /// Its folder may be deleted with it, as far as its path goes
+    /// ([`may_delete`]).
+    deletable: bool,
 }
 
-/// What the look at one folder found: whether it is there, and its remotes.
-type Looked = (bool, Vec<hub::Remote>);
+/// What the look at one folder found: whether it is there, its remotes,
+/// and whether it is a real folder (not a link).
+type Looked = (bool, Vec<hub::Remote>, bool);
 
-/// The look at one folder: whether it is there, and (when it is) the
-/// remotes of the repository it is in.
+/// The look at one folder: whether it is there, (when it is) the remotes
+/// of the repository it is in, and whether it is a real folder.
 fn look_at(dir: &Path) -> Looked {
     let there = is_folder(dir);
-    (there, if there { hub::remotes(dir) } else { Vec::new() })
+    let real = there && matches!(kind_of(dir), Ok(Kind::Folder));
+    (there, if there { hub::remotes(dir) } else { Vec::new() }, real)
+}
+
+/// Whether a project's folder may be deleted with it, by its path alone: it
+/// is directly inside this computer's projects folder (`projects`, as
+/// compared), never that folder itself, nothing deeper, nothing elsewhere,
+/// and never a path with a `..` in it or when the projects folder is not
+/// known. (That it is a real folder, not a link, is looked at on the disk.)
+fn may_delete(dir: &Path, projects: Option<&Path>) -> bool {
+    let Some(projects) = projects else { return false };
+    if !dir.is_absolute() || dir.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return false;
+    }
+    match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(_)) => key(parent) == key(projects),
+        _ => false,
+    }
+}
+
+/// Why a project's folder may not be deleted where it is ([`may_delete`]),
+/// as part of a sentence; `None` when it may.
+fn outside_why(dir: &Path, projects: Option<&Path>) -> Option<String> {
+    if may_delete(dir, projects) {
+        return None;
+    }
+    Some(match projects {
+        Some(projects) => {
+            format!("it is not in this computer's projects folder ({})", projects.display())
+        }
+        None => "it is not in this computer's projects folder".to_string(),
+    })
+}
+
+/// What is at a folder's path, looked at without following a link.
+#[derive(Debug, PartialEq)]
+enum Kind {
+    Gone,
+    Folder,
+    /// A symbolic link, or on Windows a junction.
+    Link,
+    /// A file, or anything else that is not a folder.
+    Other,
+}
+
+fn kind_of(dir: &Path) -> std::io::Result<Kind> {
+    match std::fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Kind::Gone),
+        Err(err) => Err(err),
+        Ok(meta) if meta.file_type().is_symlink() => Ok(Kind::Link),
+        Ok(meta) if meta.is_dir() => Ok(Kind::Folder),
+        Ok(_) => Ok(Kind::Other),
+    }
+}
+
+/// What the system said, as part of a sentence: without its number.
+fn reason(err: &std::io::Error) -> String {
+    let said = err.to_string();
+    let said = match said.find(" (os error") {
+        Some(at) => &said[..at],
+        None => said.as_str(),
+    };
+    said.trim().trim_end_matches('.').to_string()
+}
+
+/// Delete a removed project's folder for good (off the loop). A folder
+/// already gone counts as deleted; a link is never followed or deleted
+/// through. `Err`: why it is not gone, as part of a sentence.
+fn delete_folder(dir: &Path) -> std::result::Result<(), String> {
+    match kind_of(dir) {
+        Ok(Kind::Gone) => return Ok(()),
+        Ok(Kind::Folder) => {}
+        Ok(Kind::Link) => {
+            return Err("it is a link to another folder, and Octet never deletes through a link".into())
+        }
+        Ok(Kind::Other) => return Err("it is not a folder".into()),
+        Err(err) => return Err(reason(&err)),
+    }
+    octet_workspace::remove_folder(dir).map_err(|err| reason(&err))
 }
 
 /// A project as it is shown, from what was recorded and what the look found.
-fn info(entry: Entry, (exists, remotes): Looked) -> ProjectInfo {
+fn info(entry: Entry, (exists, remotes, real): Looked) -> ProjectInfo {
     let (repository, remote, over_ssh) = match &entry.repository {
         Some(recorded) => match hub::remote_for(&remotes, recorded) {
             Some((pointed, remote)) => (Some(recorded.clone()), Some(remote), pointed.over_ssh()),
@@ -149,6 +252,7 @@ fn info(entry: Entry, (exists, remotes): Looked) -> ProjectInfo {
         remote,
         over_ssh,
         github_account: entry.github_account,
+        files_removable: entry.deletable && exists && real,
     }
 }
 
@@ -217,7 +321,7 @@ fn look(
         });
     }
     drop(tx);
-    let mut there: Vec<Looked> = vec![(true, Vec::new()); found.len()];
+    let mut there: Vec<Looked> = vec![(true, Vec::new(), false); found.len()];
     let deadline = Instant::now() + limit;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
@@ -262,15 +366,19 @@ impl Projects {
             let left = threads
                 .values()
                 .any(|thread| top_level(&thread.meta, threads) && key(&thread.meta.project_dir) == wanted);
-            if left {
+            // One that deletes its folder too is not over until that is.
+            if left || record.files {
                 removals.push(Removal {
                     key: wanted,
+                    dir: record.dir.clone(),
                     threads: Vec::new(),
                     replies: Vec::new(),
                     started: false,
+                    files: record.files,
+                    deleting: false,
                 });
             }
-            left
+            left || record.files
         });
         projects.removals = removals;
         if projects.records.len() != before {
@@ -313,6 +421,7 @@ impl Engine {
     /// The projects as they are now, without the look at the disk: each
     /// folder once, as its threads name it (else as recorded).
     fn project_entries(&self) -> Vec<Entry> {
+        let projects = self.projects_dir();
         // Each with its folder as compared, and whether a thread named it.
         let mut found: Vec<(String, bool, Entry)> = self
             .projects
@@ -326,6 +435,7 @@ impl Engine {
                     check: record.check.clone(),
                     repository: record.repository.clone(),
                     github_account: record.github_account.clone(),
+                    deletable: false,
                 };
                 (key(&record.dir), false, entry)
             })
@@ -353,7 +463,10 @@ impl Engine {
                 )),
             }
         }
-        found.into_iter().map(|(_, _, entry)| entry).collect()
+        found
+            .into_iter()
+            .map(|(_, _, entry)| Entry { deletable: may_delete(&entry.dir, projects.as_deref()), ..entry })
+            .collect()
     }
 
     /// The list, with each folder looked at off the loop; then `then`.
@@ -409,6 +522,56 @@ impl Engine {
             bail!(BEING_REMOVED);
         }
         Ok(())
+    }
+
+    pub(super) fn project_is_own(&self, project_key: &str) -> bool {
+        self.projects.is_own(project_key)
+    }
+
+    pub(super) fn has_project_record(&self, project_key: &str) -> bool {
+        self.projects.record(project_key).is_some()
+    }
+
+    /// A project's folder moved on disk: migrate its recorded metadata
+    /// (name, pin, check command, GitHub repository & account) to `to`.
+    pub(super) fn project_record_relocated(&mut self, from_key: &str, to: &Path) {
+        let to_key = key(to);
+        let Some(from_idx) = self.projects.record(from_key) else { return };
+        if let Some(to_idx) = self.projects.record(&to_key) {
+            let old = self.projects.records.remove(from_idx);
+            let target_idx = if from_idx < to_idx { to_idx - 1 } else { to_idx };
+            let target = &mut self.projects.records[target_idx];
+            if target.name.is_none() {
+                target.name = old.name;
+            }
+            if !target.pinned {
+                target.pinned = old.pinned;
+            }
+            if target.check.is_none() {
+                target.check = old.check;
+            }
+            if target.repository.is_none() {
+                target.repository = old.repository;
+            }
+            if target.github_account.is_none() {
+                target.github_account = old.github_account;
+            }
+        } else {
+            self.projects.records[from_idx].dir = to.to_path_buf();
+        }
+        self.fetch_forgotten(from_key);
+        if let Err(err) = self.keep_project_records() {
+            eprintln!("[{}] could not save relocated project record: {err:#}", Utc::now());
+        }
+    }
+
+    /// Re-scan and broadcast the updated project list to windows that asked for it.
+    pub(super) fn refresh_projects_list(&self) {
+        self.projects_now(|engine, listed| {
+            if let Ok(listed) = listed {
+                engine.tell_projects(&listed);
+            }
+        });
     }
 
     /// As [`Self::refuse_while_removing`], for a window's request.
@@ -565,16 +728,114 @@ impl Engine {
     }
 
     /// `Request::ProjectRemove`: written down, then its threads are asked
-    /// to go as `ThreadDelete` does; answered once they have.
-    pub(super) fn project_remove(&mut self, reply: Reply, dir: PathBuf) -> Result<Option<Response>> {
+    /// to go as `ThreadDelete` does; answered once they have (and, with
+    /// `files`, once its folder is deleted too). With `files`, a folder that
+    /// may not be deleted is refused first, its look at the disk off the
+    /// loop, before anything is touched.
+    pub(super) fn project_remove(
+        &mut self,
+        reply: Reply,
+        dir: PathBuf,
+        files: bool,
+    ) -> Result<Option<Response>> {
         self.projects.asked.insert(reply.conn);
         let (dir, key) = self.project_dir_asked(&dir)?;
         if self.projects.removing(&key) {
             bail!(BEING_REMOVED);
         }
+        if !files {
+            return self.project_remove_now(reply, dir, key, false);
+        }
+        self.project_files_refusal(&dir, &key)?;
+        let looked = dir.clone();
+        self.off_loop(
+            move || Ok(kind_of(&looked)),
+            move |engine, kind| {
+                // Asked again: things may have changed meanwhile.
+                let go = kind
+                    .and_then(|kind| kind.map_err(|err| anyhow!("{}", reason(&err))))
+                    .and_then(|kind| match kind {
+                        Kind::Link => bail!(
+                            "{} is a link to another folder, and Octet never deletes through a link. Nothing \
+                             was removed.",
+                            dir.display()
+                        ),
+                        Kind::Other => bail!("{} is not a folder. Nothing was removed.", dir.display()),
+                        Kind::Gone | Kind::Folder => Ok(()),
+                    })
+                    .and_then(|()| {
+                        if engine.projects.removing(&key) {
+                            bail!(BEING_REMOVED);
+                        }
+                        engine.project_files_refusal(&dir, &key)
+                    })
+                    .and_then(|()| engine.project_remove_now(reply, dir, key, true));
+                match go {
+                    Ok(Some(answer)) => engine.answer(reply, Ok(answer)),
+                    Ok(None) => {}
+                    Err(err) => engine.answer(reply, Err(err)),
+                }
+            },
+        );
+        Ok(None)
+    }
+
+    /// Why a project's folder may not be deleted with it, as far as can be
+    /// told without the disk: not directly inside the projects folder,
+    /// holding another project, or a clone or copy going into it.
+    fn project_files_refusal(&self, dir: &Path, key: &str) -> Result<()> {
+        let projects = self.projects_dir();
+        if !may_delete(dir, projects.as_deref()) {
+            match projects {
+                Some(projects) => bail!(
+                    "Octet only deletes a project's files when its folder is in this computer's projects folder \
+                     ({}). Nothing was removed.",
+                    projects.display()
+                ),
+                None => bail!(
+                    "Octet only deletes a project's files when its folder is in this computer's projects folder. \
+                     Nothing was removed."
+                ),
+            }
+        }
+        let inside = self
+            .projects
+            .records
+            .iter()
+            .map(|record| &record.dir)
+            .chain(
+                self.threads
+                    .values()
+                    .filter(|thread| top_level(&thread.meta, &self.threads))
+                    .map(|thread| &thread.meta.project_dir),
+            )
+            .find(|other| {
+                let other = self::key(other);
+                other != key && within(&other, key)
+            });
+        if let Some(other) = inside {
+            bail!(
+                "The project in {} is inside this folder. Remove that project first. Nothing was removed.",
+                other.display()
+            );
+        }
+        if self.clones.values().any(|clone| within(&self::key(&clone.path), key)) {
+            bail!(CLONE_UNDER_WAY);
+        }
+        Ok(())
+    }
+
+    /// The removal itself, once it may go.
+    fn project_remove_now(
+        &mut self,
+        reply: Reply,
+        dir: PathBuf,
+        key: String,
+        files: bool,
+    ) -> Result<Option<Response>> {
         let threads = self.removal_threads(&key);
         let record = self.projects.record(&key);
-        if threads.is_empty() {
+        if threads.is_empty() && !files {
             // Its servers go with it, and their keys.
             self.servers_project_removed(&key);
             // Nothing to delete: the record (if any) is simply forgotten.
@@ -593,19 +854,35 @@ impl Engine {
         }
         // Written down before anything goes.
         let before = self.projects.records.clone();
-        match record {
-            Some(index) => self.projects.records[index].removing = true,
+        let index = match record {
+            Some(index) => index,
             None => {
-                let dir = self.threads.get(&threads[0]).map_or(dir, |thread| thread.meta.project_dir.clone());
-                self.projects.records.push(Record { removing: true, ..Record::new(dir) });
+                let dir = threads
+                    .first()
+                    .and_then(|thread| self.threads.get(thread))
+                    .map_or(dir, |thread| thread.meta.project_dir.clone());
+                self.projects.records.push(Record::new(dir));
+                self.projects.records.len() - 1
             }
-        }
+        };
+        let written = &mut self.projects.records[index];
+        written.removing = true;
+        written.files = files;
+        let dir = written.dir.clone();
         if let Err(err) = self.keep_project_records() {
             self.projects.records = before;
             bail!("Octet could not remove the project: {err:#}");
         }
         let threads = self.project_removal_start(&key);
-        self.projects.removals.push(Removal { key, threads, replies: vec![reply], started: true });
+        self.projects.removals.push(Removal {
+            key,
+            dir,
+            threads,
+            replies: vec![reply],
+            started: true,
+            files,
+            deleting: false,
+        });
         self.project_removals_go_on();
         Ok(None)
     }
@@ -645,11 +922,20 @@ impl Engine {
             let removal = &self.projects.removals[index];
             let left: Vec<&String> =
                 removal.threads.iter().filter(|id| self.threads.contains_key(*id)).collect();
-            if !removal.started || left.iter().any(|id| self.deleting(id)) {
+            if removal.deleting || !removal.started || left.iter().any(|id| self.deleting(id)) {
                 index += 1;
                 continue;
             }
             let gone = left.is_empty();
+            if gone && removal.files {
+                // Every thread is gone: now the folder, and the removal
+                // stays under way meanwhile.
+                let (key, dir) = (removal.key.clone(), removal.dir.clone());
+                self.projects.removals[index].deleting = true;
+                self.project_folder_delete(key, dir);
+                index += 1;
+                continue;
+            }
             let removal = self.projects.removals.remove(index);
             if gone {
                 self.project_removed(removal);
@@ -675,6 +961,74 @@ impl Engine {
         self.project_removed_tell(removal.replies);
     }
 
+    /// Delete the folder of a project whose threads are all gone, off the
+    /// loop; then the removal is over, or the project stays. The folder
+    /// must be directly inside the projects folder as it is now, also for
+    /// a removal an earlier engine left; else nothing is deleted.
+    fn project_folder_delete(&mut self, key: String, dir: PathBuf) {
+        if let Some(why) = outside_why(&dir, self.projects_dir().as_deref()) {
+            if let Some(index) = self.projects.removals.iter().position(|removal| removal.key == key) {
+                let removal = self.projects.removals.remove(index);
+                self.project_files_kept(removal, why);
+            }
+            return;
+        }
+        let deleted = dir.clone();
+        self.off_loop(
+            move || Ok(delete_folder(&deleted)),
+            move |engine, outcome| {
+                let Some(index) = engine.projects.removals.iter().position(|removal| removal.key == key)
+                else {
+                    return;
+                };
+                let removal = engine.projects.removals.remove(index);
+                match outcome {
+                    Ok(Ok(())) => {
+                        eprintln!(
+                            "[{}] the folder {} of a removed project was deleted",
+                            Utc::now(),
+                            dir.display()
+                        );
+                        engine.project_removed(removal);
+                    }
+                    Ok(Err(why)) => engine.project_files_kept(removal, why),
+                    Err(err) => engine.project_files_kept(removal, format!("{err:#}")),
+                }
+            },
+        );
+    }
+
+    /// The project's threads are gone but its folder could not be deleted
+    /// whole: the project stays, and the windows are told why.
+    fn project_files_kept(&mut self, removal: Removal, why: String) {
+        if let Some(index) = self.projects.record(&removal.key) {
+            let record = &mut self.projects.records[index];
+            record.removing = false;
+            record.files = false;
+            if let Err(err) = self.keep_project_records() {
+                eprintln!("[{}] could not write down a project's folder that was kept: {err:#}", Utc::now());
+            }
+        }
+        eprintln!(
+            "[{}] the folder {} of a removed project could not be deleted: {why}",
+            Utc::now(),
+            removal.dir.display()
+        );
+        let error = format!(
+            "Octet could not delete all of {}: {why}. The project is still listed, so you can try again.",
+            removal.dir.display()
+        );
+        let uis = &self.uis;
+        self.projects.asked.retain(|conn| uis.contains_key(conn));
+        let frame = EngineFrame::Notify(Notification::ProjectFilesKept { dir: removal.dir, error });
+        for conn in &self.projects.asked {
+            if let Some(ui) = self.uis.get(conn) {
+                push(&ui.tx, &frame);
+            }
+        }
+        self.project_removed_tell(removal.replies);
+    }
+
     fn project_removed_tell(&mut self, replies: Vec<Reply>) {
         self.projects_now(move |engine, listed| {
             if let Ok(listed) = &listed {
@@ -695,6 +1049,7 @@ impl Engine {
     fn project_not_removed(&mut self, removal: Removal) {
         if let Some(index) = self.projects.record(&removal.key) {
             self.projects.records[index].removing = false;
+            self.projects.records[index].files = false;
             if let Err(err) = self.keep_project_records() {
                 eprintln!("[{}] could not write down a project's removal that failed: {err:#}", Utc::now());
             }
@@ -727,6 +1082,82 @@ mod tests {
         assert!(within(&key(&base.join("home").join("worktrees").join("t1")), &own));
         assert!(within(&own, &own));
         assert!(!within(&key(&base.join("home").join("worktrees-not")), &own));
+    }
+
+    #[test]
+    fn only_a_folder_directly_in_the_projects_folder_may_be_deleted() {
+        let base = std::env::temp_dir().join("Work");
+        let projects = base.join("projects");
+        let here = Some(projects.as_path());
+        assert!(may_delete(&projects.join("shop"), here));
+        // A separator at the end does not count, nor (on Windows) case.
+        let mut with_end = projects.join("shop").into_os_string();
+        with_end.push(std::path::MAIN_SEPARATOR_STR);
+        assert!(may_delete(Path::new(&with_end), here));
+        if cfg!(windows) {
+            let upper = PathBuf::from(projects.to_string_lossy().to_uppercase()).join("shop");
+            assert!(may_delete(&upper, here));
+        }
+        // Not the projects folder itself, nothing deeper, nothing elsewhere.
+        assert!(!may_delete(&projects, here));
+        assert!(!may_delete(&projects.join("shop").join("src"), here));
+        assert!(!may_delete(&base.join("shop"), here));
+        assert!(!may_delete(&base.join("projects-old").join("shop"), here));
+        // Never with a `..`, never a path that is not whole, never without
+        // a projects folder.
+        assert!(!may_delete(&projects.join("..").join("projects").join("shop"), here));
+        assert!(!may_delete(&projects.join("shop").join(".."), here));
+        assert!(!may_delete(Path::new("projects/shop"), Some(Path::new("projects"))));
+        assert!(!may_delete(&projects.join("shop"), None));
+    }
+
+    #[test]
+    fn the_reason_a_folder_is_kept_names_the_projects_folder() {
+        let base = std::env::temp_dir().join("Work");
+        let projects = base.join("projects");
+        let here = Some(projects.as_path());
+        assert_eq!(outside_why(&projects.join("shop"), here), None);
+        assert_eq!(
+            outside_why(&base.join("shop"), here).unwrap(),
+            format!("it is not in this computer's projects folder ({})", projects.display())
+        );
+        assert_eq!(
+            outside_why(&projects.join("shop"), None).unwrap(),
+            "it is not in this computer's projects folder"
+        );
+    }
+
+    #[test]
+    fn a_link_is_never_a_folder_to_delete() {
+        let dir = std::env::temp_dir().join(format!("octet-kind-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(kind_of(&dir).unwrap(), Kind::Folder);
+        assert_eq!(kind_of(&dir.join("none")).unwrap(), Kind::Gone);
+        std::fs::write(dir.join("file"), "x").unwrap();
+        assert_eq!(kind_of(&dir.join("file")).unwrap(), Kind::Other);
+        assert_eq!(delete_folder(&dir.join("none")), Ok(()));
+        #[cfg(unix)]
+        {
+            let target = dir.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("kept.txt"), "kept").unwrap();
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(kind_of(&link).unwrap(), Kind::Link);
+            assert!(!look_at(&link).2, "a link was taken for a real folder");
+            assert!(delete_folder(&link).unwrap_err().contains("link"));
+            assert!(target.join("kept.txt").is_file() && link.exists());
+        }
+        assert!(look_at(&dir).2);
+        assert_eq!(delete_folder(&dir), Ok(()));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn what_the_system_said_loses_its_number() {
+        let err = std::io::Error::from_raw_os_error(2);
+        let said = reason(&err);
+        assert!(!said.contains("os error") && !said.ends_with('.'), "{said}");
     }
 
     #[test]
@@ -763,7 +1194,7 @@ mod tests {
                 if dir.ends_with("slow") {
                     std::thread::sleep(Duration::from_secs(5));
                 }
-                (!dir.ends_with("gone"), Vec::new())
+                (!dir.ends_with("gone"), Vec::new(), true)
             },
             Duration::from_millis(300),
         );
@@ -790,6 +1221,11 @@ mod tests {
     fn records_are_kept_as_written() {
         let record = Record::new("/w/site".into());
         assert_eq!(serde_json::to_value(&record).unwrap(), serde_json::json!({ "dir": "/w/site" }));
+        let with_files = Record { removing: true, files: true, ..Record::new("/w/site".into()) };
+        assert_eq!(
+            serde_json::to_value(&with_files).unwrap(),
+            serde_json::json!({ "dir": "/w/site", "removing": true, "files": true })
+        );
         let read: Record = serde_json::from_value(
             serde_json::json!({ "dir": "/w", "name": "W", "pinned": true, "check": "make", "removing": true }),
         )
@@ -802,6 +1238,7 @@ mod tests {
                 pinned: true,
                 check: Some("make".into()),
                 removing: true,
+                files: false,
                 repository: None,
                 github_account: None,
             }
@@ -832,7 +1269,7 @@ mod tests {
             remote("origin", "git@github.com:me/fork.git"),
             remote("upstream", "https://github.com/them/site.git"),
         ];
-        let read = info(Entry { dir: "/w".into(), ..Entry::default() }, (true, remotes.clone()));
+        let read = info(Entry { dir: "/w".into(), ..Entry::default() }, (true, remotes.clone(), true));
         let repository = read.repository.unwrap();
         assert_eq!((repository.owner.as_str(), repository.name.as_str()), ("them", "site"));
         assert_eq!((read.remote.as_deref(), read.over_ssh), (Some("upstream"), false));
@@ -844,11 +1281,11 @@ mod tests {
             github_account: Some("g1".into()),
             ..Entry::default()
         };
-        let read = info(entry, (true, remotes));
+        let read = info(entry, (true, remotes, true));
         assert_eq!(read.repository, Some(recorded));
         assert_eq!((read.remote.as_deref(), read.over_ssh), (Some("origin"), true));
         assert_eq!(read.github_account.as_deref(), Some("g1"));
-        let none = info(Entry { dir: "/w".into(), ..Entry::default() }, (true, Vec::new()));
+        let none = info(Entry { dir: "/w".into(), ..Entry::default() }, (true, Vec::new(), true));
         assert_eq!((none.repository, none.remote, none.over_ssh), (None, None, false));
     }
 }

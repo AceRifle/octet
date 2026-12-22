@@ -39,8 +39,10 @@ import {
 } from "../lib/menu";
 import { atTheComputer, onPhone } from "../lib/phone";
 import { pageCopiesPictures } from "../lib/pictures";
+import { formatQuote } from "../lib/quote";
 import { drawMenusWith, nativeMenus, pageMenuShown, showMenu, type MenuAsk } from "../lib/showmenu";
 import {
+  askToRelocateProject,
   askToRemoveProject,
   clipboardText,
   copyPicture,
@@ -55,6 +57,7 @@ import {
 } from "../lib/store";
 import { runThreadAction, threadEntriesOf } from "../lib/threadactions";
 import type { ThreadAction } from "../lib/threadmenu";
+import { addToUnsent } from "../lib/unsent";
 import { Icon } from "./ui";
 import { terminalAt, type TerminalReach } from "./TerminalPane";
 
@@ -118,6 +121,7 @@ function projectOf(element: Element): ProjectFacts | null {
     pages: head.dataset.projectPages === "yes",
     change: head.dataset.projectChange === "yes",
     missing: head.dataset.projectMissing === "yes",
+    relocate: head.dataset.projectRelocate === "yes",
   };
 }
 
@@ -172,6 +176,9 @@ function contextOf(element: Element): Context {
   found.picture = pictureOf(element);
   found.file = fileOf(element);
   found.selection = selectionAround(element);
+  if (found.selection !== null && element.closest(".transcript") !== null && getState().selected !== null) {
+    found.selectionInTranscript = true;
+  }
   const row = element.closest("[data-thread-id]");
   found.thread = row instanceof HTMLElement ? (row.dataset.threadId ?? null) : null;
   found.project = projectOf(element);
@@ -194,7 +201,7 @@ function itemsOf(target: MenuTarget): MenuEntry[] {
     case "picture":
       return pictureItems(target.picture, nativeMenus() || pageCopiesPictures());
     case "selection":
-      return selectionItems();
+      return selectionItems(target.inTranscript === true);
     case "file":
       return fileItems(platform());
     case "thread": {
@@ -281,6 +288,18 @@ function run(context: Context, id: string, clipboard: string | null | undefined)
     }
     case "selection":
       if (id === "copy") void copyText(target.text);
+      else if (id === "quote") {
+        const threadId = getState().selected;
+        const quoted = formatQuote(target.text);
+        if (threadId !== null && quoted !== "") {
+          addToUnsent(threadId, quoted);
+          const composer = document.querySelector<HTMLTextAreaElement>(".composer-field textarea");
+          if (composer) {
+            composer.focus();
+            composer.setSelectionRange(composer.value.length, composer.value.length);
+          }
+        }
+      }
       return;
     case "file": {
       const { thread, path } = target.file;
@@ -305,6 +324,7 @@ function run(context: Context, id: string, clipboard: string | null | undefined)
       } else if (id === "open-folder") void openFolder(project);
       else if (id === "copy-path") void copyText(project);
       else if (id === "project-settings") openProject(project, machine);
+      else if (id === "relocate-project") void askToRelocateProject(project, machine);
       else if (id === "remove-project") void askToRemoveProject(project, machine);
       return;
     }

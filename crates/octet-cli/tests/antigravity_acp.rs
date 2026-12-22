@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use octet_core::event::{ApprovalDecision, ErrorKind, Event, EventKind, StopReason};
-use octet_core::model::{PermissionMode, ProviderCatalog, Target};
+use octet_core::model::{PermissionMode, ProviderCatalog, Target, WaitReason};
 use octet_core::proto::Notification;
 use serde_json::Value;
 
@@ -684,7 +684,10 @@ async fn not_signed_in_it_says_to_sign_in_with_antigravitys_own_program() {
     let temp = PathBuf::from(starts(&h)[0]["temp"].as_str().unwrap());
     gone(&temp).await;
 
-    // Signed in with its own program meanwhile: the next message works.
+    // Signed in with its own program meanwhile: dismiss the signed-out wait and
+    // the next message works.
+    h.wait_for(&thread, |s| s.meta.waiting.as_ref().is_some_and(|w| w.reason == WaitReason::SignedOut)).await;
+    h.client.cancel_wait(&thread).await.unwrap();
     std::fs::write(h.agy_home().join("fake-login.json"), "{}").unwrap();
     let events = h.ask(&thread, "hello again").await;
     assert_eq!(stop_reason(&events), StopReason::Completed);

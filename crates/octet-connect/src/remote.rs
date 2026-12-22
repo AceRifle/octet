@@ -94,6 +94,7 @@ pub struct Remote {
 
 struct Asked {
     request: Request,
+    request_id: Option<String>,
     reply: oneshot::Sender<Result<Response, String>>,
 }
 
@@ -143,8 +144,21 @@ impl Remote {
     /// when that is safe: it only reads, or the engine knows it by a name
     /// and does it once. Otherwise it fails at once, saying so.
     pub async fn request(&self, request: Request) -> Result<Response, String> {
+        self.request_with_id(request, None).await
+    }
+
+    /// Ask the machine's engine with an optional caller-chosen `request_id`
+    /// (1..=64 bytes). When the request is non-idempotent and the remote
+    /// engine advertises `request_ids`, that exact ID is used instead of a
+    /// freshly minted one so manual retries after a timeout or disconnect
+    /// deduplicate against the engine's journal.
+    pub async fn request_with_id(
+        &self,
+        request: Request,
+        request_id: Option<String>,
+    ) -> Result<Response, String> {
         let (reply, answer) = oneshot::channel();
-        if self.asked.send(Asked { request, reply }).is_err() {
+        if self.asked.send(Asked { request, request_id, reply }).is_err() {
             return Err(CHANNEL_CLOSED.to_string());
         }
         answer.await.unwrap_or_else(|_| Err(CHANNEL_CLOSED.to_string()))
@@ -155,6 +169,8 @@ impl Remote {
 struct Waiting {
     /// The request, until it is first sent.
     request: Option<Request>,
+    /// Caller-provided `request_id`, until it is first sent.
+    request_id: Option<String>,
     /// The frame as it went out (and goes out again).
     line: String,
     /// Doing it twice does no harm.
@@ -324,6 +340,7 @@ impl Task {
             id,
             Waiting {
                 request: Some(asked.request),
+                request_id: asked.request_id,
                 line: String::new(),
                 again,
                 named: false,
@@ -345,8 +362,13 @@ impl Task {
         let Some(waiting) = self.waiting.get_mut(&id) else { return };
         if let Some(request) = waiting.request.take() {
             // A request that changes something gets a name, where the
-            // engine knows what to do with one.
-            let request_id = (!waiting.again && request_ids).then(new_name);
+            // engine knows what to do with one. Prefer a valid caller-supplied
+            // ID so retries after a failure deduplicate end-to-end.
+            let caller_id = waiting
+                .request_id
+                .take()
+                .filter(|id| !id.is_empty() && id.len() <= octet_core::proto::REQUEST_ID_MAX);
+            let request_id = (!waiting.again && request_ids).then(|| caller_id.unwrap_or_else(new_name));
             waiting.named = request_id.is_some();
             match serde_json::to_string(&UiFrame { id, req: request, request_id }) {
                 Ok(line) => waiting.line = line,

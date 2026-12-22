@@ -227,6 +227,89 @@ impl Engine {
         Response::PullRequests { found }
     }
 
+    /// `Request::PullRequestDetails`: fetch checks and review comments for
+    /// `thread`'s pull request off the loop.
+    pub(super) fn pull_request_details_asked(
+        &mut self,
+        reply: Reply,
+        thread: String,
+    ) -> Result<Option<Response>> {
+        let Some(snapshot) = self.threads.get(&thread) else {
+            bail!("thread `{thread}` was not found");
+        };
+        let owner = self.owner(&snapshot.meta);
+        if snapshot.meta.no_project || owner.no_project {
+            bail!("This thread has no project folder, so it has no pull request.");
+        }
+        let work_dir = owner.work_dir().to_path_buf();
+        let run_as = self.run_as(&owner.project_dir);
+        let cached_number = self.pull.known(&thread).pull_request.map(|pr| pr.number);
+        let limit = self.pull.times.look;
+        self.later(
+            reply,
+            move || {
+                let account = super::github::token_for(run_as.as_ref(), &work_dir, None)?;
+                let number = match cached_number {
+                    Some(n) => n,
+                    None => match git::look_for_pull_request_as(&work_dir, limit, account.as_ref()) {
+                        git::PullRequestLook::Found(pr) => pr.number,
+                        git::PullRequestLook::Missing => {
+                            bail!("The gh program is not installed on this computer.")
+                        }
+                        git::PullRequestLook::SignedOut => {
+                            bail!("Sign in to the GitHub CLI (`gh auth login`) first.")
+                        }
+                        git::PullRequestLook::None | git::PullRequestLook::Unknown => {
+                            bail!("No pull request found for this thread's branch.")
+                        }
+                    },
+                };
+                git::pull_request_details(&work_dir, number, account.as_ref())
+            },
+            |_engine, done| Ok(Response::PullRequestDetails(done?)),
+        );
+        Ok(None)
+    }
+
+    /// `Request::PullRequestRerunFailed`: re-run failed GitHub Actions
+    /// workflow runs off the loop and trigger a fresh PR status check.
+    pub(super) fn pull_request_rerun_failed_asked(
+        &mut self,
+        reply: Reply,
+        thread: String,
+        run_ids: Vec<String>,
+    ) -> Result<Option<Response>> {
+        if run_ids.is_empty() {
+            bail!("No failed workflow runs to re-run.");
+        }
+        if !run_ids.iter().all(|id| git::github::is_valid_run_id(id)) {
+            bail!("Invalid workflow run id: expected digits only.");
+        }
+        let Some(snapshot) = self.threads.get(&thread) else {
+            bail!("thread `{thread}` was not found");
+        };
+        let owner = self.owner(&snapshot.meta);
+        if snapshot.meta.no_project || owner.no_project {
+            bail!("This thread has no project folder, so it has no pull request.");
+        }
+        let work_dir = owner.work_dir().to_path_buf();
+        let run_as = self.run_as(&owner.project_dir);
+        let asked = thread.clone();
+        self.later(
+            reply,
+            move || {
+                let account = super::github::token_for(run_as.as_ref(), &work_dir, None)?;
+                git::rerun_failed_checks(&work_dir, &run_ids, account.as_ref())
+            },
+            move |engine, done| {
+                let count = done?;
+                engine.pull_request_moved(&asked, Why::Pushed);
+                Ok(Response::PullRequestRerun { count })
+            },
+        );
+        Ok(None)
+    }
+
     /// Octet's own Push or Pull request action for `thread` went through:
     /// its pull request is looked for again at once.
     pub(super) fn pull_request_moved(&mut self, thread: &str, why: Why) {

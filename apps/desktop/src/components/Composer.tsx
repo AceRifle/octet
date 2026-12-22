@@ -33,6 +33,8 @@ import {
   type MenuEntry,
 } from "../lib/commands";
 import { contextPercent, WAIT_FOR_AI } from "../lib/format";
+import { useImeGuard } from "../lib/ime";
+import { clearSendId } from "../lib/sendid";
 import {
   ATTACH,
   footerParts,
@@ -46,12 +48,15 @@ import {
 import { uploadsProblem, type Pending } from "../lib/attachments";
 import { ASIDE_CHIP, ASIDE_CHIP_ABOUT, asideStep, hasSomething, SWAP, SWAP_TEXT, SWAP_TITLE } from "../lib/aside";
 import { bytesOf, pastedLine, pastesAsFile, undoInto } from "../lib/paste";
-import { ASIDE_KEY, enterDoes, HELD, QUEUE_EDIT, RESUME_ABOUT } from "../lib/queue";
+import { enterDoes, HELD, QUEUE_EDIT, queuedSinceWords, RESUME_ABOUT } from "../lib/queue";
+import { nextThreadAfterSend } from "../lib/recentthreads";
+import { parseBtwCommand } from "../lib/sidequestion";
+import { matchesShortcut, shortcutHint, useShortcutsVersion } from "../lib/shortcuts";
 import { boxAt, caretIn, slashMarks, spoken, type Box } from "../lib/slashmark";
 import { SlashCard, TextLayer, useSlashCard } from "./SlashMark";
 import { BY_OCTET } from "../lib/carryon";
 import { boxes, cancelDictation, setVoice, showBox, toggleDictation, unsent } from "../lib/dictation";
-import { addToUnsent } from "../lib/unsent";
+import { addToUnsent, deleteUnsent, setUnsent } from "../lib/unsent";
 import { awayInThread, awayKind, readsCopy } from "../lib/machines";
 import { focusesOnOpen, isNarrow, useKeyHints, useNarrow } from "../lib/narrow";
 import {
@@ -73,16 +78,22 @@ import {
   attachPastedText,
   bringBack,
   can,
+  canForceStop,
   canIn,
+  cancelDraftSync,
   CLEAR,
   clearAttachments,
+  canSideQuestion,
   clearConversation,
   compactThread,
+  sendSideQuestion,
   dequeue,
   dismissQueueRefusal,
   draftOf,
   editQueued,
+  forceStopThread,
   forgetPaste,
+  getState,
   interrupt,
   loadCommands,
   machineOf,
@@ -99,8 +110,10 @@ import {
   rememberFor,
   resumeQueue,
   runsOnNow,
+  selectThread,
   send,
   steer,
+  syncThreadDraft,
   takesFilesIn,
   toast,
   typeAnswer,
@@ -251,7 +264,9 @@ function ComposerMenu({
   aside,
   percent,
   canVoice,
+  canSendAndNext,
   onAside,
+  onSendAndNext,
 }: {
   thread: string | null;
   busy: boolean;
@@ -259,8 +274,11 @@ function ComposerMenu({
   aside: boolean;
   percent: number | null;
   canVoice: boolean;
+  canSendAndNext: boolean;
   onAside: () => void;
+  onSendAndNext: () => void;
 }) {
+  useShortcutsVersion();
   const chosen = useStore((state) => state.settings?.voice?.language ?? null);
   const spoken = useStore((state) => state.voice.spoken);
   // With one language spoken and none chosen, that one is what a dictation is in.
@@ -277,6 +295,9 @@ function ComposerMenu({
     languages: quickLanguages(spoken, chosen).map((code) => ({ code, label: spokenName(code) })),
     language,
     keyHints,
+    asideShortcut: shortcutHint("stash_draft"),
+    canSendAndNext,
+    sendAndNextShortcut: shortcutHint("send_and_next"),
   });
   // The message box keeps the keyboard when a row is clicked.
   const keep = (event: MouseEvent) => event.preventDefault();
@@ -305,6 +326,28 @@ function ComposerMenu({
           {entries.map((entry, index) => {
             const separator = index > 0 && <div className="menu-separator" role="separator" />;
             switch (entry.kind) {
+              case "send_and_next":
+                return (
+                  <div key="send_and_next">
+                    {separator}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-item"
+                      title={entry.title}
+                      disabled={entry.disabled}
+                      onMouseDown={keep}
+                      onClick={() => {
+                        close();
+                        onSendAndNext();
+                      }}
+                    >
+                      <Icon name="send" size={14} className="menu-item-icon" />
+                      <span className="menu-item-text">{entry.label}</span>
+                      {entry.shortcut !== "" && <kbd className="menu-shortcut">{entry.shortcut}</kbd>}
+                    </button>
+                  </div>
+                );
               case "aside":
                 return (
                   <div key="aside">
@@ -407,6 +450,7 @@ function QueuedField({
   onCancel: () => void;
 }) {
   const [text, setText] = useState(message.text);
+  const ime = useImeGuard();
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     const element = field.current;
@@ -425,13 +469,16 @@ function QueuedField({
         spellCheck={false}
         aria-label="Change the queued message"
         onChange={(event) => setText(event.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(event) => {
+          if (ime.isComposing(event)) return;
           if (event.key === "Escape") {
             // Escape leaves the change, not the thread.
             event.preventDefault();
             event.stopPropagation();
             onCancel();
-          } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          } else if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             onSave(text);
           }
@@ -455,7 +502,14 @@ function QueueList({ thread }: { thread: ThreadSnapshot }) {
   const refusal = useStore((state) => state.queueRefusals[id] ?? null);
   const [editing, setEditing] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const queue = thread.queue;
+  useEffect(() => {
+    if (queue.length === 0) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [queue.length]);
   useEffect(() => setEditing(null), [id]);
   // A message that went meanwhile is not being changed any more.
   useEffect(() => {
@@ -485,10 +539,14 @@ function QueueList({ thread }: { thread: ThreadSnapshot }) {
     <ul className="queue" aria-label="Queued messages">
       {held && (
         <li className="queue-held" role="status">
-          <span className="queue-held-text">{HELD}</span>
-          <Button kind="quiet" size="small" icon="play" title={RESUME_ABOUT} onClick={() => resumeQueue(id)}>
-            Resume
-          </Button>
+          <span className="queue-held-text">
+            {thread.meta.waiting?.reason === "signed_out" ? "Waiting for sign-in" : HELD}
+          </span>
+          {thread.meta.waiting?.reason !== "signed_out" && (
+            <Button kind="quiet" size="small" icon="play" title={RESUME_ABOUT} onClick={() => resumeQueue(id)}>
+              Resume
+            </Button>
+          )}
         </li>
       )}
       {gone && refused(refusal.text)}
@@ -496,6 +554,7 @@ function QueueList({ thread }: { thread: ThreadSnapshot }) {
         <QueuedRow
           key={message.id}
           message={message}
+          now={now}
           thread={id}
           editable={editable}
           editing={editing === message.id}
@@ -515,6 +574,7 @@ function QueueList({ thread }: { thread: ThreadSnapshot }) {
 
 function QueuedRow({
   message,
+  now,
   thread,
   editable,
   editing,
@@ -525,6 +585,7 @@ function QueuedRow({
   refusal,
 }: {
   message: QueuedMessage;
+  now: number;
   thread: string;
   editable: boolean;
   editing: boolean;
@@ -535,6 +596,7 @@ function QueuedRow({
   refusal: ReactNode;
 }) {
   const files = message.attachments ?? [];
+  const waitLabel = queuedSinceWords(message.queued_at, now);
   return (
     <>
       <li className={["queued", message.by_octet === true ? "queued-octet" : "", editing ? "queued-editing" : ""].filter(Boolean).join(" ")}>
@@ -546,6 +608,7 @@ function QueuedRow({
         ) : (
           <span className="queued-text">{message.text}</span>
         )}
+        {!editing && waitLabel !== null && <span className="queued-since">{waitLabel}</span>}
         {files.length > 0 && (
           <span
             className="queued-files"
@@ -621,6 +684,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   const key = thread?.meta.id ?? NEW_THREAD;
   /** The engine that is running has dictation; else there is no button for it. */
   // (On a phone only where the machine that stands in can write it down: `dictationOffered`.)
+  useShortcutsVersion();
   const canVoice = useStore((state) => can(state, "voice") && dictationOffered(can(state, "dictation")));
   const dictating = useStore((state) => state.voice.dictation.phase);
   /** On a phone files are chosen in the browser's own field, and go as data. */
@@ -647,6 +711,9 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   /** The first message is waiting for the thread's own copy to be made. */
   const preparing = useStore((state) => thread !== null && state.preparing[thread.meta.id] === true);
   const [text, setText] = useState(() => unsent.get(key) ?? "");
+  const [stopRequested, setStopRequested] = useState(false);
+  const currentKeyRef = useRef(key);
+  currentKeyRef.current = key;
   const [sending, setSending] = useState(false);
   /** The files that go with the message being written. */
   const attached = useStore((state) => state.attached[key]) ?? NOTHING_ATTACHED;
@@ -699,6 +766,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
    * shown; sending answers it instead of sending a message (T3 Code's composer).
    */
   const question = useStore((state) => (thread !== null ? questionOf(state, thread.meta.id) : null));
+  const mayForceStop = useStore((state) => (thread !== null ? canForceStop(state, thread.meta.id) : false));
   const questionDraft = useStore((state) => (thread !== null ? questionDraftOf(state, thread.meta.id) : undefined));
   const progress = question !== null ? progressOf(question.questions, questionDraft) : null;
   const answering = progress !== null;
@@ -715,6 +783,11 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
   }, [project, there]);
+
+  const isThreadBusy = thread?.meta.status === "running" || thread?.meta.status === "waiting_approval";
+  useEffect(() => {
+    setStopRequested(false);
+  }, [key, isThreadBusy]);
 
   useEffect(() => {
     const kept = unsent.get(key) ?? "";
@@ -752,9 +825,12 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   }, [boxText]);
 
   const change = (value: string) => {
+    clearSendId(key);
     setText(value);
-    if (value === "") unsent.delete(key);
-    else unsent.set(key, value);
+    const now = Date.now();
+    if (value === "") deleteUnsent(key);
+    else setUnsent(key, value, now);
+    if (thread !== null) syncThreadDraft(thread.meta.id, value, now);
   };
   /** What is typed (or dictated, or chosen from the `/` menu) into the box: the answer while a question is open, else the message. */
   const changeBox = (value: string) => {
@@ -913,16 +989,17 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     box.current?.focus();
   };
 
-  const clear = () => {
+  const clear = (targetKey = key) => {
     // A new thread now has its own id; what was typed under "new" is done.
-    unsent.delete(key);
-    setText("");
+    cancelDraftSync(targetKey);
+    deleteUnsent(targetKey);
+    if (currentKeyRef.current === targetKey) setText("");
   };
   /** The message went: what was typed and what was attached are done with. */
-  const sentAll = () => {
-    clear();
-    clearAttachments(key);
-    forgetPaste(key);
+  const sentAll = (targetKey = key) => {
+    clear(targetKey);
+    clearAttachments(targetKey);
+    forgetPaste(targetKey);
   };
 
   /** The box has something to put aside: text, or files. */
@@ -964,37 +1041,59 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     box.current?.focus();
   };
 
-  const submit = async (how: "send" | "steer") => {
-    if (!hasText || sending || preparing || !connected) return;
-    if (notThere !== null) return toast("info", notThere);
+  const submit = async (how: "send" | "steer"): Promise<boolean> => {
+    if (!hasText || sending || preparing || !connected) return false;
+    if (notThere !== null) {
+      toast("info", notThere);
+      return false;
+    }
+    const sendingKey = key;
     const message = text.trim();
+    // `/btw <question>` routes to the read-only side question pane without touching the main thread.
+    if (thread !== null && canSideQuestion(getState(), thread)) {
+      const btw = parseBtwCommand(message);
+      if (btw !== null) {
+        setSending(true);
+        const done = await sendSideQuestion(thread.meta.id, btw);
+        setSending(false);
+        if (done) clear(sendingKey);
+        return done;
+      }
+    }
     // Octet's own commands act here; nothing is sent to the AI.
     const own = appCommand(message, thread !== null && clears);
     if (own?.kind === "compact" && thread) {
-      if (busy) return toast("info", WAIT_FOR_AI);
+      if (busy) {
+        toast("info", WAIT_FOR_AI);
+        return false;
+      }
       setSending(true);
       const done = await compactThread(thread.meta.id);
       setSending(false);
-      if (done) clear();
-      return;
+      if (done) clear(sendingKey);
+      return done;
     }
     if (own?.kind === "clear" && thread) {
-      if (busy) return toast("info", WAIT_FOR_AI);
+      if (busy) {
+        toast("info", WAIT_FOR_AI);
+        return false;
+      }
       setSending(true);
       const done = await clearConversation(thread.meta.id);
       setSending(false);
-      if (done) clear();
-      return;
+      if (done) clear(sendingKey);
+      return done;
     }
     if (own?.kind === "remember" && project !== null) {
       if (own.text === "") {
-        return toast("info", "Write what Octet should remember after /remember, for example: /remember we use pnpm");
+        toast("info", "Write what Octet should remember after /remember, for example: /remember we use pnpm");
+        return false;
       }
       setSending(true);
       const done = await rememberFor(project, own.text, there);
       setSending(false);
-      if (done) clear();
-      return;
+      if (done) clear(sendingKey);
+      return done;
     }
     setSending(true);
     // When it does not go, the text and the files stay, to be tried again.
@@ -1003,7 +1102,15 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
         ? await steer(thread.meta.id, { text: message, attachments: attached })
         : await send(message, attached);
     setSending(false);
-    if (sent) sentAll();
+    if (sent) sentAll(sendingKey);
+    return sent;
+  };
+
+  const submitAndNext = async () => {
+    if (reading || answering || !hasText || sending || preparing || !connected) return;
+    const nextId = nextThreadAfterSend(getState(), thread?.meta.id ?? null);
+    const sent = await submit(enterDoes(busy, enterSteers, false));
+    if (sent && nextId !== null) selectThread(nextId);
   };
 
   /** A picture (or file) on the clipboard is attached instead of pasted as text. */
@@ -1028,7 +1135,9 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     void attachData(key, files);
   };
 
+  const ime = useImeGuard();
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (ime.isComposing(event)) return;
     // A key takes the card of a marked name away; Escape does only that while it shows.
     if (card.shown !== null && event.key === "Escape") {
       event.preventDefault();
@@ -1037,15 +1146,22 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
       return;
     }
     card.away();
-    // Ctrl+Shift+S puts the message aside, and brings it back.
-    const command = (event.ctrlKey || event.metaKey) && !event.altKey;
-    if (command && event.shiftKey && (event.code === "KeyS" || event.key.toLowerCase() === "s")) {
+    // Put the message aside, and bring it back (customizable shortcut).
+    if (matchesShortcut(event, "stash_draft")) {
       event.preventDefault();
       // (Not while a question is open: the box holds the answer, not the message.)
       if (!reading && !answering && !event.repeat) toggleAside();
       return;
     }
-    if (menuOpen && !event.nativeEvent.isComposing) {
+    // Send and go to next thread (customizable shortcut, default Mod+Shift+Enter).
+    if (matchesShortcut(event, "send_and_next")) {
+      if (!reading && !answering && hasText && !event.repeat) {
+        event.preventDefault();
+        void submitAndNext();
+        return;
+      }
+    }
+    if (menuOpen) {
       const plain = !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -1067,7 +1183,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
         return;
       }
     }
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    if (event.key !== "Enter" || event.shiftKey) return;
     event.preventDefault();
     // While a question is open Enter does what the send button says: the next question, or the answers sent.
     if (answering && thread !== null) {
@@ -1149,7 +1265,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
               <button
                 type="button"
                 className="chip aside-chip composer-aside"
-                title={keyHints ? `${ASIDE_CHIP_ABOUT} (${ASIDE_KEY})` : ASIDE_CHIP_ABOUT}
+                title={keyHints && shortcutHint("stash_draft") !== "" ? `${ASIDE_CHIP_ABOUT} (${shortcutHint("stash_draft")})` : ASIDE_CHIP_ABOUT}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => (boxHas ? setSwapping(true) : takeBack())}
               >
@@ -1224,6 +1340,8 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                 setFocused(false);
                 card.away();
               }}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={onKey}
               onPaste={onPaste}
               onScroll={followBox}
@@ -1299,7 +1417,17 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                   aside={aside !== null}
                   percent={percent}
                   canVoice={canVoice}
+                  canSendAndNext={
+                    !reading &&
+                    hasText &&
+                    connected &&
+                    !sending &&
+                    !preparing &&
+                    notThere === null &&
+                    nextThreadAfterSend(getState(), thread?.meta.id ?? null) !== null
+                  }
                   onAside={toggleAside}
+                  onSendAndNext={() => void submitAndNext()}
                 />
               )}
               {parts.mic && takesTyping && (
@@ -1329,13 +1457,26 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                   sending={answerSending}
                 />
               )}
+              {parts.stop && thread && stopRequested && mayForceStop && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger composer-force-stop"
+                  title="Force stop immediately without waiting"
+                  onClick={() => forceStopThread(thread.meta.id)}
+                >
+                  Force stop
+                </button>
+              )}
               {parts.stop && thread && (
                 <button
                   type="button"
                   className="round round-stop"
                   title={STOP_TITLE}
                   aria-label={STOP_LABEL}
-                  onClick={() => interrupt(thread.meta.id)}
+                  onClick={() => {
+                    setStopRequested(true);
+                    interrupt(thread.meta.id);
+                  }}
                 >
                   <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                     <rect x="2" y="2" width="8" height="8" rx="1.5" />

@@ -40,6 +40,37 @@ impl Drop for Scratch {
     }
 }
 
+/// Keeps an ACP probe's connection from being cut off if the caller's time
+/// runs out before `end` runs: on drop it closes the program's input and
+/// gives it [`crate::process::given_up_grace`] in a background task.
+struct GentleConnection(Option<super::Connection>);
+
+impl GentleConnection {
+    fn get_mut(&mut self) -> &mut super::Connection {
+        self.0.as_mut().expect("connection still open")
+    }
+
+    async fn end(mut self, session: Option<&str>) {
+        if let Some(connection) = self.0.take() {
+            connection.end(session).await;
+        }
+    }
+}
+
+impl Drop for GentleConnection {
+    fn drop(&mut self) {
+        let Some(super::Connection { mut child, rpc, temp, .. }) = self.0.take() else { return };
+        let pid = child.id();
+        drop(rpc);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                crate::process::end_gently(pid, &mut child, crate::process::given_up_grace()).await;
+                drop(temp);
+            });
+        }
+    }
+}
+
 /// Open a session in an empty folder, with no tools, and give back what the
 /// program said about itself and about the session (`None`: not signed in).
 async fn probe(spec: &ProviderSpec, profile_dir: Option<&Path>) -> Result<(Value, Option<Value>)> {
@@ -47,9 +78,10 @@ async fn probe(spec: &ProviderSpec, profile_dir: Option<&Path>) -> Result<(Value
     // The program is started next to the folder, not in it: a folder a
     // program is running in cannot be removed on Windows, even when the
     // program is being stopped at that very moment.
-    let mut connection = connect(spec, profile_dir, &std::env::temp_dir(), None).await?;
-    let opened = open_session(spec, &mut connection, &scratch.0, json!([]), None, None).await;
-    let about = connection.about.clone();
+    let mut connection =
+        GentleConnection(Some(connect(spec, profile_dir, &std::env::temp_dir(), None).await?));
+    let opened = open_session(spec, connection.get_mut(), &scratch.0, json!([]), None, None).await;
+    let about = connection.get_mut().about.clone();
     match opened {
         Ok(Opened::Session { id, answer }) => {
             connection.end(Some(&id)).await;
@@ -86,7 +118,7 @@ async fn help(spec: &ProviderSpec) -> Result<Option<Help>> {
     type Seen = HashMap<PathBuf, (Option<SystemTime>, Help)>;
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
-    let program = crate::process::find_program(spec)?;
+    let program = crate::process::find_acp(spec)?;
     let file = program.prefix_args.first().map(PathBuf::from).unwrap_or_else(|| program.exe.clone());
     let changed = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
     let known = SEEN.lock().unwrap().get_or_insert_with(HashMap::new).get(&file).cloned();
@@ -94,20 +126,49 @@ async fn help(spec: &ProviderSpec) -> Result<Option<Help>> {
         return Ok(Some(help));
     }
     let mut cmd = program.command();
-    cmd.args(spec.acp_args).arg("--help").stdin(std::process::Stdio::null());
+    cmd.current_dir(std::env::temp_dir())
+        .args(spec.acp_args)
+        .arg("--help")
+        .stdin(std::process::Stdio::null());
     crate::process::provider_env(&mut cmd, spec);
-    let help = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let acp = output.status.success() && names_the_protocol(&said);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut run = match cmd.spawn() {
+        Ok(child) => crate::process::ShortRun::new(child),
+        Err(_) => return Ok(None),
+    };
+    let (Some(mut stdout), Some(mut stderr)) = (run.child().stdout.take(), run.child().stderr.take()) else {
+        run.end().await;
+        return Ok(None);
+    };
+    let asked = async {
+        use tokio::io::AsyncReadExt;
+        let read_out = async {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes).await;
+            bytes
+        };
+        let read_err = async {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes).await;
+            bytes
+        };
+        let (out, err, status) = tokio::join!(read_out, read_err, run.child().wait());
+        status.map(|status| (status, out, err))
+    };
+    let help = match tokio::time::timeout(Duration::from_secs(15), asked).await {
+        Ok(Ok((status, out, err))) => {
+            run.end().await;
+            let said = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+            let acp = status.success() && names_the_protocol(&said);
             let flags = if acp { flags_listed(spec, &said) } else { Vec::new() };
             Help { acp, flags }
         }
-        _ => return Ok(None),
+        Ok(Err(_)) => {
+            run.end().await;
+            return Ok(None);
+        }
+        Err(_) => return Ok(None),
     };
     SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(file, (changed, help.clone()));
     Ok(Some(help))

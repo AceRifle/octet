@@ -333,6 +333,9 @@ pub struct HubGate {
 /// ([`Session::alerts`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Alert {
+    /// Optional unique id for deduplication across reconnects or duplicate lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The machine's device id.
     pub machine: String,
     /// What the machine is called in the Connect.
@@ -516,6 +519,7 @@ enum Command {
     },
     /// For a machine: pass this alert of its engine to the hub.
     Alert {
+        id: Option<String>,
         thread: Option<String>,
         title: String,
         text: String,
@@ -601,7 +605,13 @@ impl Session {
     /// connection that is up. While none is it is dropped (the hub keeps no
     /// alert either: the thread itself shows what happened).
     pub fn alert(&self, thread: Option<String>, title: String, text: String) {
-        let _ = self.commands.send(Command::Alert { thread, title, text });
+        self.alert_with_id(None, thread, title, text);
+    }
+
+    /// Same as [`Self::alert`], attaching an optional unique `id` for
+    /// deduplication on receiving devices.
+    pub fn alert_with_id(&self, id: Option<String>, thread: Option<String>, title: String, text: String) {
+        let _ = self.commands.send(Command::Alert { id, thread, title, text });
     }
 
     /// For a device that may do everything: the devices that wait to be let
@@ -1442,9 +1452,9 @@ impl Live<'_> {
                     self.routes.remove(&channel);
                 }
             }
-            Command::Alert { thread, title, text } => {
+            Command::Alert { id, thread, title, text } => {
                 if self.machine {
-                    self.out.send(&Up::Alert { thread, title, text });
+                    self.out.send(&Up::Alert { id, thread, title, text });
                 }
             }
             Command::End => {}
@@ -1470,9 +1480,9 @@ impl Live<'_> {
             Down::Gate { approval, public } => {
                 self.gate.send_replace(Some(HubGate { approval, public }));
             }
-            Down::Alert { machine, name, thread, title, text } => {
+            Down::Alert { id, machine, name, thread, title, text } => {
                 if let Some(alerts) = &self.alerts {
-                    let _ = alerts.send(Alert { machine, name, thread, title, text });
+                    let _ = alerts.send(Alert { id, machine, name, thread, title, text });
                 }
             }
             Down::Opened { channel, welcome } => {

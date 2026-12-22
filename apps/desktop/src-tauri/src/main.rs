@@ -106,6 +106,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::request,
             commands::capabilities,
+            commands::port_forward_start,
+            commands::port_forward_stop,
             commands::connect_info,
             commands::connect_join,
             commands::connect_leave,
@@ -124,6 +126,7 @@ fn main() {
             commands::ready,
             commands::window_buttons,
             commands::pick_folder,
+            commands::classify_paths,
             commands::sign_in,
             commands::open_external,
             commands::open_folder,

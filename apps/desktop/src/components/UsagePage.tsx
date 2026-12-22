@@ -28,8 +28,9 @@ import { loadUsageEverywhere, standInName, useStore, type UsageEverywhere } from
 import type { ProviderCatalog } from "../lib/types";
 import { LimitMeters } from "./Limits";
 import { ProviderIcon } from "./ProviderIcon";
-import { askable, bodyWords, cardPrograms } from "../lib/usagecard";
-import { CheckNow, SignedOutNotice, UsageAge, useUsageCheck } from "./UsageCard";
+import { askable, bodyWords, cardPrograms, checkFailed } from "../lib/usagecard";
+import { weekResetTimeline } from "../lib/usagepace";
+import { CheckFailedNotice, CheckNow, SignedOutNotice, UsageAge, UsagePaceLines, useUsageCheck } from "./UsageCard";
 import { Spinner } from "./ui";
 import { SubHead } from "./SettingRow";
 import { SectionTitle } from "./SettingsSearch";
@@ -405,9 +406,13 @@ function LimitsNow() {
                         </div>
                       )}
                       <SignedOutNotice account={account} />
+                      <CheckFailedNotice account={account} program={program.name} />
                       {body === "limits" ? (
-                        <LimitMeters account={account} />
-                      ) : account.signed_out !== true ? (
+                        <>
+                          <LimitMeters account={account} />
+                          <UsagePaceLines account={account} />
+                        </>
+                      ) : account.signed_out !== true && !checkFailed(account) ? (
                         <p className="usage-none">{bodyWords(account, body)}</p>
                       ) : null}
                     </div>
@@ -419,6 +424,48 @@ function LimitsNow() {
         })}
       </div>
     </>
+  );
+}
+
+/** Compact 7-day timeline of upcoming rate-limit resets across active accounts. */
+function ResetTimeline() {
+  const accounts = useStore((state) => state.accounts);
+  const catalog = useStore((state) => state.catalog);
+  const days = weekResetTimeline(accounts);
+  if (!days.some((day) => day.events.length > 0)) return null;
+  return (
+    <div className="usage-resets-section">
+      <SubHead text={USAGE.resetsThisWeek} className="settings-sub" />
+      <div className="card usage-reset-timeline" aria-label="Upcoming rate-limit resets this week">
+        {days.map((day) => (
+          <div key={day.dayKey} className={`usage-reset-day${day.events.length === 0 ? " usage-reset-day-empty" : ""}`}>
+            <span className="usage-reset-day-label">{day.label}</span>
+            <div className="usage-reset-events">
+              {day.events.length === 0 ? (
+                <span className="usage-reset-none">—</span>
+              ) : (
+                day.events.map((event) => (
+                  <span
+                    key={`${event.accountId}-${event.windowName}-${event.resetsAt}`}
+                    className="usage-reset-chip"
+                    title={`${event.accountLabel} · ${event.windowName} resets at ${event.timeLabel}`}
+                  >
+                    <ProviderIcon
+                      provider={event.provider}
+                      name={providerName(catalog, event.provider)}
+                      size={12}
+                    />
+                    <span className="usage-reset-time">{event.timeLabel}</span>
+                    <span className="usage-reset-who">{event.accountLabel}</span>
+                    <span className="usage-reset-window">{event.windowName}</span>
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -464,6 +511,7 @@ export function UsagePage() {
       <SectionTitle tab="usage" />
       <p className="settings-lead">Remaining limits right now, and your token and spend activity over time.</p>
       <LimitsNow />
+      <ResetTimeline />
 
       <div className="usage-period">
         <SubHead text={USAGE.used} />

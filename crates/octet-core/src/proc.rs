@@ -115,6 +115,19 @@ pub fn binary_name() -> &'static str {
     }
 }
 
+/// Whether `name` matches Octet's own binary name (`octet.exe` on Windows,
+/// matched ASCII case-insensitively; `octet` on Unix, matched exactly).
+fn is_same_binary_name(name: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        name.to_str().is_some_and(|text| text.eq_ignore_ascii_case(binary_name()))
+    }
+    #[cfg(not(windows))]
+    {
+        name == binary_name()
+    }
+}
+
 /// The program to start for new background processes: the installed version
 /// that is marked current, or this very program when Octet was not installed
 /// through its installer (for example when run from a build folder).
@@ -132,7 +145,7 @@ pub fn current_binary(paths: &Paths) -> PathBuf {
     }
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(binary_name()));
     // The desktop app is a different program: it uses the `octet` beside it.
-    if me.file_name().is_some_and(|name| name != binary_name()) {
+    if me.file_name().is_some_and(|name| !is_same_binary_name(name)) {
         let beside = me.with_file_name(binary_name());
         if beside.is_file() {
             return beside;
@@ -357,24 +370,33 @@ pub fn own_group(command: &mut Command) {
     }
 }
 
+/// Immediately kill a process and its entire process tree by PID.
+/// Only used for explicit force-stop escape hatches when a runner or child
+/// fails to respond to a stop request.
+pub fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut kill = Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(CREATE_NO_WINDOW);
+        let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let mut group = Command::new("kill");
+        group.args(["-KILL", "--", &format!("-{pid}")]);
+        let _ = group.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut single = Command::new("kill");
+        single.args(["-KILL", "--", &pid.to_string()]);
+        let _ = single.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
 /// Stop a program started with [`own_group`], and everything it started,
 /// then collect it. Waits for nothing else.
 pub fn stop_tree(child: &mut std::process::Child) {
     let pid = child.id();
-    #[cfg(windows)]
-    let mut kill = {
-        use std::os::windows::process::CommandExt;
-        let mut kill = Command::new("taskkill");
-        kill.args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(CREATE_NO_WINDOW);
-        kill
-    };
-    #[cfg(not(windows))]
-    let mut kill = {
-        let mut kill = Command::new("kill");
-        kill.args(["-KILL", "--", &format!("-{pid}")]);
-        kill
-    };
-    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    kill_tree(pid);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -444,6 +466,16 @@ mod tests {
         assert!(is_alive(4));
         // The id 0 is the idle process's, which is no process to open.
         assert!(!is_alive(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn binary_name_comparison_is_case_insensitive_on_windows() {
+        use std::ffi::OsStr;
+        assert!(is_same_binary_name(OsStr::new("octet.exe")));
+        assert!(is_same_binary_name(OsStr::new("Octet.exe")));
+        assert!(is_same_binary_name(OsStr::new("OCTET.EXE")));
+        assert!(!is_same_binary_name(OsStr::new("octet-desktop.exe")));
     }
 
     /// A process that has ended counts as gone, also while the one that

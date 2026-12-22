@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { isImeEvent } from "../lib/ime";
+
 // ───────────────────────── icons ─────────────────────────
 
 const PATHS = {
@@ -53,6 +55,8 @@ const PATHS = {
   book: "M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
   pin: "M12 16v5M9 4h6l-1 6 3 3v3H7v-3l3-3z",
+  bell: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0",
+  bellOff: "M13.73 21a2 2 0 0 1-3.46 0M18.63 13A17.9 17.9 0 0 1 18 8M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14M18 8a6 6 0 0 0-9.33-5M2 2l20 20",
   chart: "M5 20v-8M12 20V5M19 20v-5",
   bring: "M4 5h9M4 19h9M4 5v14M20 12H9M13 8l-4 4 4 4",
   clip: "m20.5 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9",
@@ -362,7 +366,7 @@ export function Popover({
       if (!panel.current?.contains(target) && !anchor.current?.contains(target)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || OPEN_POPOVERS[OPEN_POPOVERS.length - 1] !== me) return;
+      if (isImeEvent(event) || event.key !== "Escape" || OPEN_POPOVERS[OPEN_POPOVERS.length - 1] !== me) return;
       event.stopPropagation();
       setOpen(false);
       // The keyboard goes back to the button that opened it.
@@ -481,6 +485,7 @@ export function Dialog({
     const stops = () =>
       [...(box.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])].filter((element) => element.offsetParent !== null);
     const onKey = (event: KeyboardEvent) => {
+      if (isImeEvent(event)) return;
       // A dialog opened over this one has the keyboard.
       if (own !== null && OPEN_DIALOGS[OPEN_DIALOGS.length - 1] !== own) return;
       if (event.key === "Escape") {

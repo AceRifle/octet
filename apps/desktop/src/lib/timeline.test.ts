@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { duration, keepsItsPlace, opensByItself, timeline, workLine, workSteps, workSummary, type Entry } from "./timeline";
+import {
+  duration,
+  keepsItsPlace,
+  opensByItself,
+  stabilizeTimeline,
+  timeline,
+  workLine,
+  workSteps,
+  workSummary,
+  type Entry,
+} from "./timeline";
 import { applyEvents, EMPTY, type Transcript } from "./transcript";
 import type { EventKind, OctetEvent } from "./types";
 
@@ -395,5 +405,56 @@ describe("workSummary and startedAt", () => {
     const [untimedGroup] = work(timeline(withoutTime.items, withoutTime.times, IDLE));
     expect(untimedGroup!.took).toBeNull();
     expect(workSummary(untimedGroup!)).toBe("Thought");
+  });
+});
+
+describe("long threads and memoization stability", () => {
+  it("computes timeline across 500 turns accurately and quickly", () => {
+    const events: [number, EventKind][] = [];
+    for (let i = 0; i < 500; i++) {
+      const base = i * 10;
+      events.push(
+        [base, { type: "user_message", text: `turn ${i}` }],
+        [base, { type: "turn_started", target: OPUS }],
+        [base + 1, { type: "tool_call", id: `c${i}`, name: "Bash", input: { command: `echo ${i}` } }],
+        [base + 2, { type: "tool_result", id: `c${i}`, output: `out ${i}`, is_error: false }],
+        [base + 3, { type: "assistant_message", text: `done ${i}` }],
+        [base + 5, { type: "turn_completed", stop: "completed" }],
+      );
+    }
+    const transcript = applyEvents(EMPTY, at(...events));
+    const t0 = performance.now();
+    const entries = timeline(transcript.items, transcript.times, IDLE);
+    const elapsed = performance.now() - t0;
+    const groups = work(entries);
+    expect(groups).toHaveLength(500);
+    expect(groups[0]!.took).toBe(5_000);
+    expect(groups[499]!.took).toBe(5_000);
+    expect(groups[499]!.startedAt).toBe(new Date(Date.UTC(2026, 0, 1) + 499 * 10 * 1000).toISOString());
+    expect(elapsed).toBeLessThan(200);
+  });
+
+  it("stabilizeTimeline preserves exact === identity of earlier finished work entries when new items arrive", () => {
+    const turn1 = oneTurn();
+    const before = timeline(turn1.items, turn1.times, IDLE);
+    const turn2 = applyEvents(turn1, [
+      { seq: 10, ts: "2026-01-01T00:05:00Z", kind: { type: "user_message", text: "second" } },
+      { seq: 11, ts: "2026-01-01T00:05:00Z", kind: { type: "turn_started", target: OPUS } },
+      { seq: 12, ts: "2026-01-01T00:05:01Z", kind: { type: "tool_call", id: "c9", name: "Bash", input: { command: "ls" } } },
+    ]);
+    const rawAfter = timeline(turn2.items, turn2.times, { busy: true, pending: [] });
+    const after = stabilizeTimeline(before, rawAfter);
+    const prevWork0 = work(before)[0]!;
+    const nextWork0 = work(after)[0]!;
+    expect(nextWork0).toBe(prevWork0);
+
+    // When a live work entry receives another tool call, its reference updates while turn 1 stays identical.
+    const turn2More = applyEvents(turn2, [
+      { seq: 13, ts: "2026-01-01T00:05:02Z", kind: { type: "tool_result", id: "c9", output: "ok", is_error: false } },
+      { seq: 14, ts: "2026-01-01T00:05:03Z", kind: { type: "tool_call", id: "c10", name: "Read", input: { file_path: "b.ts" } } },
+    ]);
+    const afterMore = stabilizeTimeline(after, timeline(turn2More.items, turn2More.times, { busy: true, pending: [] }));
+    expect(work(afterMore)[0]).toBe(prevWork0);
+    expect(work(afterMore)[1]).not.toBe(work(after)[1]);
   });
 });

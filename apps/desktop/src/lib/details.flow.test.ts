@@ -335,4 +335,41 @@ describe("sub-agents in the details card", () => {
     expect(activeOnlyHtml).not.toContain("details-sub-toggle");
     expect(activeOnlyHtml).not.toContain(details.FINISHED_SUB_AGENTS);
   });
+
+  it("includes the AI's own task list row when a TodoWrite tool call is in the transcript", async () => {
+    const { store, details } = await open();
+    const { applyEvents, EMPTY } = await import("./transcript");
+    const transcript = applyEvents(EMPTY, [
+      {
+        seq: 1,
+        ts: "2026-12-15T10:00:00Z",
+        kind: {
+          type: "tool_call",
+          id: "tc-1",
+          name: "TodoWrite",
+          input: {
+            todos: [
+              { content: "Inspect code", status: "completed" },
+              { content: "Write tests", status: "in_progress" },
+              { content: "Run build", status: "pending" },
+            ],
+          },
+        },
+      },
+    ]);
+    const state = {
+      ...store.getState(),
+      transcripts: { ...store.getState().transcripts, t1: transcript },
+    };
+    const rows = details.detailRows(state, "t1");
+    expect(rowOf(rows, "tasks")).toEqual({
+      kind: "tasks",
+      done: 1,
+      items: [
+        { label: "Inspect code", status: "completed" },
+        { label: "Write tests", status: "in_progress" },
+        { label: "Run build", status: "pending" },
+      ],
+    });
+  });
 });

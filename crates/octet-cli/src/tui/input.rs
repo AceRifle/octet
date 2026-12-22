@@ -169,7 +169,12 @@ impl Input {
 
     /// The word the cursor is at the end of, with its start position.
     pub fn word_before_cursor(&self) -> (usize, &str) {
-        let start = self.text[..self.cursor].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+        let start = self.text[..self.cursor]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
         (start, &self.text[start..self.cursor])
     }
 
@@ -197,7 +202,12 @@ impl Input {
 
     fn word_start(&self) -> usize {
         let before = self.text[..self.cursor].trim_end();
-        before.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0)
+        before
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0)
     }
 
     /// Lay the text out for a box `width` columns wide, breaking long lines
@@ -316,5 +326,25 @@ mod tests {
         assert_eq!(word, "@src/ma");
         input.replace_before_cursor(start, "@src/main.rs ");
         assert_eq!(input.text(), "look at @src/main.rs ");
+    }
+
+    #[test]
+    fn word_boundaries_handle_multibyte_whitespace() {
+        // Japanese ideographic space (3 UTF-8 bytes) and NBSP (2 UTF-8 bytes).
+        let mut ideographic = typed("こんにちは\u{3000}世界");
+        let (start, word) = ideographic.word_before_cursor();
+        assert_eq!(word, "世界");
+        assert_eq!(start, "こんにちは\u{3000}".len());
+        assert_eq!(ideographic.word_start(), start);
+        ideographic.delete_word();
+        assert_eq!(ideographic.text(), "こんにちは\u{3000}");
+
+        let mut nbsp = typed("hello\u{00A0}world");
+        let (start, word) = nbsp.word_before_cursor();
+        assert_eq!(word, "world");
+        assert_eq!(start, "hello\u{00A0}".len());
+        assert_eq!(nbsp.word_start(), start);
+        nbsp.delete_word();
+        assert_eq!(nbsp.text(), "hello\u{00A0}");
     }
 }

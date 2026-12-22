@@ -4,11 +4,13 @@
 // THIRD-PARTY-NOTICES.md).
 
 import { destinations } from "./adopt";
+import { ALERT_CONTROLS } from "./alertcontrols";
 import { copyText } from "./clipboard";
 import type { Answer, Check, Question } from "./confirm";
 import { offeredFor, readsCopy } from "./machines";
 import type { MenuEntry } from "./menu";
 import { PROJECT_PAGES } from "./projectpages";
+import { canMoveThread, PROJECT_RELOCATE } from "./projectrelocate";
 import { isNarrow } from "./narrow";
 import { atTheComputer } from "./phone";
 import {
@@ -27,8 +29,10 @@ import {
   openFolder,
   openHit,
   openLink,
+  openMoveThread,
   openProject,
   pinThread,
+  setThreadMuted,
   saveConversation,
   selectThread,
   standInName,
@@ -86,6 +90,8 @@ export function threadFactsOf(from: State, thread: string): ThreadFacts | null {
     archived: meta.archived,
     topLevel: meta.parent === null,
     pinned: meta.pinned === true,
+    muted: meta.muted === true,
+    alertControls: hasCap(ALERT_CONTROLS),
     busy: meta.status === "running" || meta.status === "waiting_approval",
     change: offered.change,
     copyRead,
@@ -101,6 +107,7 @@ export function threadFactsOf(from: State, thread: string): ThreadFacts | null {
     deletes: hasCap(THREAD_DELETE),
     // (The Projects page is at the computer, in a wide window: not offered elsewhere.)
     projectPages: hasCap(PROJECT_PAGES) && atTheComputer() && !isNarrow(),
+    canMove: offered.change && canMoveThread(found.snapshot, hasCap(PROJECT_RELOCATE)),
   };
 }
 
@@ -207,6 +214,9 @@ export function runThreadAction(from: State, thread: string, action: ThreadActio
     case "pin":
       void pinThread(thread, meta.pinned !== true);
       return;
+    case "mute":
+      void setThreadMuted(thread, meta.muted !== true);
+      return;
     case "unread":
       void markNotLookedAt(thread);
       return;
@@ -234,6 +244,9 @@ export function runThreadAction(from: State, thread: string, action: ThreadActio
     }
     case "fork":
       void forkThread(thread, null);
+      return;
+    case "move-project":
+      openMoveThread(thread);
       return;
     case "save":
       void saveConversation(thread);

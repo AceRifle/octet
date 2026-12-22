@@ -10,6 +10,7 @@ import { NO_PROJECT, OPEN_OWN_FOLDER } from "./noproject";
 import { atTheComputer } from "./phone";
 import { asksQuestion, hereName, isUnread, machineOf, say, standInOf, threadGitOf, waitingShown, type State } from "./store";
 import { cardState, keptValue, readKept, writeKept, type CardState } from "./threadlist";
+import { extractTasks, type AiTask } from "./tasks";
 import { threadNotes } from "./transcript";
 import type { PullRequestInfo, ThreadSnapshot } from "./types";
 
@@ -30,6 +31,8 @@ export type DetailRow =
   | { kind: "pull_request"; pr: PullRequestInfo }
   /** What it changed: the number of files and lines, once known. */
   | { kind: "changes"; files: number | null; added: number; removed: number }
+  /** The AI's own task list (Claude's TodoWrite, Codex's update_plan, etc.). */
+  | { kind: "tasks"; items: readonly AiTask[]; done: number }
   /** The threads it started. */
   | { kind: "sub_agents"; working: number; threads: readonly SubAgent[] }
   /** The standing facts about how it runs here (`note` events). */
@@ -111,6 +114,14 @@ export function detailRows(state: State, thread: string, changes: ChangesKnown =
   if (!copyRead) rows.push({ kind: "changes", ...changes });
 
   rows.push({ kind: "line" });
+  const tasks = extractTasks(state.transcripts[thread]?.items ?? []);
+  if (tasks.length > 0) {
+    rows.push({
+      kind: "tasks",
+      items: tasks,
+      done: tasks.filter((task) => task.status === "completed").length,
+    });
+  }
   const children = Object.values(state.threads)
     .filter((child) => child.meta.parent === thread)
     .sort((a, b) => a.meta.created_at.localeCompare(b.meta.created_at));

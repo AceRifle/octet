@@ -7,7 +7,7 @@
 //! message from a window gets (`/name` written out, its own copy of the
 //! project, checkpoints) applies here too.
 
-use chrono::{Datelike, Local, LocalResult, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, LocalResult, NaiveDateTime, TimeZone, Timelike};
 use octet_backend::provider::is_known;
 use octet_core::proto::{Automation, Schedule};
 
@@ -46,7 +46,8 @@ impl Automations {
             if !automation.enabled {
                 automation.next_run = None;
             } else if automation.next_run.is_none() {
-                automation.next_run = next_after(&automation.schedule, now, &Local, unit_secs);
+                automation.next_run =
+                    next_after(&automation.schedule, now, automation.last_run, &Local, unit_secs);
             }
         }
         Self { list, next_check: Instant::now(), starting: HashSet::new(), unit_secs }
@@ -67,35 +68,54 @@ impl Automations {
     }
 }
 
-/// The first moment after `from` at which the schedule says to run.
+/// The first moment after `from` (and never at or before `last_run`) at which
+/// the schedule says to run.
 ///
-/// `Every` counts its minutes from `from`. `Daily` is the next time the
-/// clock in `zone` shows `hour:minute` on one of its days; a time the clock
-/// skips that day (when the clocks go forward) becomes the next minute that
-/// exists, and a time the clock shows twice is taken the first time.
+/// `Every` counts its minutes from `max(from, last_run)`. `Daily` is the next
+/// time the clock in `zone` shows `hour:minute` on one of its days; a time the
+/// clock skips that day (when the clocks go forward) becomes the next minute
+/// that exists, a time the clock shows twice is taken the first time, and a
+/// local `(date, hour, minute)` slot that `last_run` already fired on is
+/// skipped so DST fall-back or backward clock steps never double-fire. `Once`
+/// returns `Some(at)` only when `at > floor`.
 pub(super) fn next_after<Tz: TimeZone>(
     schedule: &Schedule,
     from: DateTime<Utc>,
+    last_run: Option<DateTime<Utc>>,
     zone: &Tz,
     unit_secs: i64,
 ) -> Option<DateTime<Utc>> {
+    let floor = match last_run {
+        Some(last) if last > from => last,
+        _ => from,
+    };
     match schedule {
         Schedule::Every { minutes } => {
-            from.checked_add_signed(chrono::Duration::seconds(i64::from(*minutes) * unit_secs))
+            floor.checked_add_signed(chrono::Duration::seconds(i64::from(*minutes) * unit_secs))
         }
         Schedule::Daily { hour, minute, days } => {
-            let today = from.with_timezone(zone).date_naive();
+            let today = floor.with_timezone(zone).date_naive();
+            let last_local = last_run.map(|last| last.with_timezone(zone));
             (0..=14).find_map(|ahead| {
                 let date = today.checked_add_days(chrono::Days::new(ahead))?;
                 let weekday = date.weekday().number_from_monday() as u8;
                 if !days.is_empty() && !days.contains(&weekday) {
                     return None;
                 }
+                if let Some(ref last) = last_local {
+                    if last.date_naive() == date
+                        && last.hour() == u32::from(*hour)
+                        && last.minute() == u32::from(*minute)
+                    {
+                        return None;
+                    }
+                }
                 let wanted = date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)?;
                 let at = on_the_clock(zone, wanted)?.with_timezone(&Utc);
-                (at > from).then_some(at)
+                (at > floor).then_some(at)
             })
         }
+        Schedule::Once { at } => (*at > floor).then_some(*at),
     }
 }
 
@@ -130,6 +150,26 @@ fn check_schedule(schedule: &mut Schedule) -> Result<()> {
             days.sort_unstable();
             days.dedup();
         }
+        Schedule::Once { .. } => {}
+    }
+    Ok(())
+}
+
+/// Refuse saving an enabled `Once` schedule in the past or present when it is
+/// being created, re-enabled, or rescheduled.
+fn check_once_future(before: Option<&Automation>, saved: &Automation, now: DateTime<Utc>) -> Result<()> {
+    let Schedule::Once { at } = saved.schedule else {
+        return Ok(());
+    };
+    if !saved.enabled {
+        return Ok(());
+    }
+    let newly_scheduled = match before {
+        None => true,
+        Some(prev) => !prev.enabled || prev.schedule != saved.schedule,
+    };
+    if newly_scheduled && at <= now {
+        bail!("Choose a date and time in the future.");
     }
     Ok(())
 }
@@ -137,7 +177,8 @@ fn check_schedule(schedule: &mut Schedule) -> Result<()> {
 /// When an automation that was just saved runs next. Nothing while it is
 /// switched off. One whose schedule is as it was keeps its time. A new one,
 /// one that is switched on again and one whose schedule was changed count
-/// from now: saving a change never starts a run there and then.
+/// from now (never earlier than `last_run`): saving a change never starts a
+/// run there and then.
 fn next_on_put<Tz: TimeZone>(
     before: Option<&Automation>,
     saved: &Automation,
@@ -152,8 +193,78 @@ fn next_on_put<Tz: TimeZone>(
         Some(before) if before.enabled && before.schedule == saved.schedule && before.next_run.is_some() => {
             before.next_run
         }
-        _ => next_after(&saved.schedule, now, zone, unit_secs),
+        _ => next_after(&saved.schedule, now, saved.last_run, zone, unit_secs),
     }
+}
+
+/// Advance any due automations at `at`, clamp `Every` schedules if the clock
+/// stepped backward while waiting, persist via `persist`, and return the due
+/// automations along with whether the list changed. If persisting fails, the
+/// list is reverted and no automations are launched.
+fn advance_due<Tz: TimeZone, F>(
+    list: &mut Vec<Automation>,
+    at: DateTime<Utc>,
+    zone: &Tz,
+    unit_secs: i64,
+    persist: F,
+) -> Result<(Vec<Automation>, bool)>
+where
+    F: FnOnce(&[Automation]) -> Result<()>,
+{
+    let previous = list.clone();
+    let mut changed = false;
+    let mut due = Vec::new();
+    for automation in list.iter_mut() {
+        if !automation.enabled {
+            continue;
+        }
+        // If the system clock stepped backward while an `Every` automation was
+        // waiting, pull `next_run` back to `(at + interval).max(last_run + interval)`
+        // so it recovers instead of stalling for hours, while never firing
+        // earlier than `last_run + interval`.
+        if let Schedule::Every { minutes } = automation.schedule {
+            if let Some(next) = automation.next_run {
+                let interval = chrono::Duration::seconds(i64::from(minutes) * unit_secs);
+                if let Some(ideal_max) = at.checked_add_signed(interval) {
+                    let min_next = automation.last_run.and_then(|last| last.checked_add_signed(interval));
+                    let clamped = match min_next {
+                        Some(min_n) if min_n > ideal_max => min_n,
+                        _ => ideal_max,
+                    };
+                    if next > clamped {
+                        automation.next_run = Some(clamped);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if automation.next_run.is_some_and(|next| next <= at) {
+            // However many times were missed (the engine was not running, the
+            // computer slept), it runs once, and the next time is counted from
+            // now (or disabled for `Once`).
+            automation.last_run = Some(at);
+            match automation.schedule {
+                Schedule::Once { .. } => {
+                    automation.enabled = false;
+                    automation.next_run = None;
+                }
+                _ => {
+                    automation.next_run =
+                        next_after(&automation.schedule, at, automation.last_run, zone, unit_secs);
+                }
+            }
+            changed = true;
+            due.push(automation.clone());
+        }
+    }
+    if !changed {
+        return Ok((Vec::new(), false));
+    }
+    if let Err(err) = persist(list) {
+        *list = previous;
+        return Err(err);
+    }
+    Ok((due, true))
 }
 
 /// `<name> · 16 Nov 09:00`: what a run's thread is called.
@@ -191,6 +302,31 @@ impl Engine {
                 automation.last_thread = None;
                 changed = true;
             }
+            if automation.thread_id.as_deref() == Some(thread) {
+                automation.thread_id = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.automations_changed();
+        }
+    }
+
+    pub(super) fn has_automations_for_project(&self, project_key: &str) -> bool {
+        self.automations
+            .list
+            .iter()
+            .any(|automation| super::project_pages::key(&automation.project_dir) == project_key)
+    }
+
+    /// A project's folder moved on disk: update every automation pointing at it.
+    pub(super) fn automations_project_relocated(&mut self, from_key: &str, to: &Path) {
+        let mut changed = false;
+        for automation in &mut self.automations.list {
+            if super::project_pages::key(&automation.project_dir) == from_key {
+                automation.project_dir = to.to_path_buf();
+                changed = true;
+            }
         }
         if changed {
             self.automations_changed();
@@ -225,6 +361,11 @@ impl Engine {
         if let Some(alias) = &automation.profile {
             automation.profile = Some(self.profile(alias)?.alias.clone());
         }
+        automation.effort = automation
+            .effort
+            .take()
+            .map(|effort| effort.trim().to_string())
+            .filter(|effort| !effort.is_empty());
 
         automation.id = automation.id.trim().to_string();
         if automation.id.is_empty() {
@@ -235,8 +376,16 @@ impl Engine {
         let before = place.map(|index| self.automations.list[index].clone());
         automation.last_run = before.as_ref().and_then(|before| before.last_run);
         automation.last_thread = before.as_ref().and_then(|before| before.last_thread.clone());
+        automation.last_error = before.as_ref().and_then(|before| before.last_error.clone());
+        automation.thread_id = if automation.reuse_thread {
+            before.as_ref().filter(|b| b.reuse_thread).and_then(|b| b.thread_id.clone())
+        } else {
+            None
+        };
+        let now = Utc::now();
+        check_once_future(before.as_ref(), &automation, now)?;
         automation.next_run =
-            next_on_put(before.as_ref(), &automation, Utc::now(), &Local, self.automations.unit_secs);
+            next_on_put(before.as_ref(), &automation, now, &Local, self.automations.unit_secs);
         match place {
             Some(index) => self.automations.list[index] = automation,
             None => self.automations.list.push(automation),
@@ -272,21 +421,48 @@ impl Engine {
         self.automations.next_check = now + self.automations.check_every();
         let at = Utc::now();
         let unit_secs = self.automations.unit_secs;
-        let mut due = Vec::new();
-        for automation in &mut self.automations.list {
-            if automation.enabled && automation.next_run.is_some_and(|next| next <= at) {
-                // However many times were missed (the engine was not
-                // running, the computer slept), it runs once, and the next
-                // time is counted from now.
-                automation.next_run = next_after(&automation.schedule, at, &Local, unit_secs);
-                due.push(automation.clone());
+        let store = &self.store;
+        let (due, changed) = match advance_due(&mut self.automations.list, at, &Local, unit_secs, |list| {
+            store.set_setting(SETTING, &list)
+        }) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!("[{at}] could not save the automations; skipping due runs: {err:#}");
+                return;
             }
+        };
+        if changed {
+            self.broadcast(&Notification::Automations(self.automations.list.clone()));
         }
         if due.is_empty() {
             return;
         }
-        self.automations_changed();
         for automation in due {
+            if automation.reuse_thread {
+                if let Some(reused) = automation
+                    .thread_id
+                    .as_deref()
+                    .and_then(|id| self.threads.get(id))
+                    .filter(|snapshot| !snapshot.meta.archived)
+                {
+                    if !self.at_rest(&reused.meta) {
+                        if let Some(entry) =
+                            self.automations.list.iter_mut().find(|entry| entry.id == automation.id)
+                        {
+                            entry.last_error = Some(
+                                "Skipped this run because the automation's thread was still working.".into(),
+                            );
+                            self.automations_changed();
+                        }
+                        eprintln!(
+                            "[{}] the automation “{}” was skipped because its reused thread is still working",
+                            Utc::now(),
+                            automation.name
+                        );
+                        continue;
+                    }
+                }
+            }
             if self.still_working(&automation) {
                 eprintln!(
                     "[{}] the automation “{}” is still working on its last run; this run is skipped",
@@ -304,12 +480,16 @@ impl Engine {
         if self.automations.starting.contains(&automation.id) {
             return true;
         }
-        let Some(thread) = automation.last_thread.as_ref().and_then(|id| self.threads.get(id)) else {
+        let thread = automation.last_thread.as_ref().and_then(|id| self.threads.get(id)).or_else(|| {
+            automation
+                .reuse_thread
+                .then(|| automation.thread_id.as_ref().and_then(|id| self.threads.get(id)))
+                .flatten()
+        });
+        let Some(thread) = thread else {
             return false;
         };
-        self.working(&thread.meta)
-            || self.preparing.contains_key(&thread.meta.id)
-            || self.family_busy(&thread.meta.id)
+        !self.at_rest(&thread.meta)
     }
 
     /// Start a run: decide where it works (which means a look at the
@@ -319,6 +499,16 @@ impl Engine {
         self.automations.starting.insert(automation.id.clone());
         let wanted = automation.isolation;
         let project_dir = automation.project_dir.clone();
+        let existing_isolation = if automation.reuse_thread {
+            automation
+                .thread_id
+                .as_deref()
+                .and_then(|id| self.threads.get(id))
+                .filter(|snapshot| !snapshot.meta.archived)
+                .map(|snapshot| snapshot.meta.isolation)
+        } else {
+            None
+        };
         let finish = move |engine: &mut Engine, isolation: Result<Isolation>| {
             engine.automations.starting.remove(&automation.id);
             // Set when the run got a thread that says why it did not start
@@ -335,12 +525,21 @@ impl Engine {
                         Utc::now(),
                         automation.name
                     );
-                    engine.alert(None, &format!("Could not start: {}", automation.name), &format!("{err:#}"));
+                    engine.alert_kind(
+                        None,
+                        octet_core::proto::AlertKind::Failed,
+                        &format!("Could not start: {}", automation.name),
+                        &format!("{err:#}"),
+                    );
                 }
             }
         };
         if wanted == Isolation::Folder {
             return finish(self, Ok(Isolation::Folder));
+        }
+        // Reusing an existing non-archived thread keeps its existing workspace/isolation.
+        if let Some(existing_isolation) = existing_isolation {
+            return finish(self, Ok(existing_isolation));
         }
         // Work nobody watches should not be done in the folder the user is
         // working in when that can be avoided: a project that can be copied
@@ -391,42 +590,103 @@ impl Engine {
                 (target, account)
             }
         };
+        let catalogs = [self.provider_catalog(&target.provider)];
+        let target = octet_routing::resolve::with_effort(target, &catalogs, automation.effort.as_deref());
         let profile = profile.map(|profile| profile.alias);
         let now = Utc::now();
-        let meta = ThreadMeta {
-            id: octet_core::new_id(),
-            title: run_title(&automation.name, &now.with_timezone(&Local)),
-            project_dir,
-            target,
-            account,
-            permission: automation.permission.unwrap_or_default(),
-            status: ThreadStatus::Idle,
-            backend_sessions: BTreeMap::new(),
-            archived: false,
-            parent: None,
-            profile,
-            agent: None,
-            read_only: false,
-            isolation,
-            workspace: None,
-            pinned: false,
-            automation: Some(automation.id.clone()),
-            unread: false,
-            created_at: now,
-            updated_at: now,
-            carried_on: 0,
-            waiting: None,
-            title_auto: false,
-            no_project: false,
-            asks_question: false,
+
+        // Reuse the same thread when requested and it still exists and is not archived.
+        let reused_id = if automation.reuse_thread {
+            automation
+                .thread_id
+                .as_deref()
+                .and_then(|id| self.threads.get(id))
+                .filter(|snapshot| !snapshot.meta.archived)
+                .map(|snapshot| snapshot.meta.id.clone())
+        } else {
+            None
         };
-        let id = meta.id.clone();
-        self.threads
-            .insert(id.clone(), ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false });
-        self.saved(&id);
+
+        let id = if let Some(id) = reused_id {
+            let meta = self.thread(&id)?.meta.clone();
+            if !self.at_rest(&meta) {
+                if let Some(entry) = self.automations.list.iter_mut().find(|entry| entry.id == automation.id)
+                {
+                    entry.last_error =
+                        Some("Skipped this run because the automation's thread was still working.".into());
+                    self.automations_changed();
+                }
+                bail!("Skipped this run because the automation's thread was still working.");
+            }
+            if self.has_history(&id) {
+                self.thread_mut(&id)?.meta.backend_sessions.clear();
+                self.saved(&id);
+                self.command_runner(&id, RunnerCommand::Clear, true)?;
+            }
+            {
+                let snapshot = self.thread_mut(&id)?;
+                snapshot.meta.target = target;
+                snapshot.meta.account = account;
+                snapshot.meta.profile = profile;
+                snapshot.meta.permission = automation.permission.unwrap_or_default();
+                snapshot.meta.unread = false;
+                snapshot.meta.updated_at = now;
+            }
+            self.settings_changed(&id);
+            id
+        } else {
+            let title = if automation.reuse_thread {
+                automation.name.clone()
+            } else {
+                run_title(&automation.name, &now.with_timezone(&Local))
+            };
+            let meta = ThreadMeta {
+                id: octet_core::new_id(),
+                title,
+                project_dir,
+                target,
+                account,
+                permission: automation.permission.unwrap_or_default(),
+                status: ThreadStatus::Idle,
+                backend_sessions: BTreeMap::new(),
+                archived: false,
+                parent: None,
+                profile,
+                agent: None,
+                read_only: false,
+                isolation,
+                workspace: None,
+                pinned: false,
+                automation: Some(automation.id.clone()),
+                unread: false,
+                created_at: now,
+                updated_at: now,
+                carried_on: 0,
+                waiting: None,
+                title_auto: false,
+                no_project: false,
+                asks_question: false,
+                last_stop: None,
+                extra_dirs: Vec::new(),
+                side_of: None,
+                side_history_seq: None,
+                muted: false,
+            };
+            let id = meta.id.clone();
+            self.threads.insert(
+                id.clone(),
+                ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false, draft: None },
+            );
+            self.saved(&id);
+            id
+        };
         if let Some(entry) = self.automations.list.iter_mut().find(|entry| entry.id == automation.id) {
             entry.last_run = Some(now);
             entry.last_thread = Some(id.clone());
+            entry.last_error = None;
+            if entry.reuse_thread {
+                entry.thread_id = Some(id.clone());
+            }
             self.automations_changed();
         }
         let message =
@@ -477,7 +737,12 @@ impl Engine {
         self.ended_unwatched(thread);
         self.saved(thread);
         self.forward_event(thread, written.unwrap_or_else(|| Event::ephemeral(error)));
-        self.alert(Some(thread), &format!("Could not start: {name}"), reason);
+        self.alert_kind(
+            Some(thread),
+            octet_core::proto::AlertKind::Failed,
+            &format!("Could not start: {name}"),
+            reason,
+        );
     }
 
     // ───────────────────────── the unread mark ─────────────────────────
@@ -492,7 +757,8 @@ impl Engine {
         }
         let Some(snapshot) = self.threads.get_mut(thread) else { return false };
         // A sub-agent reports to the thread that started it, not to the user.
-        if snapshot.meta.parent.is_some() {
+        // Side questions are ephemeral helpers beside a thread and are never marked unread.
+        if snapshot.meta.parent.is_some() || snapshot.meta.side_of.is_some() {
             return false;
         }
         let automation = snapshot.meta.automation.is_some();
@@ -558,7 +824,14 @@ impl Engine {
                 // so that whoever asked has it when the answer arrives.
                 for text in notes {
                     eprintln!("[{}] {text}", Utc::now());
-                    engine.broadcast(&Notification::Alert { thread: None, title: "Staying on".into(), text });
+                    engine.broadcast(&Notification::Alert {
+                        id: Some(uuid::Uuid::new_v4().to_string()),
+                        thread: None,
+                        kind: None,
+                        quiet_phone: false,
+                        title: "Staying on".into(),
+                        text,
+                    });
                 }
                 Ok(response)
             },
@@ -569,7 +842,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use chrono::FixedOffset;
+    use chrono::{FixedOffset, NaiveDate};
 
     use super::*;
 
@@ -586,15 +859,106 @@ mod tests {
         Schedule::Daily { hour, minute, days: days.to_vec() }
     }
 
+    fn make_automation(schedule: Schedule, enabled: bool) -> Automation {
+        Automation {
+            id: "a1".into(),
+            name: "Tidy".into(),
+            prompt: "Tidy up".into(),
+            project_dir: "/work/app".into(),
+            target: None,
+            profile: None,
+            permission: None,
+            isolation: Isolation::Auto,
+            schedule,
+            enabled,
+            last_run: None,
+            last_thread: None,
+            next_run: None,
+            reuse_thread: false,
+            thread_id: None,
+            effort: None,
+            last_error: None,
+        }
+    }
+
+    /// Deterministic synthetic DST time zone modeled after US Eastern in 2026:
+    /// - Standard time (EST): UTC-5
+    /// - Daylight time (EDT): UTC-4
+    /// - Spring forward on 2026-03-08: 02:00..03:00 local does not exist
+    ///   (06:59Z = 01:59 EST, 07:00Z = 03:00 EDT).
+    /// - Fall back on 2026-11-01: 01:00..02:00 local happens twice
+    ///   (05:00Z..06:00Z = 01:00..02:00 EDT, 06:00Z..07:00Z = 01:00..02:00 EST).
+    #[derive(Clone, Copy, Debug)]
+    struct DstZone;
+
+    impl DstZone {
+        fn est() -> FixedOffset {
+            FixedOffset::west_opt(5 * 3600).unwrap()
+        }
+
+        fn edt() -> FixedOffset {
+            FixedOffset::west_opt(4 * 3600).unwrap()
+        }
+
+        fn spring_utc() -> NaiveDateTime {
+            NaiveDate::from_ymd_opt(2026, 3, 8).unwrap().and_hms_opt(7, 0, 0).unwrap()
+        }
+
+        fn fall_utc() -> NaiveDateTime {
+            NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(6, 0, 0).unwrap()
+        }
+    }
+
+    impl TimeZone for DstZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &Self::Offset) -> Self {
+            DstZone
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
+            let dt = local.and_hms_opt(12, 0, 0).unwrap();
+            self.offset_from_local_datetime(&dt)
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            let spring_start = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap().and_hms_opt(2, 0, 0).unwrap();
+            let spring_end = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap().and_hms_opt(3, 0, 0).unwrap();
+            let fall_start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(1, 0, 0).unwrap();
+            let fall_end = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(2, 0, 0).unwrap();
+            if *local >= spring_start && *local < spring_end {
+                LocalResult::None
+            } else if *local >= fall_start && *local < fall_end {
+                LocalResult::Ambiguous(Self::edt(), Self::est())
+            } else if *local >= spring_end && *local < fall_start {
+                LocalResult::Single(Self::edt())
+            } else {
+                LocalResult::Single(Self::est())
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            if *utc >= Self::spring_utc() && *utc < Self::fall_utc() {
+                Self::edt()
+            } else {
+                Self::est()
+            }
+        }
+    }
+
     #[test]
     fn every_counts_its_minutes_from_the_last_run() {
         let every = Schedule::Every { minutes: 30 };
         let from = utc("2026-11-16T09:00:00Z");
-        assert_eq!(next_after(&every, from, &zone(), 60), Some(utc("2026-11-16T09:30:00Z")));
+        assert_eq!(next_after(&every, from, None, &zone(), 60), Some(utc("2026-11-16T09:30:00Z")));
         // Tests shorten the minute.
-        assert_eq!(next_after(&every, from, &zone(), 1), Some(utc("2026-11-16T09:00:30Z")));
+        assert_eq!(next_after(&every, from, None, &zone(), 1), Some(utc("2026-11-16T09:00:30Z")));
         let daily_ish = Schedule::Every { minutes: 24 * 60 };
-        assert_eq!(next_after(&daily_ish, from, &zone(), 60), Some(utc("2026-11-17T09:00:00Z")));
+        assert_eq!(next_after(&daily_ish, from, None, &zone(), 60), Some(utc("2026-11-17T09:00:00Z")));
     }
 
     #[test]
@@ -602,17 +966,20 @@ mod tests {
         // 2026-11-16 is a Monday. 09:00 on the clock is 07:00 UTC here.
         let nine = daily(9, 0, &[]);
         let before = utc("2026-11-16T06:59:00Z");
-        assert_eq!(next_after(&nine, before, &zone(), 60), Some(utc("2026-11-16T07:00:00Z")));
+        assert_eq!(next_after(&nine, before, None, &zone(), 60), Some(utc("2026-11-16T07:00:00Z")));
         // At the time itself, and after it, the next one is tomorrow's.
         let at = utc("2026-11-16T07:00:00Z");
-        assert_eq!(next_after(&nine, at, &zone(), 60), Some(utc("2026-11-17T07:00:00Z")));
+        assert_eq!(next_after(&nine, at, None, &zone(), 60), Some(utc("2026-11-17T07:00:00Z")));
         let after = utc("2026-11-16T07:00:01Z");
-        assert_eq!(next_after(&nine, after, &zone(), 60), Some(utc("2026-11-17T07:00:00Z")));
+        assert_eq!(next_after(&nine, after, None, &zone(), 60), Some(utc("2026-11-17T07:00:00Z")));
         // The local day counts, not the UTC one: 23:30 UTC on Monday is
         // already Tuesday here, and Tuesday's 00:30 has passed.
         let late = utc("2026-11-16T23:30:00Z");
-        assert_eq!(next_after(&daily(0, 30, &[]), late, &zone(), 60), Some(utc("2026-11-17T22:30:00Z")));
-        assert_eq!(next_after(&daily(2, 0, &[]), late, &zone(), 60), Some(utc("2026-11-17T00:00:00Z")));
+        assert_eq!(
+            next_after(&daily(0, 30, &[]), late, None, &zone(), 60),
+            Some(utc("2026-11-17T22:30:00Z"))
+        );
+        assert_eq!(next_after(&daily(2, 0, &[]), late, None, &zone(), 60), Some(utc("2026-11-17T00:00:00Z")));
     }
 
     #[test]
@@ -621,30 +988,39 @@ mod tests {
         // Weekdays only, asked on Friday after the time: Monday.
         let weekdays = daily(9, 0, &[1, 2, 3, 4, 5]);
         let friday_noon = utc("2026-11-20T10:00:00Z");
-        assert_eq!(next_after(&weekdays, friday_noon, &zone(), 60), Some(utc("2026-11-23T07:00:00Z")));
-        assert_eq!(next_after(&weekdays, monday_morning, &zone(), 60), Some(utc("2026-11-16T07:00:00Z")));
+        assert_eq!(next_after(&weekdays, friday_noon, None, &zone(), 60), Some(utc("2026-11-23T07:00:00Z")));
+        assert_eq!(
+            next_after(&weekdays, monday_morning, None, &zone(), 60),
+            Some(utc("2026-11-16T07:00:00Z"))
+        );
         // Only on Sundays (7).
         let sundays = daily(18, 15, &[7]);
-        assert_eq!(next_after(&sundays, monday_morning, &zone(), 60), Some(utc("2026-11-22T16:15:00Z")));
+        assert_eq!(
+            next_after(&sundays, monday_morning, None, &zone(), 60),
+            Some(utc("2026-11-22T16:15:00Z"))
+        );
         // Only on Mondays, asked on Monday after the time: a week later.
         let mondays = daily(6, 0, &[1]);
-        assert_eq!(next_after(&mondays, monday_morning, &zone(), 60), Some(utc("2026-11-23T04:00:00Z")));
+        assert_eq!(
+            next_after(&mondays, monday_morning, None, &zone(), 60),
+            Some(utc("2026-11-23T04:00:00Z"))
+        );
     }
 
     #[test]
     fn daily_goes_across_the_end_of_a_month_and_of_a_year() {
         let nine = daily(9, 0, &[]);
         assert_eq!(
-            next_after(&nine, utc("2026-11-30T12:00:00Z"), &zone(), 60),
+            next_after(&nine, utc("2026-11-30T12:00:00Z"), None, &zone(), 60),
             Some(utc("2026-12-01T07:00:00Z"))
         );
         assert_eq!(
-            next_after(&nine, utc("2026-12-31T12:00:00Z"), &zone(), 60),
+            next_after(&nine, utc("2026-12-31T12:00:00Z"), None, &zone(), 60),
             Some(utc("2027-01-01T07:00:00Z"))
         );
         // The 28th of February in a year without a 29th, on Saturdays only.
         assert_eq!(
-            next_after(&daily(9, 0, &[6]), utc("2027-02-27T12:00:00Z"), &zone(), 60),
+            next_after(&daily(9, 0, &[6]), utc("2027-02-27T12:00:00Z"), None, &zone(), 60),
             Some(utc("2027-03-06T07:00:00Z"))
         );
     }
@@ -667,20 +1043,10 @@ mod tests {
     #[test]
     fn saving_a_changed_schedule_counts_from_now() {
         let now = utc("2026-11-16T09:00:00Z");
-        let automation = |minutes, enabled| Automation {
-            id: "a1".into(),
-            name: "Tidy".into(),
-            prompt: "Tidy up".into(),
-            project_dir: "/work/app".into(),
-            target: None,
-            profile: None,
-            permission: None,
-            isolation: Isolation::Auto,
-            schedule: Schedule::Every { minutes },
-            enabled,
-            last_run: Some(utc("2026-11-16T08:10:00Z")),
-            last_thread: None,
-            next_run: None,
+        let automation = |minutes, enabled| {
+            let mut a = make_automation(Schedule::Every { minutes }, enabled);
+            a.last_run = Some(utc("2026-11-16T08:10:00Z"));
+            a
         };
         let next =
             |before: Option<&Automation>, saved: &Automation| next_on_put(before, saved, now, &zone(), 60);
@@ -705,5 +1071,149 @@ mod tests {
         assert_eq!(run_title("Morning summary", &at), "Morning summary · 16 Nov 09:00");
         let early = utc("2026-03-04T22:05:00Z").with_timezone(&zone());
         assert_eq!(run_title("Tidy", &early), "Tidy · 5 Mar 00:05");
+    }
+
+    #[test]
+    fn dst_spring_forward_advances_to_first_existing_minute_and_fires_once() {
+        // On 2026-03-08 in DstZone, 02:30 does not exist; 03:00 EDT = 07:00Z is first valid minute.
+        let sched = daily(2, 30, &[]);
+        let before = utc("2026-03-08T06:00:00Z"); // 01:00 EST
+        assert_eq!(next_after(&sched, before, None, &DstZone, 60), Some(utc("2026-03-08T07:00:00Z")));
+        // Once it fires at 07:00Z (03:00 EDT), the next run is 2026-03-09 02:30 EDT = 06:30Z.
+        assert_eq!(
+            next_after(&sched, utc("2026-03-08T07:00:00Z"), Some(utc("2026-03-08T07:00:00Z")), &DstZone, 60),
+            Some(utc("2026-03-09T06:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn dst_fall_back_ambiguous_hour_fires_once_even_after_edit_or_reenable() {
+        // On 2026-11-01 in DstZone, 01:30 occurs at 05:30Z (EDT) and 06:30Z (EST).
+        let sched = daily(1, 30, &[]);
+        // Before the first 01:30: schedules the first 01:30 (05:30Z).
+        assert_eq!(
+            next_after(&sched, utc("2026-11-01T05:00:00Z"), None, &DstZone, 60),
+            Some(utc("2026-11-01T05:30:00Z"))
+        );
+        // After firing at the first 01:30 (05:30Z): advances to NEXT day (2026-11-02 01:30 EST = 06:30Z).
+        let fired = utc("2026-11-01T05:30:00Z");
+        assert_eq!(next_after(&sched, fired, Some(fired), &DstZone, 60), Some(utc("2026-11-02T06:30:00Z")));
+        // Re-enabled or edited right after fall-back (at 06:15Z = second 01:15 EST, before second 01:30):
+        // must STILL skip today and schedule 2026-11-02 01:30 EST!
+        let mut disabled = make_automation(sched.clone(), false);
+        disabled.last_run = Some(fired);
+        let mut reenabled = make_automation(sched, true);
+        reenabled.last_run = Some(fired);
+        assert_eq!(
+            next_on_put(Some(&disabled), &reenabled, utc("2026-11-01T06:15:00Z"), &DstZone, 60),
+            Some(utc("2026-11-02T06:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn backward_clock_step_never_double_fires_and_every_recovers_without_stalling() {
+        // Daily 09:00 (+02:00 = 07:00Z) already ran at 07:00Z; clock steps back to 06:30Z (08:30 local).
+        let nine = daily(9, 0, &[]);
+        let ran = utc("2026-11-16T07:00:00Z");
+        let stepped_back = utc("2026-11-16T06:30:00Z");
+        assert_eq!(
+            next_after(&nine, stepped_back, Some(ran), &zone(), 60),
+            Some(utc("2026-11-17T07:00:00Z"))
+        );
+
+        // Every 30m: clock stepped backward before last_run -> never schedules earlier than last_run + 30m.
+        let every = Schedule::Every { minutes: 30 };
+        assert_eq!(
+            next_after(&every, utc("2026-11-16T06:30:00Z"), Some(utc("2026-11-16T07:00:00Z")), &zone(), 60),
+            Some(utc("2026-11-16T07:30:00Z"))
+        );
+
+        // Every 30m waiting for 12:30Z (last_run = 10:00Z); clock steps back to 10:05Z ->
+        // advance_due clamps next_run to 10:35Z so it recovers instead of stalling for hours!
+        let mut stalled = make_automation(Schedule::Every { minutes: 30 }, true);
+        stalled.last_run = Some(utc("2026-11-16T10:00:00Z"));
+        stalled.next_run = Some(utc("2026-11-16T12:30:00Z"));
+        let mut list = vec![stalled];
+        let (due, changed) =
+            advance_due(&mut list, utc("2026-11-16T10:05:00Z"), &zone(), 60, |_| Ok(())).unwrap();
+        assert!(due.is_empty());
+        assert!(changed);
+        assert_eq!(list[0].next_run, Some(utc("2026-11-16T10:35:00Z")));
+
+        // Every 30m where last_run = 12:00Z and next_run = 12:30Z; clock steps back to 10:05Z ->
+        // must NOT clamp below last_run + 30m (stays 12:30Z).
+        let mut recent = make_automation(Schedule::Every { minutes: 30 }, true);
+        recent.last_run = Some(utc("2026-11-16T12:00:00Z"));
+        recent.next_run = Some(utc("2026-11-16T12:30:00Z"));
+        let mut list2 = vec![recent];
+        let (due2, changed2) =
+            advance_due(&mut list2, utc("2026-11-16T10:05:00Z"), &zone(), 60, |_| Ok(())).unwrap();
+        assert!(due2.is_empty());
+        assert!(!changed2);
+        assert_eq!(list2[0].next_run, Some(utc("2026-11-16T12:30:00Z")));
+    }
+
+    #[test]
+    fn failed_persist_before_launch_aborts_and_reverts() {
+        let mut item = make_automation(Schedule::Every { minutes: 30 }, true);
+        let original_next = utc("2026-11-16T09:00:00Z");
+        item.next_run = Some(original_next);
+        let mut list = vec![item];
+        let result = advance_due(&mut list, utc("2026-11-16T09:00:01Z"), &zone(), 60, |_| {
+            bail!("disk full");
+        });
+        assert!(result.is_err());
+        // State is reverted and nothing is returned to launch.
+        assert_eq!(list[0].next_run, Some(original_next));
+        assert_eq!(list[0].last_run, None);
+    }
+
+    #[test]
+    fn once_schedule_runs_once_disables_and_rejects_past_on_create() {
+        let now = utc("2026-11-16T09:00:00Z");
+        let past = utc("2026-11-16T08:59:00Z");
+        let future = utc("2026-11-16T10:00:00Z");
+
+        // Past or present rejected on new enabled creation.
+        let past_auto = make_automation(Schedule::Once { at: past }, true);
+        assert!(check_once_future(None, &past_auto, now).unwrap_err().to_string().contains("in the future"));
+        let now_auto = make_automation(Schedule::Once { at: now }, true);
+        assert!(check_once_future(None, &now_auto, now).unwrap_err().to_string().contains("in the future"));
+        // Disabled past Once is allowed.
+        let disabled_past = make_automation(Schedule::Once { at: past }, false);
+        assert!(check_once_future(None, &disabled_past, now).is_ok());
+
+        // Future Once schedules at `future`, then disables after firing.
+        let mut future_auto = make_automation(Schedule::Once { at: future }, true);
+        assert!(check_once_future(None, &future_auto, now).is_ok());
+        assert_eq!(next_after(&future_auto.schedule, now, None, &zone(), 60), Some(future));
+        future_auto.next_run = Some(future);
+        let mut list = vec![future_auto];
+        let (due, changed) = advance_due(&mut list, future, &zone(), 60, |_| Ok(())).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(changed);
+        assert!(!list[0].enabled);
+        assert_eq!(list[0].next_run, None);
+        assert_eq!(list[0].last_run, Some(future));
+        // Once it has run, next_after returns None even if the clock steps back before `future`.
+        assert_eq!(next_after(&list[0].schedule, now, list[0].last_run, &zone(), 60), None);
+
+        // Re-enabling a spent Once with its old date is refused.
+        let spent = list[0].clone();
+        let mut reenabled_old = spent.clone();
+        reenabled_old.enabled = true;
+        let later = utc("2026-11-16T11:00:00Z");
+        assert!(check_once_future(Some(&spent), &reenabled_old, later)
+            .unwrap_err()
+            .to_string()
+            .contains("Choose a date and time in the future."));
+
+        // Rescheduling a spent Once to a new future date and enabling it schedules Some(new_future).
+        let new_future = utc("2026-11-17T10:00:00Z");
+        let mut rescheduled = spent.clone();
+        rescheduled.enabled = true;
+        rescheduled.schedule = Schedule::Once { at: new_future };
+        assert!(check_once_future(Some(&spent), &rescheduled, later).is_ok());
+        assert_eq!(next_on_put(Some(&spent), &rescheduled, later, &zone(), 60), Some(new_future));
     }
 }

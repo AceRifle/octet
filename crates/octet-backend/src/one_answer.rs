@@ -126,8 +126,9 @@ pub async fn one_answer(
             _ => None,
         }
     };
-    // A program still running when the time is up is ended with it
-    // (`kill_on_drop`, and the tree below).
+    // A program still running when the time is up is dropped through
+    // `ShortRun`, which closes its input and gives it `given_up_grace` to
+    // finish before ending its tree.
     let raw = tokio::time::timeout(wait, asked).await.ok().flatten()?;
     clean(&raw, most_chars, keep_lines)
 }
@@ -138,7 +139,12 @@ pub async fn one_answer(
 /// process list nor passed through `cmd.exe` to a `.cmd` wrapper, and its
 /// length is not limited by the command line. `--tools ""` stays last:
 /// `--tools` takes a list and would swallow an option after it.
-pub fn claude_args(model: &str, settings: &Path) -> Vec<std::ffi::OsString> {
+pub fn claude_args(
+    model: &str,
+    settings: &Path,
+    mcp: &Path,
+    has_managed_mcp: bool,
+) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     for arg in [
         "-p",
@@ -149,12 +155,21 @@ pub fn claude_args(model: &str, settings: &Path) -> Vec<std::ffi::OsString> {
         "--output-format",
         "json",
         "--no-session-persistence",
-        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--max-turns",
+        "1",
     ] {
         args.push(arg.into());
     }
     args.push("--settings".into());
     args.push(settings.as_os_str().to_owned());
+    args.push("--mcp-config".into());
+    args.push(mcp.as_os_str().to_owned());
+    if !has_managed_mcp {
+        args.push("--strict-mcp-config".into());
+    }
     args.push("--tools".into());
     args.push("".into());
     args
@@ -169,13 +184,20 @@ pub fn claude_settings() -> Value {
 async fn claude(account: &OneAccount, model: &str, question: &str) -> Option<String> {
     let program = crate::claude::program().ok()?;
     let settings = account.scratch.join("settings.json");
+    let mcp = account.scratch.join("mcp.json");
     octet_core::paths::write_private(&settings, &serde_json::to_vec(&claude_settings()).ok()?).ok()?;
+    octet_core::paths::write_private(&mcp, br#"{"mcpServers":{}}"#).ok()?;
     let mut cmd = program.command();
-    cmd.args(claude_args(model, &settings));
+    cmd.args(claude_args(model, &settings, &mcp, crate::claude::managed_mcp_path().exists()))
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("CLAUDE_CODE_ENTRYPOINT", crate::claude::CLAUDE_ENTRYPOINT)
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
+        .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1");
     if let Some(profile) = &account.profile_dir {
         cmd.env(CLAUDE.profile_env, profile);
     }
-    let (status, out) = run(cmd, &account.scratch, question).await?;
+    let (status, out) = run(cmd, &account.scratch, question, Some(&account.scratch), None).await?;
     if !status.success() {
         return None;
     }
@@ -229,7 +251,8 @@ pub fn codex_args(model: &str, answer: &Path) -> Vec<std::ffi::OsString> {
 
 async fn codex(account: &OneAccount, model: &str, question: &str) -> Option<String> {
     let program = crate::process::find_program(&CODEX).ok()?;
-    let _in_use = crate::codex_store::in_use(account.profile_dir.as_deref()).await;
+    // (Held by the run until Codex has ended, whichever way it ends.)
+    let in_use = crate::codex_store::in_use(account.profile_dir.as_deref()).await;
     let answer = account.scratch.join("answer.txt");
     let mut cmd = program.command();
     let mut args = codex_args(model, &answer);
@@ -241,7 +264,7 @@ async fn codex(account: &OneAccount, model: &str, question: &str) -> Option<Stri
     if let Some(profile) = &account.profile_dir {
         cmd.env(CODEX.profile_env, profile);
     }
-    let (status, _) = run(cmd, &account.scratch, question).await?;
+    let (status, _) = run(cmd, &account.scratch, question, Some(&account.scratch), Some(in_use)).await?;
     if !status.success() {
         return None;
     }
@@ -253,18 +276,27 @@ async fn codex(account: &OneAccount, model: &str, question: &str) -> Option<Stri
 /// (then closed), and give back how it ended and what it printed (stderr is
 /// read and dropped: it is never logged). The input is written on a task of
 /// its own, so a program that does not read it cannot hold the run up; when
-/// the caller gives up waiting, the program and what it started are ended.
+/// the caller gives up waiting, `ShortRun` gives the program its grace before
+/// ending its tree. `in_use` (a Codex account's) is let go only once the
+/// program has ended.
 async fn run(
     mut cmd: tokio::process::Command,
     dir: &Path,
     input: &str,
+    cleanup_dir: Option<&Path>,
+    in_use: Option<crate::codex_store::InUse>,
 ) -> Option<(std::process::ExitStatus, String)> {
     cmd.current_dir(dir).stdin(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().ok()?;
-    let mut ender = Ender { pid: child.id(), done: false };
-    let mut stdin = child.stdin.take()?;
+    let mut run = crate::process::ShortRun::new(cmd.spawn().ok()?);
+    if let Some(cleanup) = cleanup_dir {
+        run = run.remove_dir_on_drop(cleanup.to_path_buf());
+    }
+    if let Some(in_use) = in_use {
+        run = run.holding(in_use);
+    }
+    let mut stdin = run.child().stdin.take()?;
     let input = input.as_bytes().to_vec();
     let writer = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
@@ -275,8 +307,8 @@ async fn run(
     });
     // Ended with the run, whichever way it ends.
     let _writer = AbortOnDrop(writer);
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
+    let mut stdout = run.child().stdout.take()?;
+    let mut stderr = run.child().stderr.take()?;
     let read_out = async {
         let mut text = String::new();
         let _ = (&mut stdout).take(MOST_OUTPUT).read_to_string(&mut text).await;
@@ -286,9 +318,10 @@ async fn run(
         let mut sink = Vec::new();
         let _ = (&mut stderr).take(MOST_OUTPUT).read_to_end(&mut sink).await;
     };
-    let (text, (), status) = tokio::join!(read_out, drain_err, child.wait());
-    ender.done = true;
-    Some((status.ok()?, text))
+    let (text, (), status) = tokio::join!(read_out, drain_err, run.child().wait());
+    let status = status.ok()?;
+    run.end().await;
+    Some((status, text))
 }
 
 /// The task writing a program's input, stopped when the run is over.
@@ -297,44 +330,6 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// Ends the program's whole tree when the run is dropped before it ended
-/// by itself (the caller's time ran out). `kill_on_drop` ends the program
-/// itself; this also ends what it started (Claude Code is node, started
-/// through a wrapper on some systems).
-struct Ender {
-    pid: Option<u32>,
-    done: bool,
-}
-
-impl Drop for Ender {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        let Some(pid) = self.pid else { return };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(0x0800_0000)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
     }
 }
 
@@ -509,7 +504,8 @@ mod tests {
 
     #[test]
     fn claude_code_is_asked_once_with_nothing_kept_and_no_tools() {
-        let args = claude_args("haiku", Path::new("/scratch/settings.json"));
+        let args =
+            claude_args("haiku", Path::new("/scratch/settings.json"), Path::new("/scratch/mcp.json"), false);
         let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
         // The question goes on standard input, never among the arguments.
         assert_eq!(
@@ -523,13 +519,25 @@ mod tests {
                 "--output-format",
                 "json",
                 "--no-session-persistence",
-                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
+                "--max-turns",
+                "1",
                 "--settings",
                 "/scratch/settings.json",
+                "--mcp-config",
+                "/scratch/mcp.json",
+                "--strict-mcp-config",
                 "--tools",
                 ""
             ]
         );
+        let managed =
+            claude_args("haiku", Path::new("/scratch/settings.json"), Path::new("/scratch/mcp.json"), true);
+        let managed: Vec<String> = managed.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(!managed.iter().any(|a| a == "--strict-mcp-config"), "{managed:?}");
+        assert_eq!(&managed[managed.len() - 2..], ["--tools", ""]);
         assert_eq!(claude_settings(), json!({ "disableAllHooks": true }));
         assert_eq!(
             answer_of_claude(r#"{"type":"result","subtype":"success","is_error":false,"result":"Fix it"}"#)
@@ -577,7 +585,8 @@ mod tests {
     #[tokio::test]
     async fn the_question_goes_on_standard_input_whole() {
         let question = format!("line one\nline \"two\" & %PATH% {}", "x".repeat(20_000));
-        let (status, out) = run(echo_input(), &std::env::temp_dir(), &question).await.expect("it ran");
+        let (status, out) =
+            run(echo_input(), &std::env::temp_dir(), &question, None, None).await.expect("it ran");
         assert!(status.success());
         assert_eq!(out.replace("\r\n", "\n").trim_end(), question);
     }
@@ -596,8 +605,11 @@ mod tests {
         let mut cmd = cmd;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let question = "y".repeat(4 * 1024 * 1024);
-        let ran =
-            tokio::time::timeout(Duration::from_secs(20), run(cmd, &std::env::temp_dir(), &question)).await;
+        let ran = tokio::time::timeout(
+            Duration::from_secs(20),
+            run(cmd, &std::env::temp_dir(), &question, None, None),
+        )
+        .await;
         assert!(ran.expect("not held up").expect("it ran").0.success());
     }
 

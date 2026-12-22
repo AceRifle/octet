@@ -40,7 +40,13 @@ impl Ran {
 
 /// Run a script in the system's shell, in `cwd`, behind `walls`.
 fn run(walls: &Walls, cwd: &Path, script: &str) -> Ran {
+    run_with(walls, cwd, script, |_| {})
+}
+
+/// `run`, with the helper started the way `adjust` leaves it.
+fn run_with(walls: &Walls, cwd: &Path, script: &str, adjust: impl FnOnce(&mut Command)) -> Ran {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    adjust(&mut command);
     command.args(walls.helper_args());
     if cfg!(windows) {
         let script = format!("$ErrorActionPreference = 'Stop'; {script}");
@@ -128,6 +134,19 @@ fn main() {
             && !old.exists()
             && !project.join("deep").join("er").exists()
     );
+
+    // Windows: Octet starts the helper with no console window of its own
+    // (`CREATE_NO_WINDOW`), so the command behind the walls must still start
+    // and print from that hidden console.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ran = run_with(&walls, &project, &read(Path::new("made.txt")), |command| {
+            command.creation_flags(CREATE_NO_WINDOW);
+        });
+        check("a command runs when the helper has no console window", ran.ok() && ran.out == "hello", &ran);
+    }
 
     // Outside it: looking, yes; changing, no.
     let ran = run(&walls, &project, &read(&kept));

@@ -15,6 +15,7 @@ pub mod codex;
 pub mod codex_store;
 pub mod mcp;
 pub mod one_answer;
+pub mod pi;
 pub mod process;
 pub mod provider;
 mod rpc;
@@ -156,6 +157,8 @@ pub struct SessionConfig {
     /// ([`Backend::takes_instructions`]); for every other one the runner
     /// puts them in front of the first message.
     pub instructions: Option<String>,
+    /// Extra folders linked to the thread or its project as read context.
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// A conversation of the program's own, picked up as a new one.
@@ -403,6 +406,12 @@ pub trait Backend: Send {
     /// once), and nothing is written to a program that has already gone.
     fn question_cancelled(&mut self, _question_id: &str) {}
     async fn shutdown(&mut self);
+    /// Immediately terminate the live backend process tree without waiting for
+    /// `END_GRACE` or `INTERRUPT_GRACE`. Only for explicit user-initiated
+    /// force-stops of a hung or silent turn (`RunnerCommand::ForceStop`).
+    async fn force_kill(&mut self) {
+        self.shutdown().await;
+    }
     /// Change the effort for the next turn without starting the program
     /// again (`None`: the model's own). `false`: it cannot, and the caller
     /// starts it again with the new effort, as for any other change.
@@ -425,6 +434,7 @@ pub async fn spawn(config: SessionConfig, out: OutTx) -> Result<Box<dyn Backend>
         "codex" => Ok(Box::new(codex::CodexBackend::spawn(config, out).await?)),
         // Over ACP where its program can, else the old way.
         "antigravity" => antigravity::spawn(config, out).await,
+        "pi" => Ok(Box::new(pi::PiBackend::spawn(config, out).await?)),
         api if provider::is_api(api) => Ok(Box::new(api::ApiBackend::spawn(config, out).await?)),
         other => match provider::provider(other).filter(|spec| spec.is_acp()) {
             Some(spec) => Ok(Box::new(acp::AcpBackend::spawn(spec, config, out).await?)),

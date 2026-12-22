@@ -31,6 +31,7 @@ interface CarrySwitches {
   waitLimit(thread?: string): string;
   waitBusy(thread?: string): string;
   waitOffline(thread?: string): string;
+  waitSignedOut(thread?: string): string;
   waitAgain(thread?: string): string;
   refuseContinue(refuses: boolean): string;
   carryOn(on: boolean): string;
@@ -337,5 +338,41 @@ describe("a thread that waits to carry on, on the phone", () => {
     expect(shown.text).toContain("Waiting for the limit to reset");
     expect(shown.text).toContain(waitingOf(page, "t4")!.message);
     expect(cardButtons(shown.html)).toEqual({ continueNow: "missing", cancel: "missing" });
+  });
+
+  it("shows the Sign in again card when signed out, queues messages meanwhile, and resumes after sign-in", async () => {
+    const page = await openWithOthers();
+    const { store } = page;
+    await waitsAndOpen(page, "t4", pretend().waitSignedOut);
+
+    // The card shows Sign in again and Cancel, never Continue now / Send now.
+    const shown = await draw();
+    expect(shown.text).toContain("Signed out");
+    expect(shown.text).toContain("Messages you send meanwhile will wait and go through once you sign in.");
+    expect(shown.text).toContain("Sign in again");
+    expect(cardButtons(shown.html)).toEqual({ continueNow: "missing", cancel: "on" });
+
+    // Sending a message while signed out holds it in the queue and keeps the signed_out wait.
+    await store.send("carry on after auth");
+    await until(() => {
+      const snap = store.getState().threads.t4;
+      return snap?.queue_held === true && snap.queue.some((m) => m.text === "carry on after auth");
+    }, "queued message never appeared while signed out");
+    expect(waitingOf(page, "t4")?.reason).toBe("signed_out");
+
+    // Signing the thread's account in again clears the wait and runs the queued message.
+    const threadSnap = store.getState().threads.t4!;
+    const accountId =
+      threadSnap.meta.account ??
+      store.getState().accounts.find((a) => a.provider === threadSnap.meta.target.provider && a.kind === "subscription")?.id;
+    expect(accountId).toBeTruthy();
+    await store.signIn(threadSnap.meta.target.provider, false, { again: accountId! });
+    await until(() => store.getState().signIn?.step !== null, "sign-in step never arrived");
+    await store.sendSignInCode("good");
+
+    await until(() => {
+      const snap = store.getState().threads.t4;
+      return snap?.meta.waiting == null && snap?.queue.length === 0;
+    }, "thread did not clear wait and drain queue after signing in again");
   });
 });

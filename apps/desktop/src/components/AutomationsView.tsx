@@ -10,12 +10,14 @@ import {
   DAYS,
   nextRunWords,
   scheduleWords,
+  toDateTimeLocal,
   toggleDay,
   type AutomationForm,
   type ScheduleForm,
 } from "../lib/automations";
 import { ago, PERMISSIONS, permissionLabel, shortPath, targetLabel } from "../lib/format";
 import {
+  canAutomationExtras,
   changeSettings,
   closeAutomations,
   getState,
@@ -43,16 +45,26 @@ const AUTO_COPY = "Its own copy when the project is in git";
 
 // ───────────────────────── the editor ─────────────────────────
 
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"];
+
 function ScheduleFields({
   schedule,
+  canOnce,
   disabled,
   onChange,
 }: {
   schedule: ScheduleForm;
+  canOnce: boolean;
   disabled: boolean;
   onChange: (schedule: ScheduleForm) => void;
 }) {
   const id = useId();
+  const selectOnce = () =>
+    onChange({
+      ...schedule,
+      kind: "once",
+      at: schedule.at !== "" ? schedule.at : toDateTimeLocal(new Date(Date.now() + 3_600_000).toISOString()),
+    });
   return (
     <fieldset className="field schedule" disabled={disabled}>
       <legend className="field-label">When it runs</legend>
@@ -126,22 +138,55 @@ function ScheduleFields({
           })}
         </span>
       </div>
+      {canOnce && (
+        <div className="schedule-row">
+          <label className="check">
+            <input
+              type="radio"
+              name={`${id}-kind`}
+              checked={schedule.kind === "once"}
+              onChange={selectOnce}
+            />
+            Once
+          </label>
+          <input
+            className="text-input schedule-datetime"
+            type="datetime-local"
+            value={schedule.at}
+            aria-label="Date and time"
+            onClick={() => schedule.kind !== "once" && selectOnce()}
+            onChange={(event) => onChange({ ...schedule, kind: "once", at: event.target.value })}
+          />
+        </div>
+      )}
       <p className="field-note">
-        {schedule.kind === "daily"
-          ? schedule.days.length === 0
-            ? sayHere("No day selected: it runs every day. The time is this computer's time.")
-            : sayHere("It runs on the selected days. The time is this computer's time.")
-          : "At least every 5 minutes. A run is skipped while the one before it is still working."}
+        {schedule.kind === "once"
+          ? sayHere("Runs once at this date and time, then switches itself off. The time is this computer's time.")
+          : schedule.kind === "daily"
+            ? schedule.days.length === 0
+              ? sayHere("No day selected: it runs every day. The time is this computer's time.")
+              : sayHere("It runs on the selected days. The time is this computer's time.")
+            : "At least every 5 minutes. A run is skipped while the one before it is still working."}
       </p>
     </fieldset>
   );
 }
 
 function Editor({ original, onClose }: { original: Automation | null; onClose: () => void }) {
+  const canExtras = useStore(canAutomationExtras);
+  const catalog = useStore((state) => state.catalog);
   const [form, setForm] = useState<AutomationForm>(() => {
     const { draft } = getState();
     return automationForm(original, { project: draft.project, target: draft.target, profile: draft.profile });
   });
+  const modelEfforts =
+    form.profile === null && form.target !== null
+      ? (catalog
+          .find((entry) => entry.provider === form.target?.provider)
+          ?.models.find((entry) => entry.id === form.target?.model)?.efforts ?? DEFAULT_EFFORTS)
+      : DEFAULT_EFFORTS;
+  const effortOptions =
+    form.effort !== "" && !modelEfforts.includes(form.effort) ? [...modelEfforts, form.effort] : modelEfforts;
   const [saving, setSaving] = useState(false);
   /** Why the engine did not take it. */
   const [problem, setProblem] = useState<string | null>(null);
@@ -216,8 +261,9 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
             onChange={(event) => change({ prompt: event.target.value })}
           />
           <span className="field-note">
-            This is sent as the first message of a new thread each time. You can start with /name to use a skill or one
-            of your commands.
+            {form.reuseThread
+              ? "This is sent in the same thread each time, starting a fresh conversation before each run. You can start with /name to use a skill or one of your commands."
+              : "This is sent as the first message of a new thread each time. You can start with /name to use a skill or one of your commands."}
           </span>
         </label>
         <div className="field">
@@ -231,6 +277,22 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
               onTarget={(target) => change({ target, profile: null })}
               onProfile={(profile) => change({ profile, target: null })}
             />
+            {canExtras && (
+              <select
+                className="select"
+                aria-label="Effort"
+                disabled={saving}
+                value={form.effort}
+                onChange={(event) => change({ effort: event.target.value })}
+              >
+                <option value="">Default effort</option>
+                {effortOptions.map((level) => (
+                  <option key={level} value={level}>
+                    Effort: {level}
+                  </option>
+                ))}
+              </select>
+            )}
             <PermissionPicker mode={form.permission} onChoose={(permission) => change({ permission })} />
             <IsolationPicker
               isolation={form.isolation}
@@ -238,6 +300,17 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
               onChoose={(isolation) => change({ isolation })}
             />
           </div>
+          {canExtras && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.reuseThread}
+                disabled={saving}
+                onChange={(event) => change({ reuseThread: event.target.checked })}
+              />
+              Reuse the same thread (start fresh each run)
+            </label>
+          )}
           <span className="field-note">
             {form.permission === "ask"
               ? ASK_NOTE
@@ -247,7 +320,12 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
             {form.isolation === "auto" && " It works in its own copy when the project is in git, so your folder is untouched until you merge."}
           </span>
         </div>
-        <ScheduleFields schedule={form.schedule} disabled={saving} onChange={(schedule) => change({ schedule })} />
+        <ScheduleFields
+          schedule={form.schedule}
+          canOnce={canExtras}
+          disabled={saving}
+          onChange={(schedule) => change({ schedule })}
+        />
         {said !== null && (
           <p className="dialog-problem" role="alert">
             {said}
@@ -304,8 +382,15 @@ function AutomationCard({
         <p className="automation-facts">
           <span title={shortPath(automation.project_dir, home)}>{projectName}</span>
           <span>{model}</span>
+          {typeof automation.effort === "string" && automation.effort !== "" && <span>Effort: {automation.effort}</span>}
           <span>{permissionLabel(automation.permission ?? "ask")}</span>
+          {automation.reuse_thread === true && <span>Same thread</span>}
         </p>
+        {typeof automation.last_error === "string" && automation.last_error !== "" && (
+          <p className="field-note" role="status">
+            {automation.last_error}
+          </p>
+        )}
         <p className="automation-runs">
           <span>{automation.enabled ? `Next run: ${next ?? "not planned yet"}` : "No next run while it is switched off"}</span>
           <span>

@@ -141,6 +141,260 @@ fn is_leak(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
 }
 
+/// How long a vendor program started for a short question gets to end by itself
+/// once its input is closed, before it is ended with everything it started.
+pub const END_GRACE: Duration = Duration::from_secs(5);
+/// The same for a program whose caller gave up waiting: it may be in the middle
+/// of renewing its sign-in over a slow network.
+pub const GIVEN_UP_GRACE: Duration = Duration::from_secs(20);
+
+/// [`END_GRACE`], shortened in a debug build when `OCTET_END_GRACE_MS` is set.
+pub fn end_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("OCTET_END_GRACE_MS").ok().and_then(|ms| ms.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    END_GRACE
+}
+
+/// [`GIVEN_UP_GRACE`], shortened in a debug build when `OCTET_GIVEN_UP_GRACE_MS`
+/// is set.
+pub fn given_up_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("OCTET_GIVEN_UP_GRACE_MS").ok().and_then(|ms| ms.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    GIVEN_UP_GRACE
+}
+
+/// End a vendor program without cutting off what it is saving: wait up to
+/// `grace` for it to end by itself (its input must be closed by now), then end
+/// whatever is left of it and of what it started.
+pub async fn end_gently(pid: Option<u32>, child: &mut tokio::process::Child, grace: Duration) {
+    drop(child.stdin.take());
+    let _ = tokio::time::timeout(grace, child.wait()).await;
+    kill_tree(pid, child).await;
+}
+
+/// A vendor program started for a short question. [`ShortRun::end`] closes it
+/// gently. Dropped instead (the caller's time ran out), it is not cut off
+/// either: a task of its own gives it [`given_up_grace`] to end by itself,
+/// and only then ends its tree. What it is [holding](ShortRun::holding) is let
+/// go only once the program has ended.
+pub struct ShortRun {
+    child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    cleanup_dir: Option<PathBuf>,
+    held: Vec<Box<dyn Send>>,
+}
+
+impl ShortRun {
+    pub fn new(child: tokio::process::Child) -> Self {
+        let pid = child.id();
+        Self { child: Some(child), pid, cleanup_dir: None, held: Vec::new() }
+    }
+
+    /// Keep `held` until the program has ended, however this run ends (an
+    /// account held in use, say, which must not be let go while its program
+    /// may still run). Several calls add up. [`ShortRun::into_child`] lets go
+    /// of it at once.
+    pub fn holding(mut self, held: impl Send + 'static) -> Self {
+        self.held.push(Box::new(held));
+        self
+    }
+
+    /// Remove `dir` after the program is ended if this run is dropped before
+    /// [`ShortRun::end`] (on Windows a scratch folder held as the program's
+    /// working directory cannot be removed until the program exits).
+    pub fn remove_dir_on_drop(mut self, dir: PathBuf) -> Self {
+        self.cleanup_dir = Some(dir);
+        self
+    }
+
+    pub fn child(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("ShortRun still owns its child")
+    }
+
+    /// Take the child back when a start is promoted into a long-lived session.
+    pub fn into_child(mut self) -> tokio::process::Child {
+        self.pid = None;
+        self.cleanup_dir = None;
+        // (A long-lived session has guards of its own.)
+        self.held.clear();
+        self.child.take().expect("ShortRun still owns its child")
+    }
+
+    /// End the program gently, giving it [`end_grace`] once its input is closed.
+    pub async fn end(mut self) {
+        let pid = self.pid.take();
+        self.cleanup_dir = None;
+        let held = std::mem::take(&mut self.held);
+        if let Some(mut child) = self.child.take() {
+            end_gently(pid, &mut child, end_grace()).await;
+        }
+        drop(held);
+    }
+}
+
+impl Drop for ShortRun {
+    fn drop(&mut self) {
+        let pid = self.pid.take();
+        let cleanup = self.cleanup_dir.take();
+        let Some(mut child) = self.child.take() else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let held = std::mem::take(&mut self.held);
+            handle.spawn(async move {
+                end_gently(pid, &mut child, given_up_grace()).await;
+                drop(held);
+                if let Some(dir) = cleanup {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            });
+        } else if let Some(pid) = pid {
+            // (What it holds goes with it.)
+            kill_tree_detached(pid);
+        }
+    }
+}
+
+/// Spawn a command to end `pid` and everything it started without waiting for
+/// it (used from synchronous `Drop` when no async runtime is available).
+fn kill_tree_detached(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+/// A Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` bound to a
+/// spawned child process so that dropping the job terminates the child and any
+/// grandchild processes it spawned (including orphaned shells). On non-Windows
+/// platforms this is a zero-sized no-op (Unix uses `process_group(0)` with
+/// [`kill_tree`]).
+///
+/// During `shutdown()`, always close stdin and wait up to [`end_grace`] BEFORE
+/// dropping `ChildJob` so a vendor program can finish renewing its sign-in.
+pub struct ChildJob {
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+// SAFETY: a Win32 Job Object handle may be closed from any thread.
+unsafe impl Send for ChildJob {}
+#[cfg(windows)]
+// SAFETY: `ChildJob` never mutates through `&self`; the handle is closed once in `Drop`.
+unsafe impl Sync for ChildJob {}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct BasicLimits {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct ExtendedLimits {
+        pub basic: BasicLimits,
+        pub io_counters: [u64; 6],
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    pub(super) const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    pub(super) const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    extern "system" {
+        pub(super) fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        pub(super) fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        pub(super) fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub(super) fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+}
+
+impl ChildJob {
+    /// Create an anonymous Windows Job Object with `KILL_ON_JOB_CLOSE` and
+    /// assign `child` to it. Returns `None` on non-Windows or if assignment fails.
+    pub fn assign(child: &tokio::process::Child) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let raw = child.raw_handle()?;
+            let limits = win_job::ExtendedLimits {
+                basic: win_job::BasicLimits { limit_flags: win_job::KILL_ON_JOB_CLOSE, ..Default::default() },
+                ..Default::default()
+            };
+            // SAFETY: Win32 job creation and limit configuration with exact struct size;
+            // `raw` is the live child's process handle.
+            unsafe {
+                let handle = win_job::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = ChildJob { handle };
+                let size = std::mem::size_of::<win_job::ExtendedLimits>() as u32;
+                let set = win_job::SetInformationJobObject(
+                    job.handle,
+                    win_job::EXTENDED_LIMIT_INFORMATION,
+                    (&raw const limits).cast(),
+                    size,
+                );
+                (set != 0 && win_job::AssignProcessToJobObject(job.handle, raw.cast()) != 0).then_some(job)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is owned by this `ChildJob` and closed once.
+        unsafe {
+            win_job::CloseHandle(self.handle);
+        }
+    }
+}
+
 /// Stop a program and everything it started. On unix the program must
 /// have been started in a process group of its own (`process_group(0)`).
 pub async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
@@ -188,27 +442,7 @@ impl Drop for EndsTree {
     fn drop(&mut self) {
         let Some(pid) = self.pid else { return };
         // Not waited for: a drop cannot wait, and the command does it all.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        kill_tree_detached(pid);
     }
 }
 
@@ -250,6 +484,30 @@ pub fn find_program(spec: &ProviderSpec) -> Result<Program> {
     locate(spec).map(resolve)
 }
 
+/// Locate a provider's ACP executable: an explicit override (`bin_env`) first,
+/// then [`ProviderSpec::acp_bin`] when set (on `PATH` and the usual install
+/// folders), else the same executable as [`find_program`].
+pub fn find_acp(spec: &ProviderSpec) -> Result<Program> {
+    locate_acp(spec).map(resolve)
+}
+
+/// The file [`find_acp`] starts the ACP server from, as it was found.
+pub fn locate_acp(spec: &ProviderSpec) -> Result<PathBuf> {
+    if spec.acp_bin.is_empty() {
+        return locate(spec);
+    }
+    if let Some(path) = std::env::var_os(spec.bin_env).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(anyhow!("{} points to {}, which does not exist", spec.bin_env, path.display()));
+        }
+        return Ok(path);
+    }
+    which(spec.acp_bin).or_else(|| well_known(spec, spec.acp_bin)).ok_or_else(|| {
+        anyhow!("{} is not installed (looked for `{}`). {}", spec.name, spec.acp_bin, spec.install_hint)
+    })
+}
+
 /// The file [`find_program`] starts the CLI from, as it was found (an npm
 /// wrapper is not looked into): where it sits tells how it was installed.
 pub fn locate(spec: &ProviderSpec) -> Result<PathBuf> {
@@ -285,27 +543,103 @@ fn expand(place: &str) -> Option<PathBuf> {
     Some(PathBuf::from(out))
 }
 
-fn candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
-    if cfg!(windows) {
-        ["exe", "cmd", "bat"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).collect()
+/// Whether `path` points to a binary inside a macOS GUI application bundle
+/// (`*.app/Contents/MacOS/...`). Running `--version` on such a binary on macOS
+/// launches the vendor's desktop app instead of a CLI.
+pub fn is_macos_app_bundle_binary(path: &Path) -> bool {
+    let parts: Vec<std::borrow::Cow<'_, str>> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    parts.windows(3).any(|window| {
+        let app = window[0].as_ref();
+        app.len() > 4
+            && app.as_bytes()[app.len() - 4..].eq_ignore_ascii_case(b".app")
+            && window[1].eq_ignore_ascii_case("Contents")
+            && window[2].eq_ignore_ascii_case("MacOS")
+    })
+}
+
+/// Whether `path` or its canonical symlink target lives inside a macOS
+/// `*.app/Contents/MacOS/` bundle.
+pub(crate) fn is_macos_app_bundle_or_target(path: &Path) -> bool {
+    if is_macos_app_bundle_binary(path) {
+        return true;
+    }
+    std::fs::canonicalize(path).ok().is_some_and(|real| is_macos_app_bundle_binary(&real))
+}
+
+#[cfg(any(windows, test))]
+fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .unwrap_or("")
+        .split(';')
+        .map(|entry| entry.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    if parsed.is_empty() {
+        vec!["exe".into(), "cmd".into(), "bat".into()]
     } else {
-        vec![dir.join(name)]
+        parsed
+    }
+}
+
+#[cfg(windows)]
+fn pathext_extensions() -> Vec<String> {
+    parse_pathext(std::env::var("PATHEXT").ok().as_deref())
+}
+
+#[cfg(any(windows, test))]
+fn find_in_dir_with_exts(dir: &Path, name: &str, exts: &[String]) -> Option<PathBuf> {
+    for ext in exts {
+        let candidate = dir.join(format!("{name}.{ext}"));
+        if candidate.is_file() && !is_macos_app_bundle_or_target(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let entries: Vec<PathBuf> =
+        std::fs::read_dir(dir).ok()?.filter_map(|entry| entry.ok().map(|e| e.path())).collect();
+    for ext in exts {
+        let wanted = format!("{name}.{ext}");
+        if let Some(found) = entries.iter().find(|path| {
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| file.eq_ignore_ascii_case(&wanted))
+                && path.is_file()
+                && !is_macos_app_bundle_or_target(path)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let exts = pathext_extensions();
+        find_in_dir_with_exts(dir, name, &exts)
+    }
+    #[cfg(not(windows))]
+    {
+        let candidate = dir.join(name);
+        (candidate.is_file() && !is_macos_app_bundle_or_target(&candidate)).then_some(candidate)
     }
 }
 
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).flat_map(|dir| candidates(&dir, name)).find(|candidate| candidate.is_file())
+    std::env::split_paths(&path).find_map(|dir| find_in_dir(&dir, name))
 }
 
 /// The usual install folders, and the one the maker's own installer puts
 /// the program in (Codex's on Windows is on no `PATH` an engine that is
 /// already running has: it is found there right after Octet installed it).
 fn well_known(spec: &ProviderSpec, name: &str) -> Option<PathBuf> {
-    well_known_dirs(spec)
-        .into_iter()
-        .flat_map(|dir| candidates(&dir, name))
-        .find(|candidate| candidate.is_file())
+    well_known_dirs(spec).into_iter().find_map(|dir| find_in_dir(&dir, name))
 }
 
 /// The folders [`well_known`] looks in, in order.
@@ -352,16 +686,24 @@ pub fn resolve(path: PathBuf) -> Program {
 
 /// Extract `node_modules\…\x.js` from the text of an npm `.cmd` wrapper.
 fn npm_shim_script(text: &str) -> Option<String> {
-    let marker = "%dp0%\\";
-    let mut search = text;
-    while let Some(start) = search.find(marker) {
-        let rest = &search[start + marker.len()..];
+    let lower = text.to_ascii_lowercase();
+    let markers = ["%dp0%\\", "%~dp0\\"];
+    let mut offset = 0;
+    while offset < lower.len() {
+        let slice = &lower[offset..];
+        let next = markers
+            .iter()
+            .filter_map(|marker| slice.find(marker).map(|pos| (pos, marker.len())))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((pos, len)) = next else { break };
+        let start = offset + pos + len;
+        let rest = &text[start..];
         let end = rest.find('"').unwrap_or(rest.len());
         let candidate = rest[..end].trim();
         if candidate.to_ascii_lowercase().ends_with(".js") {
             return Some(candidate.to_string());
         }
-        search = rest;
+        offset = start;
     }
     None
 }
@@ -473,10 +815,213 @@ mod tests {
         assert!(closed.elapsed() < Duration::from_secs(1), "it took {:?} to end", closed.elapsed());
     }
 
+    #[tokio::test]
+    async fn end_gently_and_short_run_let_a_program_finish_when_its_input_closes() {
+        use tokio::io::AsyncWriteExt;
+
+        // `end_gently` drops any remaining stdin handle and waits for exit.
+        let mut child = reader_to_the_end();
+        let pid = child.id();
+        end_gently(pid, &mut child, Duration::from_secs(5)).await;
+        assert!(matches!(child.try_wait(), Ok(Some(status)) if status.success()));
+
+        // `ShortRun::end` lets a program whose input was closed exit by itself.
+        let mut run = ShortRun::new(reader_to_the_end());
+        let mut stdin = run.child().stdin.take().unwrap();
+        stdin.write_all(b"b\na\n").await.unwrap();
+        drop(stdin);
+        run.end().await;
+
+        // Dropping `ShortRun` inside the runtime hands the child to a task
+        // instead of cutting it off at once, and it finishes cleanly.
+        let mut run = ShortRun::new(reader_to_the_end());
+        let mut stdin = run.child().stdin.take().unwrap();
+        stdin.write_all(b"z\na\n").await.unwrap();
+        drop(stdin);
+        drop(run);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// What a `ShortRun` holds lives as long as its program, whether the run
+    /// is ended or given up, and goes at once when the run becomes a session.
+    #[tokio::test]
+    async fn what_a_short_run_holds_is_let_go_only_once_its_program_has_ended() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        /// Says when it is let go.
+        struct Held(Arc<AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        async fn let_go(gone: &AtomicBool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !gone.load(Ordering::SeqCst) {
+                assert!(tokio::time::Instant::now() < deadline, "never let go after the program ended");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        // Given up: the program runs on (its input is kept open here), and
+        // so does what it holds; once the program ends, it is let go.
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut run = ShortRun::new(reader_to_the_end()).holding(Held(gone.clone())).holding(());
+        let input = run.child().stdin.take().unwrap();
+        drop(run);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!gone.load(Ordering::SeqCst), "let go while the program still runs");
+        drop(input);
+        let_go(&gone).await;
+
+        // Ended: the same, while `end` waits for the program.
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut run = ShortRun::new(reader_to_the_end()).holding(Held(gone.clone()));
+        let input = run.child().stdin.take().unwrap();
+        let ending = tokio::spawn(run.end());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!gone.load(Ordering::SeqCst), "let go while the program still runs");
+        drop(input);
+        ending.await.unwrap();
+        assert!(gone.load(Ordering::SeqCst), "still held after `end`");
+
+        // Promoted to a session: let go at once, the program running on.
+        let gone = Arc::new(AtomicBool::new(false));
+        let run = ShortRun::new(reader_to_the_end()).holding(Held(gone.clone()));
+        let mut child = run.into_child();
+        assert!(gone.load(Ordering::SeqCst), "still held by a run that became a session");
+        drop(child.stdin.take());
+        let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert!(matches!(ended, Ok(Ok(status)) if status.success()), "{ended:?}");
+    }
+
     #[test]
     fn reads_npm_wrappers() {
         let text = "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
         assert_eq!(npm_shim_script(text).as_deref(), Some("node_modules\\@openai\\codex\\bin\\codex.js"));
+        let upper = "@ECHO off\r\n\"%_prog%\" \"%DP0%\\node_modules\\@openai\\codex\\bin\\Codex.JS\" %*\r\n";
+        assert_eq!(npm_shim_script(upper).as_deref(), Some("node_modules\\@openai\\codex\\bin\\Codex.JS"));
+        let tilde = "@ECHO off\r\nnode \"%~dp0\\node_modules\\@anthropic-ai\\claude\\cli.js\" %*\r\n";
+        assert_eq!(npm_shim_script(tilde).as_deref(), Some("node_modules\\@anthropic-ai\\claude\\cli.js"));
         assert_eq!(npm_shim_script("@echo off\r\nfoo.exe %*"), None);
+    }
+
+    #[test]
+    fn macos_app_bundle_binaries_are_rejected() {
+        assert!(!is_macos_app_bundle_binary(Path::new("/usr/local/bin/claude")));
+        assert!(!is_macos_app_bundle_binary(Path::new("~/.local/bin/codex")));
+        assert!(!is_macos_app_bundle_binary(Path::new(r"C:\Users\me\AppData\Local\agy\bin\agy.exe")));
+        assert!(!is_macos_app_bundle_binary(Path::new("/Applications/Codex.app/Contents/Resources/cli")));
+        assert!(is_macos_app_bundle_binary(Path::new("/Applications/Codex.app/Contents/MacOS/Codex")));
+        assert!(is_macos_app_bundle_binary(Path::new("/Applications/Claude.app/Contents/MacOS/claude")));
+        assert!(is_macos_app_bundle_binary(Path::new("/Users/me/Apps/Tool.APP/contents/macos/helper/bin")));
+    }
+
+    #[test]
+    fn pathext_and_case_insensitive_lookup_work() {
+        assert_eq!(parse_pathext(Some(".COM;.EXE;.CMD")), vec!["com", "exe", "cmd"]);
+        assert_eq!(parse_pathext(Some("")), vec!["exe", "cmd", "bat"]);
+        assert_eq!(parse_pathext(None), vec!["exe", "cmd", "bat"]);
+
+        let dir = std::env::temp_dir().join(format!("octet-pathext-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("CLAUDE.CMD");
+        std::fs::write(&file, "@echo off\r\n").unwrap();
+        let exts = parse_pathext(Some(".EXE;.CMD"));
+        let found = find_in_dir_with_exts(&dir, "claude", &exts).expect("should find CLAUDE.CMD");
+        assert!(found.file_name().unwrap().to_string_lossy().eq_ignore_ascii_case("claude.cmd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_acp_respects_bin_env_and_separate_acp_bin() {
+        // Without `bin_env` set, `find_acp` looks for `acp_bin` and names it
+        // in the install hint, while `find_program` looks for `bin`.
+        let missing = ProviderSpec {
+            bin: "octet-test-missing-main-bin",
+            acp_bin: "octet-test-missing-acp-bin",
+            bin_env: "OCTET_TEST_UNSET_ACP_BIN_ENV",
+            ..crate::provider::VIBE
+        };
+        let acp_err = find_acp(&missing).unwrap_err().to_string();
+        assert!(acp_err.contains("Mistral Vibe"), "{acp_err}");
+        assert!(acp_err.contains("octet-test-missing-acp-bin"), "{acp_err}");
+        assert!(acp_err.contains(missing.install_hint), "{acp_err}");
+        let main_err = find_program(&missing).unwrap_err().to_string();
+        assert!(main_err.contains("octet-test-missing-main-bin"), "{main_err}");
+
+        // With `bin_env` set to an existing file, `find_acp` respects `bin_env`
+        // first even when `acp_bin` is non-empty.
+        let dir = std::env::temp_dir().join(format!("octet-find-acp-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-vibe-acp.exe");
+        std::fs::write(&fake, b"").unwrap();
+        let env_var = "OCTET_TEST_FIND_ACP_OVERRIDE_BIN";
+        std::env::set_var(env_var, &fake);
+        let overridden = ProviderSpec {
+            bin: "octet-test-missing-main-bin",
+            acp_bin: "octet-test-missing-acp-bin",
+            bin_env: env_var,
+            ..crate::provider::VIBE
+        };
+        let program = find_acp(&overridden).expect("bin_env override should win");
+        assert_eq!(program.exe, fake);
+        std::env::remove_var(env_var);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // With `VIBE` fenced by `.cargo/config.toml` (`OCTET_VIBE_BIN`),
+        // `find_acp(&VIBE)` respects the fence and fails cleanly.
+        let fenced = find_acp(&crate::provider::VIBE).unwrap_err().to_string();
+        assert!(fenced.contains("OCTET_VIBE_BIN"), "{fenced}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn child_job_kills_orphaned_grandchild_on_drop() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru; Write-Output $p.Id",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000);
+        let mut child = cmd.spawn().expect("spawn parent powershell");
+        let job = ChildJob::assign(&child).expect("assign child to ChildJob");
+
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines();
+        let pid_line = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+            .await
+            .expect("read grandchild pid in time")
+            .expect("io ok")
+            .expect("got pid line");
+        let grandchild_pid: u32 = pid_line.trim().parse().expect("valid pid");
+        // Wait for parent powershell to exit cleanly on its own (leaving grandchild orphaned).
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("parent exits in time")
+            .expect("wait ok");
+        assert!(status.success());
+        assert!(
+            octet_core::proc::is_alive(grandchild_pid),
+            "grandchild should still be alive before job drop"
+        );
+
+        // Dropping ChildJob must terminate the orphaned grandchild promptly.
+        drop(job);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while octet_core::proc::is_alive(grandchild_pid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "grandchild {grandchild_pid} still alive after ChildJob drop"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }

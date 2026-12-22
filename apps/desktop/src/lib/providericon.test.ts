@@ -27,6 +27,7 @@ describe("providerMark", () => {
 
   it("falls back to two letters, from the name when there is one", () => {
     expect(providerMark("kimi")).toEqual({ letters: "KI" });
+    expect(providerMark("kiro", "Kiro")).toEqual({ letters: "KI" });
     expect(providerMark("gemini-api", "Gemini API")).toEqual({ letters: "GA" });
     expect(providerMark("moonshot-api")).toEqual({ letters: "MA" });
     expect(providerMark("someday", "  ")).toEqual({ letters: "SO" });

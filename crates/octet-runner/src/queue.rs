@@ -81,6 +81,7 @@ impl Queue {
             prompt: message.prompt,
             attachments: message.attachments,
             by_octet: message.by_octet,
+            queued_at: Some(QueuedMessage::now()),
         }
     }
 
@@ -196,6 +197,32 @@ mod tests {
         );
         assert_eq!(items[1].prompt, None, "what the AI is given changes too");
         assert_eq!(items[1].attachments, [Attachment::of("/work/shot.png")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_messages_stamp_queued_at_preserve_on_edit_and_load_legacy_without_it() {
+        let dir = std::env::temp_dir().join(format!("octet-queue-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.json");
+
+        // Legacy queue.json without queued_at deserializes cleanly as None.
+        std::fs::write(&path, r#"{"next_id":1,"items":[{"id":1,"text":"legacy"}]}"#).unwrap();
+        let mut queue = Queue::load(&path);
+        assert_eq!(queue.items().len(), 1);
+        assert_eq!(queue.items()[0].queued_at, None);
+
+        // New push stamps queued_at and preserves it across edit and reload.
+        queue.push(Message::plain("fresh".into()));
+        let stamped_at = queue.items()[1].queued_at;
+        assert!(stamped_at.is_some());
+        assert!(queue.edit(2, "edited".into(), None));
+        assert_eq!(queue.items()[1].queued_at, stamped_at);
+        queue.save();
+
+        let reloaded = Queue::load(&path);
+        assert_eq!(reloaded.items()[0].queued_at, None);
+        assert_eq!(reloaded.items()[1].queued_at, stamped_at);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -181,6 +181,8 @@ pub struct App {
     side_results: Option<mpsc::UnboundedReceiver<Side>>,
     /// The conversation of every thread opened in this window.
     pub views: HashMap<String, Transcript>,
+    /// Unsent typed drafts per thread (or `"__new__"` for the new thread).
+    drafts: HashMap<String, String>,
     /// Threads that finished or asked something while not on screen.
     pub unread: HashSet<String>,
     pub input: Input,
@@ -229,6 +231,7 @@ impl App {
             side,
             side_results: Some(side_results),
             views: HashMap::new(),
+            drafts: HashMap::new(),
             unread: HashSet::new(),
             input: Input::default(),
             attached: Vec::new(),
@@ -579,9 +582,12 @@ impl App {
     fn remove_thread(&mut self, id: &str) {
         self.threads.retain(|thread| thread.meta.id != id);
         self.views.remove(id);
+        self.drafts.remove(id);
         self.unread.remove(id);
         if self.current.as_deref() == Some(id) {
             self.current = None;
+            let restored = self.drafts.get(NEW_DRAFT_KEY).map(String::as_str).unwrap_or("");
+            self.input.set(restored);
             self.scroll = 0;
         }
         self.sync_sidebar();
@@ -598,7 +604,8 @@ impl App {
             Some(existing) => {
                 let before = existing.meta.status;
                 let now = snapshot.meta.status;
-                let finished = before.is_busy() && !now.is_busy();
+                let interrupted = snapshot.meta.last_stop == Some(octet_core::event::StopReason::Interrupted);
+                let finished = before.is_busy() && !now.is_busy() && !interrupted;
                 let asks = now == ThreadStatus::WaitingApproval && before != ThreadStatus::WaitingApproval;
                 if (finished || asks) && !on_screen && snapshot.meta.parent.is_none() {
                     self.unread.insert(id);
@@ -627,6 +634,7 @@ impl App {
             self.views.insert(id.to_string(), Transcript::from_events(&events));
             self.upsert(snapshot);
         }
+        switch_draft(&mut self.drafts, &mut self.input, self.current.as_deref(), Some(id));
         self.current = Some(id.to_string());
         self.unread.remove(id);
         // A thread this window already follows keeps its mark for the other
@@ -642,6 +650,7 @@ impl App {
     }
 
     async fn new_thread(&mut self) {
+        switch_draft(&mut self.drafts, &mut self.input, self.current.as_deref(), None);
         self.current = None;
         self.scroll = 0;
         self.focus = Focus::Input;
@@ -707,6 +716,9 @@ impl App {
         let id = thread.meta.id.clone();
         self.upsert(thread);
         self.open(&id).await?;
+        if let Some(pending) = self.drafts.remove(NEW_DRAFT_KEY) {
+            self.input.set(&pending);
+        }
         Ok(id)
     }
 
@@ -739,7 +751,7 @@ impl App {
                 self.settings = settings;
                 self.refresh_slash_names().await;
             }
-            Notification::Alert { thread, title, text } => {
+            Notification::Alert { thread, title, text, .. } => {
                 self.bell = true;
                 // What happens in the open thread is on screen already.
                 if thread.is_none() || thread != self.current {
@@ -756,6 +768,7 @@ impl App {
             Notification::Automations(_) => {}
             // The terminal never asks for the projects, so is never told.
             Notification::Projects(_) => {}
+            Notification::ProjectFilesKept { .. } => {}
             Notification::ProjectWork { .. } => {}
             Notification::GithubAccounts(_) => {}
             // A project's servers are a command of their own (`octet server`).
@@ -798,6 +811,12 @@ impl App {
             // What is signed in on the other machines is offered in the app
             // and by `octet account list`.
             Notification::AccountsElsewhere(_) => {}
+            // Synced composer drafts are used by the desktop/phone UI.
+            Notification::ThreadDraft { .. } => {}
+            // Silent helper notices also arrive as `EventKind::HelperSilent` in the parent transcript.
+            Notification::HelperSilent { .. } => {}
+            // Port forwarding notifications are consumed by the local forwarder.
+            Notification::PortData { .. } | Notification::PortClosed { .. } => {}
         }
     }
 
@@ -2221,6 +2240,30 @@ fn files_starting_with(dir: &Path, typed: &str) -> Vec<(String, bool)> {
     found
 }
 
+const NEW_DRAFT_KEY: &str = "__new__";
+
+/// Save the current thread's unsent text and restore the target thread's draft.
+fn switch_draft(
+    drafts: &mut HashMap<String, String>,
+    input: &mut Input,
+    from: Option<&str>,
+    to: Option<&str>,
+) {
+    if from == to {
+        return;
+    }
+    let from_key = from.unwrap_or(NEW_DRAFT_KEY);
+    let current = input.text().to_string();
+    if current.is_empty() {
+        drafts.remove(from_key);
+    } else {
+        drafts.insert(from_key.to_string(), current);
+    }
+    let to_key = to.unwrap_or(NEW_DRAFT_KEY);
+    let restored = drafts.get(to_key).map(String::as_str).unwrap_or("");
+    input.set(restored);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2282,5 +2325,38 @@ mod tests {
         );
         assert_eq!(files_starting_with(&dir, ".s"), [(".secret".to_string(), false)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preserves_unsent_drafts_when_switching_threads() {
+        let mut drafts = HashMap::new();
+        let mut input = Input::default();
+
+        // Type in new thread, then switch to thread A.
+        input.set("draft for new");
+        switch_draft(&mut drafts, &mut input, None, Some("t-a"));
+        assert_eq!(input.text(), "");
+        assert_eq!(drafts.get(NEW_DRAFT_KEY).map(String::as_str), Some("draft for new"));
+
+        // Type in thread A, switch to thread B.
+        input.set("draft for A");
+        switch_draft(&mut drafts, &mut input, Some("t-a"), Some("t-b"));
+        assert_eq!(input.text(), "");
+        assert_eq!(drafts.get("t-a").map(String::as_str), Some("draft for A"));
+
+        // Type in thread B, switch back to thread A.
+        input.set("draft for B");
+        switch_draft(&mut drafts, &mut input, Some("t-b"), Some("t-a"));
+        assert_eq!(input.text(), "draft for A");
+
+        // Clear thread A's draft and switch back to thread B.
+        input.set("");
+        switch_draft(&mut drafts, &mut input, Some("t-a"), Some("t-b"));
+        assert_eq!(input.text(), "draft for B");
+        assert!(!drafts.contains_key("t-a"));
+
+        // Switch back to new thread.
+        switch_draft(&mut drafts, &mut input, Some("t-b"), None);
+        assert_eq!(input.text(), "draft for new");
     }
 }

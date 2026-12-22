@@ -491,6 +491,7 @@ async fn every_request_is_held_to_the_device_and_to_the_machines_switch() {
         device: false,
         account: None,
         code_free: true,
+        again: None,
     };
     let Ok(Response::SignIn(step)) = remote.ask(asked).await else { panic!("the sign-in did not begin") };
     assert!(!step.opened && step.wants_code && step.why_code.is_none(), "{step:?}");

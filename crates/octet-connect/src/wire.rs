@@ -604,6 +604,8 @@ pub enum Up {
     /// ignored. Sent only to a hub whose `welcome` lists [`ALERTS`].
     Alert {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
         title: String,
         text: String,
@@ -774,6 +776,8 @@ pub enum Down {
     /// called in the Connect at this moment. Never to the machine itself,
     /// never to a device that waits to be let in; the hub keeps none.
     Alert {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         machine: String,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

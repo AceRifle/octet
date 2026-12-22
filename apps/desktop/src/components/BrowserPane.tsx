@@ -16,6 +16,8 @@ import {
 } from "react";
 
 import { addressFor, COULD_NOT_OPEN, isLoopbackHost } from "../lib/addressbar";
+import { displayForwardedUrl, forwardedUrl, parseLoopbackPort } from "../lib/portforward";
+import { isImeEvent } from "../lib/ime";
 import {
   ABOUT_TITLE,
   aboutLines,
@@ -127,6 +129,7 @@ import {
   zoomBrowser,
   canKeepSignIns,
   canListServers,
+  canPortForward,
   canSetUpBrowser,
   cancelBrowserInstall,
   chooseBrowserTab,
@@ -135,6 +138,7 @@ import {
   connectionOf,
   followBrowser,
   forgetSignIns,
+  getState,
   goInBrowser,
   installBrowser,
   keepSignedIn,
@@ -145,6 +149,8 @@ import {
   onBrowserFrame,
   openInBrowser,
   openLink,
+  portForwardStart,
+  portForwardStop,
   remember,
   remembered,
   localServersOf,
@@ -263,6 +269,7 @@ function PageQuestion({
           aria-label="Your answer to the page"
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
+            if (isImeEvent(event)) return;
             if (event.key === "Enter") void answer(true);
           }}
         />
@@ -1409,6 +1416,7 @@ function EmptyView({
   servers,
   canOpen,
   onOpen,
+  onOpenLocal,
   onRemove,
 }: {
   sentence: string;
@@ -1416,6 +1424,7 @@ function EmptyView({
   servers: ServerEntry[];
   canOpen: boolean;
   onOpen: (address: string) => void;
+  onOpenLocal?: (server: ServerEntry) => void;
   onRemove: (address: string) => void;
 }) {
   if (recent.length === 0 && servers.length === 0) {
@@ -1472,20 +1481,31 @@ function EmptyView({
               {servers.map((server) => {
                 const row = serverRow(server);
                 return (
-                  <button
-                    key={server.port}
-                    type="button"
-                    className="discovery-row"
-                    disabled={!canOpen}
-                    aria-label={canOpen ? `Open ${server.label}` : undefined}
-                    onClick={() => onOpen(server.address)}
-                  >
-                    <BrowserMockup />
-                    <span className="discovery-row-text">
-                      <span className="discovery-row-title">{row.title}</span>
-                      <span className="discovery-row-about">{row.description}</span>
-                    </span>
-                  </button>
+                  <div key={server.port} className="discovery-row-wrap">
+                    <button
+                      type="button"
+                      className="discovery-row"
+                      disabled={!canOpen && onOpenLocal === undefined}
+                      aria-label={canOpen || onOpenLocal !== undefined ? `Open ${server.label}` : undefined}
+                      onClick={() => (canOpen ? onOpen(server.address) : onOpenLocal?.(server))}
+                    >
+                      <BrowserMockup />
+                      <span className="discovery-row-text">
+                        <span className="discovery-row-title">{row.title}</span>
+                        <span className="discovery-row-about">{row.description}</span>
+                      </span>
+                    </button>
+                    {onOpenLocal !== undefined && (
+                      <button
+                        type="button"
+                        className="discovery-row-local"
+                        title="Open in this computer's browser via Connect"
+                        onClick={() => onOpenLocal(server)}
+                      >
+                        Open on this computer
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -1502,14 +1522,22 @@ const toldSaid = new Map<string, string>();
 
 export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClose: () => void }) {
   const id = thread.meta.id;
-  const browser = useStore((state) => browserOf(state, id));
+  const [forwarded, setForwarded] = useState<{
+    machineId: string;
+    machineName: string;
+    remotePort: number;
+    localPort: number;
+    path: string;
+  } | null>(null);
+  const browserId = forwarded !== null ? `fwd:${id}` : id;
+  const browser = useStore((state) => browserOf(state, browserId));
   const machine = useStore((state) => machineOf(state, id));
   const home = useStore((state) => state.home[id] ?? null);
   const rights = useStore((state) => state.connect?.rights ?? null);
-  const connection = useStore((state) => connectionOf(state, id));
-  const opening = useStore((state) => state.browserOpening[id] === true);
-  const problem = useStore((state) => state.browserProblem[id] ?? null);
-  const chosen = useStore((state) => state.browserTab[id]);
+  const connection = useStore((state) => connectionOf(state, browserId));
+  const opening = useStore((state) => state.browserOpening[browserId] === true);
+  const problem = useStore((state) => state.browserProblem[browserId] ?? null);
+  const chosen = useStore((state) => state.browserTab[browserId]);
   const nobody = useStore((state) => (machine === undefined && onPhone() ? nobodyHere(state) : null));
   const narrow = useNarrow();
   const hidden = useHidden();
@@ -1517,6 +1545,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const mayAct = offered.change;
   const kind = machine !== undefined ? awayKind(machine) : null;
   const away = kind !== null && machine !== undefined ? awayLine(machine.name, kind) : nobody;
+  const canForwardRemote = useStore((from) => canPortForward(from, machine?.id));
+  const canForwardHere = machine !== undefined && atTheComputer() && mayAct && canForwardRemote && away === null;
   const { tabs, current, state } = browser;
   const offers = offersFor(mayAct, state, tabs.length);
   const shown = shownTab(tabs, current, chosen);
@@ -1527,7 +1557,7 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const said = (state?.said ?? "").trim();
   const shows = paneShows({
     away,
-    known: browser.heard === connection && browser.heard !== 0,
+    known: forwarded !== null ? true : browser.heard === connection && browser.heard !== 0,
     tabs: tabs.length,
     opening,
     refused: tabs.length === 0 ? problem : null,
@@ -1535,10 +1565,10 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
     mayAct,
   });
   const listsServers = useStore((from) => canListServers(from, id));
-  const keepsSignIns = useStore((from) => canKeepSignIns(from, id));
+  const keepsSignIns = useStore((from) => canKeepSignIns(from, browserId));
   const servers = useServers(id, listsServers && !hidden && away === null, connection);
   const entries = serverEntries(servers);
-  const serving = serverOffers(listsServers, mayAct, offers.open);
+  const serving = serverOffers(listsServers, mayAct, offers.open || canForwardHere);
   const kept = keptOffers(keepsSignIns, mayAct, state);
   // Which browser the thread's computer uses: asked while no page is open.
   const setsUp = useStore((from) => canSetUpBrowser(from, id));
@@ -1547,12 +1577,31 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   // The computer by the name the person gave it in Connect (on a phone, the one that stands in); else as it calls itself.
   const standIn = useStore((from) => standInName(from));
   const machineName = machine?.name ?? standIn ?? (setup.status?.machine || "this computer");
-  const setupNow = setsUp && noPage ? setupShows({ setup, machine: machineName, mayAct }) : ({ kind: "none" } as const);
+  const setupNow = setsUp && noPage && forwarded === null ? setupShows({ setup, machine: machineName, mayAct }) : ({ kind: "none" } as const);
   const blocked = setupBlocks(setupNow);
   const noBrowserSaid = problem !== null && problem.startsWith(NO_BROWSER_SAID);
   useEffect(() => {
-    if (setsUp && noPage) void loadBrowserStatus(id);
-  }, [id, setsUp, noPage, connection, noBrowserSaid]);
+    if (setsUp && noPage && forwarded === null) void loadBrowserStatus(id);
+  }, [id, setsUp, noPage, connection, noBrowserSaid, forwarded]);
+
+  // Keep a ref to the active forward so unmount / thread change / disconnect always tears it down.
+  const forwardedRef = useRef(forwarded);
+  forwardedRef.current = forwarded;
+  const stopForwarded = () => {
+    const active = forwardedRef.current;
+    if (active === null) return;
+    forwardedRef.current = null;
+    setForwarded(null);
+    const fwdId = `fwd:${id}`;
+    for (const openTab of browserOf(getState(), fwdId).tabs) {
+      void closeBrowserTab(fwdId, openTab.id);
+    }
+    void portForwardStop(active.machineId, active.remotePort);
+  };
+  useEffect(() => {
+    if (away !== null && forwardedRef.current !== null) stopForwarded();
+  }, [away]);
+  useEffect(() => () => stopForwarded(), [id]);
 
   const [newTab, setNewTab] = useState(false);
   const [draft, setDraft] = useState("");
@@ -1575,7 +1624,7 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const pageShown = shows.kind === "page" && !newTab && tab !== undefined;
 
   // ── the browser's more (`browser_more`): stop, hard reload, zoom, find, a screenshot ──
-  const more = useStore((from) => canBrowseMore(from, id));
+  const more = useStore((from) => canBrowseMore(from, browserId));
   const zoom = zoomOf(state);
   const pageLoading = more && pageShown && tab?.loading === true;
   /** The find bar: 0 closed; else open, and each Ctrl+F asks its field to take the keyboard again. */
@@ -1597,15 +1646,15 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const zoomTo = (percent: number | null) => {
     if (percent === null || percent === zoomFrom()) return;
     zoomAsked.current = { percent, at: Date.now() };
-    void zoomBrowser(id, percent);
+    void zoomBrowser(browserId, percent);
   };
   const zoomStep = (step: "in" | "out" | "reset") => zoomTo(step === "in" ? zoomIn(zoomFrom()) : step === "out" ? zoomOut(zoomFrom()) : 100);
-  const hardReload = () => tab && void loads(goInBrowser(id, tab.id, { hard_reload: {} }));
+  const hardReload = () => tab && void loads(goInBrowser(browserId, tab.id, { hard_reload: {} }));
   const shoot = async () => {
     if (tab === undefined || shooting) return;
     setShooting(true);
     try {
-      await takeBrowserShot(id, tab.id, tab.url);
+      await takeBrowserShot(browserId, tab.id, tab.url);
     } finally {
       setShooting(false);
     }
@@ -1644,6 +1693,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const seenUrls = useRef(new Set<string>());
   const urls = tabs.map((entry) => entry.url).join("\n");
   useEffect(() => {
+    // Do not persist ephemeral 127.0.0.1:<localPort> URLs from a forwarded session into recent history.
+    if (forwarded !== null) return;
     const fresh = tabs.map((entry) => entry.url).filter((url) => !seenUrls.current.has(url));
     if (fresh.length === 0) return;
     for (const url of fresh) seenUrls.current.add(url);
@@ -1651,7 +1702,7 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
     for (const url of fresh) list = withRecent(list, url);
     remember(recentAt, list);
     setRecent(list);
-  }, [urls, recentAt]);
+  }, [urls, recentAt, forwarded]);
   const forgetRecent = (url: string) => {
     const list = withoutRecent(recentFrom(remembered(recentAt)), url);
     remember(recentAt, list);
@@ -1663,11 +1714,11 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
     if (problem === null) return;
     // The download in the pane says it better than "no browser was found".
     if (!(setsUp && problem.startsWith(NO_BROWSER_SAID))) toast("error", problem, addressing.current ? { title: COULD_NOT_OPEN } : {});
-    clearBrowserProblem(id);
+    clearBrowserProblem(browserId);
   }, [problem]);
   useEffect(() => {
-    const before = toldSaid.get(id);
-    toldSaid.set(id, said);
+    const before = toldSaid.get(browserId);
+    toldSaid.set(browserId, said);
     // What was said before the pane opened stays unsaid; with no page open, the empty pane says it.
     if (before !== undefined && said !== "" && said !== before && tabs.length > 0) toast("info", said);
   }, [said]);
@@ -1693,12 +1744,12 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
   const schemeNow = schemeShown(scheme, state?.dark, systemDark);
   useEffect(() => {
     if (scheme !== "system" || !offers.use || state === null) return;
-    if ((state.dark === true) !== systemDark) void setBrowserSize(id, { dark: systemDark });
+    if ((state.dark === true) !== systemDark) void setBrowserSize(browserId, { dark: systemDark });
   }, [scheme, systemDark, offers.use]);
   const chooseScheme = (choice: Scheme) => {
     setScheme(choice);
     remember(SCHEME_KEY + id, choice);
-    void setBrowserSize(id, { dark: schemeDark(choice, systemDark) });
+    void setBrowserSize(browserId, { dark: schemeDark(choice, systemDark) });
   };
 
   /** Something that loads a page: the loading bar shows until it is done. */
@@ -1711,14 +1762,59 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
     }
   };
 
-  /** Open an address: in the tab shown (the person has the browser), else in a new tab (the thread's first page gives the person the browser). */
-  const openAddress = async (address: string) => {
+  /** Forward a remote Connect loopback port to 127.0.0.1 and open it in this computer's browser pane. */
+  const openForwarded = async (remotePort: number, path: string) => {
+    if (machine === undefined) return;
     addressing.current = true;
     try {
-      if (tab !== undefined && !newTab && offers.use) {
-        await loads(goInBrowser(id, tab.id, { address: { address } }));
+      const localPort = await loads(portForwardStart(machine.id, remotePort));
+      const prev = forwardedRef.current;
+      if (prev !== null && (prev.machineId !== machine.id || prev.remotePort !== remotePort)) {
+        void portForwardStop(prev.machineId, prev.remotePort);
+      }
+      const next = {
+        machineId: machine.id,
+        machineName: machine.name,
+        remotePort,
+        localPort,
+        path,
+      };
+      forwardedRef.current = next;
+      setForwarded(next);
+      const target = forwardedUrl(localPort, path);
+      const fwdId = `fwd:${id}`;
+      if (prev !== null && tab !== undefined && !newTab && offers.use) {
+        await loads(goInBrowser(fwdId, tab.id, { address: { address: target } }));
+      } else if (await loads(openInBrowser(fwdId, target))) {
+        setNewTab(false);
+        requestAnimationFrame(() => keys.current?.focus({ preventScroll: true }));
+      }
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : String(err), { title: COULD_NOT_OPEN });
+    } finally {
+      addressing.current = false;
+    }
+  };
+
+  /** Open an address: in the tab shown (the person has the browser), else in a new tab (the thread's first page gives the person the browser). */
+  const openAddress = async (address: string) => {
+    const loopback = canForwardHere ? parseLoopbackPort(address) : null;
+    if (loopback !== null && (blocked || noBrowserSaid || forwardedRef.current !== null)) {
+      await openForwarded(loopback.port, loopback.path);
+      return;
+    }
+    const wasForwarded = forwardedRef.current !== null;
+    if (wasForwarded) {
+      // Navigating to a non-loopback URL leaves forwarding and opens on the thread's own browser.
+      stopForwarded();
+    }
+    const targetThread = wasForwarded ? id : browserId;
+    addressing.current = true;
+    try {
+      if (!wasForwarded && tab !== undefined && !newTab && offers.use) {
+        await loads(goInBrowser(targetThread, tab.id, { address: { address } }));
       } else if (offers.open) {
-        if (await loads(openInBrowser(id, address))) {
+        if (await loads(openInBrowser(targetThread, address))) {
           setNewTab(false);
           requestAnimationFrame(() => keys.current?.focus({ preventScroll: true }));
         }
@@ -1781,10 +1877,20 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
     pageLoading,
     savesFiles: savesFiles(atTheComputer()),
   });
-  const shownUrl = pageShown && tab.url !== "about:blank" ? tab.url : "";
-  // "Open in your own browser": a page of this computer only from this computer (elsewhere it would be the wrong one).
+  const shownUrl = (() => {
+    if (!pageShown || tab.url === "about:blank") return "";
+    if (forwarded !== null) {
+      const parsed = parseLoopbackPort(tab.url);
+      if (parsed !== null && parsed.port === forwarded.localPort) {
+        return displayForwardedUrl(forwarded.remotePort, forwarded.machineName, parsed.path);
+      }
+    }
+    return tab.url;
+  })();
+  // "Open in your own browser": a page of this computer (or forwarded to 127.0.0.1 here) only from this computer.
   const openOwn = (() => {
     if (!pageShown || !/^https?:\/\//i.test(tab.url)) return false;
+    if (forwarded !== null && !phone) return true;
     if (machine === undefined && !phone) return true;
     try {
       return !isLoopbackHost(new URL(tab.url).hostname);
@@ -1792,6 +1898,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
       return false;
     }
   })();
+  const remoteLoopbackOnPage =
+    forwarded === null && canForwardHere && pageShown ? parseLoopbackPort(tab.url) : null;
   const groups = moreMenu({
     page: shows.kind === "page",
     mayAct,
@@ -1851,9 +1959,9 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
         canClose={offers.use}
         onChoose={(tabId) => {
           setNewTab(false);
-          chooseBrowserTab(id, tabId);
+          chooseBrowserTab(browserId, tabId);
         }}
-        onCloseTab={(tabId) => void closeBrowserTab(id, tabId)}
+        onCloseTab={(tabId) => void closeBrowserTab(browserId, tabId)}
         newTab={newTab}
         onCancelNew={() => setNewTab(false)}
         onClosePane={onClose}
@@ -1876,8 +1984,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
           }}
         >
           <div className="browser-nav" role="group" aria-label="Navigation">
-            <BarButton icon="left" label="Back" disabled={!bar.nav} onClick={() => tab && void loads(goInBrowser(id, tab.id, { back: {} }))} />
-            <BarButton icon="arrow-right" label="Forward" disabled={!bar.nav} onClick={() => tab && void loads(goInBrowser(id, tab.id, { forward: {} }))} />
+            <BarButton icon="left" label="Back" disabled={!bar.nav} onClick={() => tab && void loads(goInBrowser(browserId, tab.id, { back: {} }))} />
+            <BarButton icon="arrow-right" label="Forward" disabled={!bar.nav} onClick={() => tab && void loads(goInBrowser(browserId, tab.id, { forward: {} }))} />
             <BarButton
               icon="refresh-cw"
               label={bar.refresh === "stop" ? "Stop" : bar.refresh === "loading" ? "Loading…" : "Refresh"}
@@ -1886,8 +1994,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
               onClick={() => {
                 if (tab === undefined) return;
                 // T3 Code's: while the page loads the button stops it.
-                if (bar.refresh === "stop") void stopBrowserPage(id, tab.id);
-                else void loads(goInBrowser(id, tab.id, { reload: {} }));
+                if (bar.refresh === "stop") void stopBrowserPage(browserId, tab.id);
+                else void loads(goInBrowser(browserId, tab.id, { reload: {} }));
               }}
             />
           </div>
@@ -1927,9 +2035,19 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
                 }
               }}
             />
-            {openOwn && !focused && (
+            {(openOwn || remoteLoopbackOnPage !== null) && !focused && (
               <span className="browser-address-end">
-                <BarButton icon="external-link" label="Open in your own browser" onClick={() => tab && void openLink(tab.url)} />
+                {remoteLoopbackOnPage !== null && (
+                  <BarButton
+                    icon="radio-tower"
+                    label="Open on this computer"
+                    title="Open on this computer via Connect"
+                    onClick={() => void openForwarded(remoteLoopbackOnPage.port, remoteLoopbackOnPage.path)}
+                  />
+                )}
+                {openOwn && (
+                  <BarButton icon="external-link" label="Open in your own browser" onClick={() => tab && void openLink(tab.url)} />
+                )}
               </span>
             )}
           </div>
@@ -1951,7 +2069,7 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
               pressed={bar.take.pressed}
               disabled={bar.take.disabled}
               className={nudged && offers.takeOver ? "bbtn-nudged" : undefined}
-              onClick={() => void takeBrowser(id, !bar.take!.pressed)}
+              onClick={() => void takeBrowser(browserId, !bar.take!.pressed)}
             />
           )}
           <MoreMenu
@@ -1972,9 +2090,20 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
         </form>
         <div className="browser-loading" data-loading={loading || pageLoading} aria-hidden="true" />
       </div>
+      {forwarded !== null && (
+        <div className="browser-forwarded" role="status">
+          <span className="browser-forwarded-label">
+            <Icon name="radio-tower" size={12} />
+            Via Connect from {forwarded.machineName} (localhost:{forwarded.remotePort})
+          </span>
+          <button type="button" className="browser-forwarded-stop" onClick={stopForwarded}>
+            Stop forwarding
+          </button>
+        </div>
+      )}
       {showDevice && (
         <DeviceBar
-          thread={id}
+          thread={browserId}
           state={state}
           enabled={offers.use}
           onClose={() => {
@@ -1989,8 +2118,8 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
         {pageShown && (
           <>
             <Picture
-              key={tab.id}
-              thread={id}
+              key={`${browserId}-${tab.id}`}
+              thread={browserId}
               tab={tab.id}
               page={page}
               seen={follows({ open: true, selected: true, hidden, away: away !== null, tab: shown })}
@@ -2001,13 +2130,21 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
               onLeave={() => field.current?.focus()}
               keysRef={keys}
             />
-            {dialog !== undefined && <PageQuestion dialog={dialog} thread={id} canAnswer={offers.use} canTakeOver={offers.takeOver} />}
+            {dialog !== undefined && <PageQuestion dialog={dialog} thread={browserId} canAnswer={offers.use} canTakeOver={offers.takeOver} />}
             {more && <ZoomIndicator percent={zoom} />}
-            {findOpen && <FindBar key={`find-${tab.id}`}thread={id} tab={tab.id} focusAsk={finding} enabled={offers.use} onClose={closeFind} />}
+            {findOpen && <FindBar key={`find-${browserId}-${tab.id}`} thread={browserId} tab={tab.id} focusAsk={finding} enabled={offers.use} onClose={closeFind} />}
           </>
         )}
         {shows.kind === "page" && newTab && (
-          <EmptyView sentence={sentence} recent={recent} servers={serving.list ? entries : []} canOpen={offers.open} onOpen={(address) => void openAddress(address)} onRemove={forgetRecent} />
+          <EmptyView
+            sentence={sentence}
+            recent={recent}
+            servers={serving.list ? entries : []}
+            canOpen={offers.open}
+            onOpen={(address) => void openAddress(address)}
+            onOpenLocal={canForwardHere ? (server) => void openForwarded(server.port, "/") : undefined}
+            onRemove={forgetRecent}
+          />
         )}
         {(shows.kind === "starting" || shows.kind === "loading" || shows.kind === "away") && (
           <div className="browser-state" role="status">
@@ -2018,9 +2155,22 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
         )}
         {shows.kind === "empty" &&
           (blocked ? (
-            <div className="browser-state">
-              <BrowserSetupBlock thread={id} shows={setupNow} asking={setup.asking} />
-            </div>
+            <>
+              <div className="browser-state">
+                <BrowserSetupBlock thread={id} shows={setupNow} asking={setup.asking} />
+              </div>
+              {canForwardHere && serving.list && entries.length > 0 && (
+                <EmptyView
+                  sentence={sentence}
+                  recent={[]}
+                  servers={entries}
+                  canOpen={false}
+                  onOpen={(address) => void openAddress(address)}
+                  onOpenLocal={(server) => void openForwarded(server.port, "/")}
+                  onRemove={forgetRecent}
+                />
+              )}
+            </>
           ) : (
             <>
               {setupNow.kind !== "none" && (
@@ -2034,6 +2184,7 @@ export function BrowserPane({ thread, onClose }: { thread: ThreadSnapshot; onClo
                 servers={serving.list ? entries : []}
                 canOpen={openFirst}
                 onOpen={(address) => void openAddress(address)}
+                onOpenLocal={canForwardHere ? (server) => void openForwarded(server.port, "/") : undefined}
                 onRemove={forgetRecent}
               />
             </>

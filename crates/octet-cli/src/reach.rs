@@ -305,6 +305,63 @@ fn is_are(count: usize) -> &'static str {
     }
 }
 
+/// A live connection to another computer's engine (or Connect's read-only copy
+/// of it), opened for a single operation without touching process-global state.
+pub struct RemoteConn {
+    pub client: Client,
+    pub notifications: Notifications,
+    pub machine_id: String,
+    pub machine_name: String,
+    /// `Some(closed)` when answered by Connect's read-only mirror copy
+    /// (`true` = online but closed, `false` = off).
+    pub copy: Option<bool>,
+}
+
+/// Connect to another computer in this computer's Connect by name or device ID.
+///
+/// Returns `Ok(None)` when `wanted` names this computer itself, so callers can
+/// seamlessly fall back to the local engine. Does not touch any process-global
+/// `--on` state, making it safe for concurrent tool calls.
+pub async fn connect_machine(paths: &Paths, wanted: &str, read_only_op: bool) -> Result<Option<RemoteConn>> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        bail!("Say which computer: pass its name or ID as `machine`.");
+    }
+    let joined = files::read_joined(paths)?.ok_or_else(|| anyhow!(NOT_JOINED))?;
+    if same_name(&joined.name, wanted) || joined.device == wanted {
+        return Ok(None);
+    }
+    let Arrived { session, joined, machines, .. } = arrive(paths).await?;
+    let found = find(&machines, wanted)?;
+    if found.id == joined.device {
+        return Ok(None);
+    }
+    let name = found.name.clone();
+    let id = found.id.clone();
+    if !found.online && !found.copy {
+        bail!("{name} is not connected right now.");
+    }
+    if !read_only_op && found.copy && (!found.online || found.closed) {
+        bail!(only_read(&name, found.online));
+    }
+    let channel = session.open(&id).await?;
+    let welcome = channel.welcome.clone();
+    if welcome.protocol != octet_core::PROTOCOL {
+        bail!(octet_accounts::connect::too_far_apart(&name, &welcome.version));
+    }
+    let copy = if is_copy(&welcome) {
+        let closed = found.online;
+        if !read_only_op {
+            bail!(only_read(&name, closed));
+        }
+        Some(closed)
+    } else {
+        None
+    };
+    let (client, notifications) = over(session, channel, &name);
+    Ok(Some(RemoteConn { client, notifications, machine_id: id, machine_name: name, copy }))
+}
+
 /// The engine this command talks to: this computer's (started when it is
 /// not running), or the one of the computer `--on` named. A machine that is
 /// off, or closed to other devices, is read from Connect's copy of its

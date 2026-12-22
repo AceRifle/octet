@@ -21,7 +21,7 @@ export type StopReason = "completed" | "interrupted" | "failed";
 export type ErrorKind = "limit" | "auth" | "backend" | "overloaded" | "offline" | "other";
 
 /** Why a thread waits to carry on by itself. */
-export type WaitReason = "limit" | "overloaded" | "offline";
+export type WaitReason = "limit" | "overloaded" | "offline" | "signed_out";
 
 /** A thread waiting to carry on by itself, after a limit, a busy service or a lost connection. */
 export interface Waiting {
@@ -86,6 +86,8 @@ export interface ThreadMeta {
   automation?: string | null;
   /** Something happened here that nobody has looked at yet. Missing from an older engine: not so. */
   unread?: boolean;
+  /** How the most recent completed turn ended (`completed`, `interrupted`, `failed`). */
+  last_stop?: StopReason | null;
   /** The thread waits to carry on by itself (capability `carry_on`). Missing: it does not. */
   waiting?: Waiting | null;
   /** How many times it carried on by itself since the user's last message. Missing: none. */
@@ -94,6 +96,14 @@ export interface ThreadMeta {
   title_auto?: boolean;
   /** Started without a project folder: `project_dir` is an empty folder of its own (`<octet home>/chats/<id>`). Missing: it has a project. */
   no_project?: boolean;
+  /** Extra folders linked to this thread as read context (capability `extra_dirs`). Missing: none. */
+  extra_dirs?: string[];
+  /** If this thread is a read-only side question opened beside another thread, the parent thread's ID. */
+  side_of?: string | null;
+  /** Last copied sequence number from the parent thread's history, separating background context from side Q&A. */
+  side_history_seq?: number | null;
+  /** Alerts for this thread are muted (capability `alert_controls`). Missing from an older engine: not muted. */
+  muted?: boolean;
 }
 
 /**
@@ -103,7 +113,8 @@ export interface ThreadMeta {
  */
 export type Schedule =
   | { kind: "every"; minutes: number }
-  | { kind: "daily"; hour: number; minute: number; days?: number[] };
+  | { kind: "daily"; hour: number; minute: number; days?: number[] }
+  | { kind: "once"; at: string };
 
 /** A message Octet sends by itself on a schedule, in a new thread each time. */
 export interface Automation {
@@ -128,6 +139,14 @@ export interface Automation {
   last_thread?: string | null;
   /** Filled in by the engine. */
   next_run?: string | null;
+  /** Reuse the same thread on each run, clearing the conversation first. */
+  reuse_thread?: boolean;
+  /** Reused thread's ID once created (when `reuse_thread` is true). */
+  thread_id?: string | null;
+  /** Optional reasoning effort override for this automation (e.g. "low", "medium", "high"). */
+  effort?: string | null;
+  /** Why the latest run was skipped or failed, if any. */
+  last_error?: string | null;
 }
 
 /** One changed file. `status` is `added`, `modified`, `deleted` or `renamed`. */
@@ -181,6 +200,8 @@ export interface QueuedMessage {
   attachments?: Attachment[];
   /** Octet's own message, carrying on by itself. Missing: the user's. */
   by_octet?: boolean;
+  /** When the message was put in the queue (ISO 8601). Missing from older engines/queues. */
+  queued_at?: string | null;
 }
 
 /** A file that goes with a message. `kind` is decided from the file's extension. */
@@ -218,12 +239,19 @@ export interface Usage {
   cost_usd?: number | null;
 }
 
+export interface ThreadDraft {
+  text: string;
+  updated_at: string;
+}
+
 export interface ThreadSnapshot {
   meta: ThreadMeta;
   queue: QueuedMessage[];
   usage: Usage | null;
   /** The queue waits for the user after a stop, a failure or a restart (capability `queue_held`); `resume_queue` or a new message lets it go on. Missing from an older engine: not held. */
   queue_held?: boolean;
+  /** Unsent composer draft synced across devices (capability `draft_sync`). */
+  draft?: ThreadDraft | null;
 }
 
 export interface RateWindow {
@@ -266,6 +294,8 @@ export interface Account {
   plan?: string | null;
   /** The last usage check found nobody signed in to this account's program (the login expired or was signed out). Missing: not signed out, or an engine from before. */
   signed_out?: boolean;
+  /** The last usage check a window asked for got no reading from this account's program (capability `usage_check`). Shown only. Missing: false. */
+  usage_check_failed?: boolean;
 }
 
 /** Whether a Codex account shares its conversations (`Account::sharing`); `why` is the end of a sentence. */
@@ -377,9 +407,21 @@ export interface ProviderCatalog {
   models: ModelInfo[];
 }
 
+export type AlertKind = "finished" | "approval" | "failed" | "out_of_usage";
+
+export interface AlertPrefs {
+  finished: boolean;
+  approval: boolean;
+  failed: boolean;
+  out_of_usage: boolean;
+  quiet_at_desktop: boolean;
+}
+
 export interface Settings {
   failover: boolean;
   notifications: boolean;
+  /** Which alert kinds to send and whether to pause phone alerts while active at this computer (capability `alert_controls`). Shared. */
+  alert_prefs?: Partial<AlertPrefs>;
   keep_awake: boolean;
   sub_agents: boolean;
   agent_models: Record<string, string>;
@@ -423,6 +465,18 @@ export interface Settings {
   provider_updates?: boolean;
   /** Keep Octet itself up to date automatically on this computer (capability `self_update`). Per machine, never shared. Missing from an older engine: on. */
   auto_update?: boolean;
+  /** Extra folders linked to a project as read context, keyed by project folder path (capability `extra_dirs`). Per machine, never shared. */
+  project_extra_dirs?: Record<string, string[]>;
+  /** Automatically compact a thread once context reaches this fullness percentage (50..=95). Null/missing = off. Shared. */
+  auto_compact_percent?: number | null;
+  /** Per-provider overrides for auto-compact fullness (null = off, number = 50..=95). Shared. */
+  auto_compact_by_provider?: Record<string, number | null>;
+}
+
+/** Local paths split into existing files and existing folders. */
+export interface ClassifiedPaths {
+  files: string[];
+  dirs: string[];
 }
 
 /** What a suggestion is for: a commit message, or a pull request's title and text. */
@@ -577,7 +631,9 @@ export type EventKind =
    */
   | { type: "question_request"; id: string; questions: AskedQuestion[] }
   /** The questions were answered, or closed without an answer (`dismissed`, with no answers). */
-  | { type: "question_resolved"; id: string; answers: QuestionAnswer[]; dismissed: boolean };
+  | { type: "question_resolved"; id: string; answers: QuestionAnswer[]; dismissed: boolean }
+  /** A delegated sub-agent never started or stayed silent for the watchdog limit (default 10 minutes). */
+  | { type: "helper_silent"; child: string; title: string; silent_secs: number; started: boolean };
 
 /** One of the AI's questions (the contract of the questions with choices). */
 export interface AskedQuestion {
@@ -639,6 +695,7 @@ export type Request =
   /** Change the text of a message that is still queued; its files stay (capability `queue_edit`). Refused once it has been sent. */
   | { edit_queued: { thread: string; queue_id: number; text: string } }
   | { interrupt: { thread: string } }
+  | { thread_force_stop: { thread: string } }
   /** Carry on now, without waiting (capability `carry_on`). */
   | { continue_now: { thread: string } }
   /** Do not carry on by itself (capability `carry_on`). */
@@ -663,6 +720,14 @@ export type Request =
   | { thread_delete: { thread: string; worktree: boolean } }
   /** What deleting a thread would take with it, to ask about (capability `thread_delete`). */
   | { thread_delete_look: { thread: string } }
+  /** Set the extra context folders linked to a thread (capability `extra_dirs`). */
+  | { thread_extra_dirs_set: { thread: string; dirs: string[] } }
+  /** Set the extra context folders linked to a project (capability `extra_dirs`). */
+  | { project_extra_dirs_set: { project_dir: string; dirs: string[] } }
+  /** Move an idle thread (without its own git worktree copy) to another project folder (capability `project_relocate`). */
+  | { thread_move_project: { thread: string; project_dir: string } }
+  /** Re-point a project whose folder moved on disk from `from` to `to` (capability `project_relocate`). */
+  | { project_relocate: { from: string; to: string } }
   /** The projects of this computer, answered `{ projects }` (capability `project_pages`). */
   | { project_list: Record<string, never> }
   /**
@@ -677,11 +742,14 @@ export type Request =
   | { project_set: { dir: string; name?: string | null; pinned?: boolean | null; check?: string | null } }
   /**
    * Remove a project: every thread of its folder is deleted as `thread_delete`
-   * with `worktree` deletes it (archived ones and sub-agents too); the folder
-   * and its files are never touched. Answered with the new list `{ projects }`
-   * once the threads are gone (capability `project_pages`).
+   * with `worktree` deletes it (archived ones and sub-agents too); without
+   * `files` the folder and its files are never touched. Answered with the new
+   * list `{ projects }` once the threads are gone (capability `project_pages`).
+   * `files` (capability `project_files`): the folder is deleted for good too,
+   * after the threads, when the engine may delete it (`files_removable`);
+   * otherwise refused before anything is touched. Left out when not ticked.
    */
-  | { project_remove: { dir: string } }
+  | { project_remove: { dir: string; files?: boolean } }
   /**
    * A project's branch and its threads together, answered `{ project_work }`;
    * from then on this connection is told `{ project_work: { dir, work } }`
@@ -934,6 +1002,16 @@ export type Request =
   | { rewind: { thread: string; seq: number; files: boolean } }
   /** A new thread with everything before the message `seq`, or everything so far. */
   | { fork: { thread: string; seq?: number | null } }
+  | {
+      thread_side_create: {
+        thread: string;
+        target?: Target | null;
+        account?: string | null;
+        profile?: string | null;
+      };
+    }
+  /** Save or clear a thread's unsent draft (`draft_sync`). Newest `updated_at` wins. */
+  | { thread_draft_set: { thread: string; text: string; updated_at: string } }
   /** The skills a thread working in a project folder can use. */
   | { skills: { project_dir?: string | null } }
   /** Everything that can be typed as `/name` in front of a message. */
@@ -955,6 +1033,8 @@ export type Request =
   | { search: { query: string; include_archived?: boolean } }
   /** Keep a thread at the top of the list, or let it go again. Refused for a sub-agent's thread. */
   | { pin: { thread: string; pinned: boolean } }
+  | { thread_mute: { thread: string; muted: boolean } }
+  | { desktop_active: Record<string, never> }
   /** The conversation as a Markdown document (answers with `text`). */
   | { export: { thread: string } }
   /** What was used in the last `days` days (30 when left out). */
@@ -1004,6 +1084,17 @@ export type Request =
    */
   | { pull_requests: { threads: string[]; fresh?: boolean } }
   /**
+   * Inspect checks and review comments for a thread's pull request (answers
+   * with `pull_request_details`). Needs the capability `pr_extras`; a device
+   * that may only look may ask.
+   */
+  | { pull_request_details: { thread: string } }
+  /**
+   * Re-run failed GitHub Actions workflow runs for a thread's pull request
+   * (answers with `pull_request_rerun`). Needs the capability `pr_extras`.
+   */
+  | { pull_request_rerun_failed: { thread: string; run_ids: string[] } }
+  /**
    * The subscriptions' programs on that computer: their versions, the newest
    * ones and how each is updated, as the engine knows them now (answers with
    * `provider_versions`, at once; `provider_version` tells what changes).
@@ -1043,6 +1134,12 @@ export type Request =
          * else, it is added under a fresh id and `sign_in_done.note` says so.
          */
         account?: string | null;
+        /**
+         * The account of that computer to sign in again in its own folder
+         * (capability `sign_in_again`); nothing is added, and `account` is
+         * left out then.
+         */
+        again?: string;
         /**
          * This window follows a sign-in that needs no code and may turn into
          * one that does (`sign_in_changed`, `SignInStep.why_code`). At the
@@ -1417,6 +1514,8 @@ export type Capability =
   | "questions"
   /** Copying a project folder here from another computer in pieces (`project_take`). */
   | "project_send"
+  /** Removing a project with its folder and files (`project_remove`'s `files`, `files_removable`, `project_files_kept`). */
+  | "project_files"
   /** Checking for and installing Octet's own updates on that computer (`octet_update_check`, `octet_update`). */
   | "self_update"
   | "guard"
@@ -1676,6 +1775,10 @@ export type Response =
   | { accounts_elsewhere: AccountElsewhere[] }
   /** A clone has begun: the id its notices carry, and the folder it goes into. */
   | { project_clone: { id: string; path: string } }
+  /** How many threads moved when re-pointing a project folder (`project_relocate`). */
+  | { project_relocated: { moved: number } }
+  /** Current synced unsent draft for a thread (`thread_draft_set`, capability `draft_sync`). */
+  | { thread_draft: { thread: string; draft?: ThreadDraft | null } }
   | { project_origin: Origin }
   /** A piece of a project was taken (`project_take`): where the project goes. */
   | { project_take: { path: string } }
@@ -1712,6 +1815,10 @@ export type Response =
   | { browser_status: BrowserStatus }
   /** What is known of the threads' branches and pull requests (`pull_requests`): one per thread asked about that exists. */
   | { pull_requests: { found?: ThreadGit[] } }
+  /** Checks and review comments of a thread's pull request (`pull_request_details`). */
+  | { pull_request_details: PullRequestDetails }
+  /** How many failed workflow runs were asked to re-run (`pull_request_rerun_failed`). */
+  | { pull_request_rerun: { count?: number } }
   /** The subscriptions' programs on that computer (`provider_versions`). */
   | { provider_versions: { found?: ProviderVersion[] } }
   /** Octet's own update status on that computer (`octet_update_check`, `octet_update`). */
@@ -1798,6 +1905,34 @@ export interface PullRequestInfo {
   state: PullRequestState;
 }
 
+/** One status check on a pull request (`pull_request_details`). */
+export interface PrCheck {
+  name: string;
+  state: string;
+  bucket: string;
+  link?: string | null;
+  workflow?: string | null;
+  run_id?: string | null;
+}
+
+/** One review or general comment on a pull request (`pull_request_details`). */
+export interface PrComment {
+  id: string;
+  author: string;
+  body: string;
+  path?: string | null;
+  line?: number | null;
+  created_at?: string | null;
+  url?: string | null;
+}
+
+/** Checks and review comments of a pull request (`pull_request_details`). */
+export interface PullRequestDetails {
+  number: number;
+  checks: PrCheck[];
+  comments: PrComment[];
+}
+
 /** The branch a thread works on and that branch's pull request (`pull_requests`, `thread_git`). */
 export interface ThreadGit {
   thread: string;
@@ -1831,6 +1966,12 @@ export interface ProjectInfo {
   over_ssh?: boolean;
   /** The GitHub account (its id) git and gh act on it as; left out, the person's own setup. */
   github_account?: string | null;
+  /**
+   * Its engine would delete the folder with the project (capability
+   * `project_files`): a real folder, not a link, directly inside that
+   * computer's projects folder. Left out: it would not.
+   */
+  files_removable?: boolean;
 }
 
 /** How a GitHub account's token is had: asked of gh each time, or kept in the key store. */
@@ -2017,6 +2158,12 @@ export type Notification =
    */
   | { projects: ProjectInfo[] }
   /**
+   * A project's threads went but its folder could not be deleted whole
+   * (`project_remove` with `files`; capability `project_files`): the project
+   * is still listed. `error` is a plain sentence. The new list follows.
+   */
+  | { project_files_kept: { dir: string; error: string } }
+  /**
    * A project's work changed (capability `project_merge`). Sent only to a
    * window that asked for that project (`project_work`), with `dir` as it named it.
    */
@@ -2034,7 +2181,7 @@ export type Notification =
   | { terminal_output: { id: string; data: string; seq?: number } }
   /** The terminals a thread has open now. */
   | { terminals: { thread: string; terminals: TerminalInfo[] } }
-  | { alert: { thread: string | null; title: string; text: string } }
+  | { alert: { id?: string; thread: string | null; kind?: AlertKind; quiet_phone?: boolean; title: string; text: string } }
   /** The provider's program said something to the person signing in, and waits on. */
   | { sign_in_said: { id: string; provider: string; text: string } }
   /**
@@ -2102,7 +2249,11 @@ export type Notification =
   /** How an update goes, to the window that asked. */
   | { provider_update: ProviderUpdateProgress }
   /** Octet's own update status changed on that computer (capability `self_update`, to every window). */
-  | { octet_update: OctetUpdateStatus };
+  | { octet_update: OctetUpdateStatus }
+  /** A thread's unsent draft changed or was cleared (capability `draft_sync`, to every window). */
+  | { thread_draft: { thread: string; draft?: ThreadDraft | null } }
+  /** A delegated sub-agent never started or stayed silent for the watchdog limit. */
+  | { helper_silent: { parent: string; child: string; title: string; silent_secs: number; started: boolean } };
 
 // ───────────────────────── Octet Connect (see `src-tauri/src/connect.rs`) ─────────────────────────
 

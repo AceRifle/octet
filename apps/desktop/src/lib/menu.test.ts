@@ -95,6 +95,7 @@ describe("the entries", () => {
   it("of a link, and of selected text", () => {
     expect(shown(linkItems())).toEqual(["Open link", "Copy link address"]);
     expect(shown(selectionItems())).toEqual(["Copy"]);
+    expect(shown(selectionItems(true))).toEqual(["Copy", "Quote"]);
   });
 
   it("of a project's heading follow where the folder is", () => {

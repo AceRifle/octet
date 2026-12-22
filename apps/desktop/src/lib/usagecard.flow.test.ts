@@ -25,7 +25,7 @@ async function until(what: () => boolean, why: string): Promise<void> {
 
 interface Pretend {
   without: (name: string | null) => void;
-  usageCheck: (ms: number | "fail") => string;
+  usageCheck: (ms: number | "fail" | "signed_out" | "no_answer") => string;
 }
 const pretend = () => (globalThis as unknown as { octetMock: Pretend }).octetMock;
 
@@ -216,5 +216,94 @@ describe("an engine without usage_check", () => {
     store.checkUsageIfOld();
     await store.checkUsage();
     expect(checks()).toEqual([]);
+  });
+});
+
+describe("signed out and no answer", () => {
+  it("marks the account signed out at once, then signs in again in place without adding an account", async () => {
+    const store = await open();
+    const before = byId(store, "a1");
+    const countBefore = store.getState().accounts.length;
+
+    pretend().usageCheck("signed_out");
+    await store.checkUsage("a1");
+    expect(byId(store, "a1").signed_out).toBe(true);
+    expect(byId(store, "a1").usage).toEqual(before.usage);
+    expect(byId(store, "a1").usage_checked_at).toBe(before.usage_checked_at);
+
+    asked.length = 0;
+    await store.signIn("claude", false, { again: "a1" });
+    expect(store.getState().signIn?.problem).toBeNull();
+    expect(store.getState().signIn).toMatchObject({ step: { provider: "claude" } });
+    const starts = asked.filter((req): req is Extract<Request, { sign_in_start: unknown }> => typeof req === "object" && "sign_in_start" in req);
+    expect(starts).toHaveLength(1);
+    expect(starts[0]!.sign_in_start.again).toBe("a1");
+    expect(starts[0]!.sign_in_start.account).toBeUndefined();
+
+    await store.sendSignInCode("good");
+    await until(() => store.getState().signIn === null, "the sign-in dialog never closed");
+    expect(store.getState().accounts).toHaveLength(countBefore);
+    expect(byId(store, "a1").id).toBe("a1");
+    expect(byId(store, "a1").label).toBe(before.label);
+    expect(byId(store, "a1").signed_out).not.toBe(true);
+    expect(store.getState().toasts.at(-1)?.text).toBe(`Signed in again: Claude Code account "${before.label}".`);
+  });
+
+  it("sets usage_check_failed when a check gets no answer, and clears it on a normal check", async () => {
+    const store = await open();
+    pretend().usageCheck("no_answer");
+    await store.checkUsage("a1");
+    expect(byId(store, "a1").usage_check_failed).toBe(true);
+
+    pretend().usageCheck(60);
+    await store.checkUsage("a1");
+    expect(byId(store, "a1").usage_check_failed).not.toBe(true);
+  });
+
+  it("sends no again field when the engine lacks sign_in_again", async () => {
+    const store = await open("sign_in_again");
+    // Wait for `without`'s 50 ms reconnect timer to fire and settle before starting a sign-in.
+    await tick(100);
+    await until(
+      () => store.getState().phase === "ready" && !store.can(store.getState(), "sign_in_again"),
+      "the capability never went",
+    );
+    asked.length = 0;
+    await store.signIn("claude", false, { again: "a1" });
+    expect(store.getState().signIn?.problem).toBeNull();
+    expect(store.getState().signIn).toMatchObject({ step: { provider: "claude" } });
+    const starts = asked.filter((req): req is Extract<Request, { sign_in_start: unknown }> => typeof req === "object" && "sign_in_start" in req);
+    expect(starts).toHaveLength(1);
+    expect(starts[0]!.sign_in_start.again).toBeUndefined();
+    expect(store.getState().signIn?.again).toBeNull();
+    store.cancelSignIn();
+  });
+
+  it("keeps again when Try again starts a failed sign-in anew, and does not add an account", async () => {
+    const store = await open();
+    const { sameSignIn } = await import("./signin");
+    const countBefore = store.getState().accounts.length;
+
+    asked.length = 0;
+    await store.signIn("claude", false, { again: "a1" });
+    expect(store.getState().signIn?.again).toBe("a1");
+
+    // A rejected code (contains `#`, not `good`) ends the sign-in with a problem.
+    await store.sendSignInCode("bad#code");
+    await until(() => store.getState().signIn?.problem != null, "the sign-in problem never came");
+
+    const failed = store.getState().signIn!;
+    await store.signIn(failed.provider, failed.device, sameSignIn(failed));
+    expect(store.getState().signIn?.problem).toBeNull();
+    expect(store.getState().signIn?.again).toBe("a1");
+
+    const starts = asked.filter((req): req is Extract<Request, { sign_in_start: unknown }> => typeof req === "object" && "sign_in_start" in req);
+    expect(starts).toHaveLength(2);
+    expect(starts[1]!.sign_in_start.again).toBe("a1");
+    expect(starts[1]!.sign_in_start.account).toBeUndefined();
+
+    await store.sendSignInCode("good");
+    await until(() => store.getState().signIn === null, "the sign-in dialog never closed");
+    expect(store.getState().accounts).toHaveLength(countBefore);
   });
 });

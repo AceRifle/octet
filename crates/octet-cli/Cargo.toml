@@ -66,6 +66,7 @@ octet-core.workspace = true
 octet-engine.workspace = true
 octet-speech.workspace = true
 octet-update.workspace = true
+octet-window.workspace = true
 tokio.workspace = true
 # The stand-in SSH server of the project servers' tests (`tests/common/ssh.rs`):
 # russh's own server side on 127.0.0.1, never a real server or the system's ssh.

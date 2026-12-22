@@ -270,7 +270,12 @@ fn run_setup(dir: &Path, command: &str, limit: Duration) -> Ran {
                 let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 kept.extend_from_slice(&buffer[..read]);
                 if kept.len() > 2 * TAIL_BYTES {
-                    let cut = kept.len() - TAIL_BYTES;
+                    let mut cut = kept.len() - TAIL_BYTES;
+                    let mut skipped = 0;
+                    while skipped < 3 && cut < kept.len() && (kept[cut] & 0xC0) == 0x80 {
+                        cut += 1;
+                        skipped += 1;
+                    }
                     kept.drain(..cut);
                 }
             }
@@ -314,6 +319,7 @@ fn wait(child: &mut Child, limit: Duration) -> End {
 fn tail(bytes: &[u8]) -> String {
     let cut_bytes = bytes.len() > TAIL_BYTES;
     let bytes = &bytes[bytes.len().saturating_sub(TAIL_BYTES)..];
+    let bytes = if cut_bytes { octet_core::text::trim_leading_incomplete_utf8(bytes) } else { bytes };
     let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
     let text = text.trim_end();
     let lines: Vec<&str> = text.split('\n').collect();
@@ -356,6 +362,19 @@ mod tests {
             let mut trusted = BTreeMap::new();
             trusted.insert(PathBuf::from(r"C:\Work\Site"), "npm ci".to_string());
             assert!(allowed(&trusted, Path::new("c:/work/site")).is_some());
+        }
+    }
+
+    #[test]
+    fn tail_never_splits_multibyte_utf8() {
+        for sample in ["é", "你好", "🚀"] {
+            let repeated = sample.repeat(TAIL_BYTES / sample.len() + 5);
+            for pad in 0..sample.len() {
+                let mut bytes = vec![b'a'; pad];
+                bytes.extend_from_slice(repeated.as_bytes());
+                let shown = tail(&bytes);
+                assert!(!shown.contains('\u{FFFD}'), "sample={sample:?} pad={pad}");
+            }
         }
     }
 }

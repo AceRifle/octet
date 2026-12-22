@@ -35,8 +35,13 @@ fn told(err: impl std::fmt::Display) -> String {
 /// (no `machine`, or this computer's own id in its Connect), or the one of
 /// another computer in the Connect.
 #[tauri::command]
-pub async fn request(connect: Linked<'_>, req: Request, machine: Option<String>) -> Result<Response, String> {
-    connect.request(req, machine).await
+pub async fn request(
+    connect: Linked<'_>,
+    req: Request,
+    machine: Option<String>,
+    request_id: Option<String>,
+) -> Result<Response, String> {
+    connect.request_with_id(req, machine, request_id).await
 }
 
 /// What an engine can do, by name: the one that is running here, or a
@@ -45,6 +50,20 @@ pub async fn request(connect: Linked<'_>, req: Request, machine: Option<String>)
 #[tauri::command]
 pub async fn capabilities(connect: Linked<'_>, machine: Option<String>) -> Result<Vec<String>, String> {
     connect.capabilities(machine).await
+}
+
+/// Start (or reuse) a local `127.0.0.1:<local_port>` loopback forwarder to
+/// `port` on remote Connect machine `machine`.
+#[tauri::command]
+pub async fn port_forward_start(connect: Linked<'_>, machine: String, port: u16) -> Result<u16, String> {
+    connect.port_forward_start(&machine, port).await
+}
+
+/// Stop forwarding `port` on remote Connect machine `machine`.
+#[tauri::command]
+pub async fn port_forward_stop(connect: Linked<'_>, machine: String, port: u16) -> Result<(), String> {
+    connect.port_forward_stop(&machine, port);
+    Ok(())
 }
 
 // ───────────────────────── Connect ─────────────────────────
@@ -534,6 +553,32 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<PathBuf>, String> {
         Some(folder) => folder.into_path().map(Some).map_err(told),
         None => Ok(None),
     }
+}
+
+/// Dropped paths split into existing files and existing folders.
+#[derive(Serialize)]
+pub struct ClassifiedPaths {
+    pub files: Vec<String>,
+    pub dirs: Vec<String>,
+}
+
+/// Split local paths into existing files and existing directories (ignoring nonexistent paths).
+#[tauri::command]
+pub fn classify_paths(paths: Vec<String>) -> ClassifiedPaths {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for path in paths {
+        let candidate = std::path::Path::new(&path);
+        if !candidate.exists() {
+            continue;
+        }
+        if candidate.is_dir() {
+            dirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    ClassifiedPaths { files, dirs }
 }
 
 /// Start a provider's own sign-in in a small window of its own, where the

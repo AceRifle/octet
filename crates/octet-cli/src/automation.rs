@@ -176,6 +176,10 @@ pub async fn run(paths: &Paths, cwd: Option<PathBuf>, command: AutomationCommand
                 last_run: None,
                 last_thread: None,
                 next_run: None,
+                reuse_thread: false,
+                thread_id: None,
+                effort: None,
+                last_error: None,
             };
             let before: Vec<String> = client.automations().await?.into_iter().map(|a| a.id).collect();
             let automations = client.put_automation(wanted).await?;
@@ -364,6 +368,10 @@ pub fn schedule_words(schedule: &Schedule) -> String {
             };
             format!("at {hour:02}:{minute:02} {on}")
         }
+        Schedule::Once { at } => {
+            let local = at.with_timezone(&chrono::Local);
+            format!("once on {}", local.format("%-d %b %H:%M"))
+        }
     }
 }
 
@@ -421,6 +429,10 @@ mod tests {
             last_run: None,
             last_thread: None,
             next_run: None,
+            reuse_thread: false,
+            thread_id: None,
+            effort: None,
+            last_error: None,
         }
     }
 

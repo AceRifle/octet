@@ -265,6 +265,16 @@ impl Backend for ApiBackend {
             }
         }
     }
+
+    async fn force_kill(&mut self) {
+        if let Some(cancel) = &self.shared.state().running {
+            cancel.cancel();
+        }
+        let _ = self.commands.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
 }
 
 impl Drop for ApiBackend {
@@ -399,6 +409,7 @@ mod tests {
             fork: None,
             last_answer: None,
             instructions: None,
+            extra_dirs: Vec::new(),
         }
     }
 

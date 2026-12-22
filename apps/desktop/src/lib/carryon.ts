@@ -5,10 +5,13 @@
 // sentence (`waiting.message`) is always the card's text; the page only adds
 // when, and how many tries.
 
-import type { ErrorKind, LongestWait, Settings, ThreadMeta, Waiting } from "./types";
+import type { Account, ErrorKind, LongestWait, Settings, ThreadMeta, Waiting, WaitReason } from "./types";
 
 /** The capability an engine lists when it can carry on by itself. */
 export const CARRY_ON = "carry_on";
+
+/** The capability an engine lists when a signed-out thread holds messages and carries on after sign-in. */
+export const THREAD_SIGN_IN = "thread_sign_in";
 
 /** How many times Octet carries on by itself since the person's last message. */
 export const MOST_TRIES = 4;
@@ -67,6 +70,7 @@ const OWN_SENTENCE: Record<string, string> = {
   limit: "Octet will carry on by itself when the limit resets.",
   overloaded: "The service is busy. Octet will try again by itself.",
   offline: "Octet cannot reach the service. It will carry on when the connection is back.",
+  signed_out: "Signed out. Sign in again to carry on.",
 };
 
 /** What the card at the end of a waiting thread says. */
@@ -82,14 +86,17 @@ export interface WaitCard {
 }
 
 export function waitCard(waiting: Waiting, now = Date.now()): WaitCard {
+  const said = typeof waiting.message === "string" ? waiting.message.trim() : "";
+  const text = said !== "" ? said : (OWN_SENTENCE[waiting.reason] ?? OWN_SENTENCE.limit!);
+  if (waiting.reason === "signed_out") {
+    return { title: "Signed out", text, when: "Waiting for sign-in", tries: null };
+  }
   const title =
     waiting.reason === "offline"
       ? "Waiting for the connection"
       : waiting.reason === "overloaded"
         ? "Waiting for the service"
         : "Waiting for the limit to reset";
-  const said = typeof waiting.message === "string" ? waiting.message.trim() : "";
-  const text = said !== "" ? said : (OWN_SENTENCE[waiting.reason] ?? OWN_SENTENCE.limit!);
   return { title, text, when: whenWords(waiting, now), tries: triesWords(waiting.attempt) };
 }
 
@@ -108,11 +115,49 @@ export function triesWords(attempt: number | null | undefined): string | null {
   return `Try ${Math.min(Math.floor(attempt), MOST_TRIES)} of ${MOST_TRIES}`;
 }
 
-/** The quiet words of a waiting thread in the lists: "waiting until 14:05", "waiting for the connection". */
-export function rowWords(waiting: Pick<Waiting, "until">, now = Date.now()): string {
+/** The quiet words of a waiting thread in the lists: "waiting until 14:05", "waiting for the connection", "signed out". */
+export function rowWords(waiting: Pick<Waiting, "until"> & { reason?: WaitReason }, now = Date.now()): string {
+  if (waiting.reason === "signed_out") return "signed out";
   const until = waiting.until ?? null;
   if (until === null || Number.isNaN(Date.parse(until))) return "waiting for the connection";
   return `waiting until ${clockWords(until, now)}`;
+}
+
+/** A thread that needs its subscription account signed in again. */
+export interface ThreadSignInNeed {
+  accountId: string;
+  provider: string;
+  label: string;
+  waiting: Waiting | null;
+}
+
+/**
+ * Whether this thread should show the in-thread *Sign in again* card:
+ * either `meta.waiting?.reason === "signed_out"` or its subscription account
+ * is marked `signed_out` (and the thread is not archived, on an engine that
+ * supports `thread_sign_in` or `sign_in_again`).
+ */
+export function threadNeedsSignIn(
+  meta: Pick<ThreadMeta, "archived" | "waiting" | "account" | "target">,
+  accounts: readonly Pick<Account, "id" | "provider" | "kind" | "label" | "signed_out">[],
+  capabilities: readonly string[] | ReadonlySet<string> | null | undefined,
+): ThreadSignInNeed | null {
+  if (meta.archived || capabilities == null) return null;
+  const has = (name: string) =>
+    capabilities instanceof Set ? capabilities.has(name) : Array.isArray(capabilities) && capabilities.includes(name);
+  if (!has(THREAD_SIGN_IN) && !has("sign_in_again")) return null;
+  const account =
+    (meta.account != null ? accounts.find((entry) => entry.id === meta.account) : undefined) ??
+    accounts.find((entry) => entry.provider === meta.target.provider && entry.kind === "subscription");
+  if (account === undefined || account.kind !== "subscription") return null;
+  const waiting = meta.waiting?.reason === "signed_out" ? meta.waiting : null;
+  if (waiting !== null) {
+    return { accountId: account.id, provider: account.provider, label: account.label, waiting };
+  }
+  if (account.signed_out === true) {
+    return { accountId: account.id, provider: account.provider, label: account.label, waiting: null };
+  }
+  return null;
 }
 
 /** Which mark a thread's row gets, in the order they win: a waiting thread is never shown as failed. */

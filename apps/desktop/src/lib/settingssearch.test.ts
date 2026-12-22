@@ -159,6 +159,11 @@ describe("typing in the search of Settings", () => {
     expect(found("notif zebra")).toEqual([]);
     // By the words it is found by, though they are not shown.
     expect(found("uninstall").map((entry) => entry.key)).toEqual(["updates:remove"]);
+    expect(found("chime").map((entry) => entry.key)).toEqual(["general:finish_sound"]);
+    expect(found("keybinds").map((entry) => entry.key)).toContain("shortcuts:keyboard");
+    expect(found("Ctrl+Tab").map((entry) => entry.key)).toContain("shortcuts:keyboard");
+    expect(found("jump").map((entry) => entry.key)).toContain("shortcuts:keyboard");
+    expect(found("send and go").map((entry) => entry.key)).toContain("shortcuts:keyboard");
     // By its sentence alone.
     expect(found("half an hour").map((entry) => entry.key)).toEqual(["general:stayOn"]);
     // Nothing typed: nothing listed (the sections show instead).

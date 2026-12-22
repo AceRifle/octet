@@ -310,6 +310,7 @@ impl Engine {
             (several && codex_subscription(account)).then(|| self.codex_sharing(account, joinable));
         shown.usage_check = self.usage_checkable(account);
         shown.signed_out = self.usage_checks.signed_out.contains(&account.id);
+        shown.usage_check_failed = self.usage_checks.failed.contains(&account.id);
         if shown.kind == AccountKind::ApiKey && shown.spend.is_none() {
             if let Some(&used) = self.account_costs.get(&shown.id) {
                 shown.spend = Some(octet_core::model::AccountSpend {

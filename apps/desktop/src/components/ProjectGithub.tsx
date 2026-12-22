@@ -10,6 +10,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 
 import { folderName } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import {
   accountChoices,
   ADD_IN_SETTINGS,
@@ -131,7 +132,7 @@ export function RepositoryRows({ project, machine, change }: { project: Project;
 /** Escape closes a form of the page, not the page. */
 function escapeCloses(close: () => void, busy: boolean) {
   return (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    if (isImeEvent(event) || event.key !== "Escape") return;
     event.stopPropagation();
     if (!busy) close();
   };

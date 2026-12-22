@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
 use octet_accounts::secrets;
 use octet_accounts::server_key::Kept;
 use octet_core::event::{ApprovalDecision, Event, QuestionAnswer};
@@ -27,8 +28,8 @@ use octet_core::proto::{
     Automation, BrowserGo, BrowserInput, BrowserLoad, BrowserState, BrowserTab, Defaults, DiffView,
     EngineFrame, EngineStatus, FolderList, GithubAccount, GithubAccountKind, GithubLogin, GithubRepo, Hello,
     ImportableChat, Notification, Passphrase, Request, Response, RewindPoint, Role, SearchHit, SecretList,
-    SecretValue, ServerInfo, ServerKeyInfo, ServerRule, Settings, SignInStep, TerminalInfo, ThreadSnapshot,
-    UiFrame, UsageHistory, Welcome,
+    SecretValue, ServerInfo, ServerKeyInfo, ServerRule, Settings, SignInStep, TerminalInfo, ThreadDraft,
+    ThreadSnapshot, UiFrame, UsageHistory, Welcome,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -473,6 +474,26 @@ impl Client {
         .await
     }
 
+    /// Save or clear a thread's unsent draft. Newest `updated_at` wins.
+    pub async fn set_thread_draft(
+        &self,
+        thread: &str,
+        text: &str,
+        updated_at: DateTime<Utc>,
+    ) -> Result<Option<ThreadDraft>> {
+        match self
+            .request(Request::ThreadDraftSet {
+                thread: thread.to_string(),
+                text: text.to_string(),
+                updated_at,
+            })
+            .await?
+        {
+            Response::ThreadDraft { draft, .. } => Ok(draft),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     pub async fn steer_queued(&self, thread: &str, queue_id: u64) -> Result<()> {
         self.expect_ok(Request::Steer {
             thread: thread.to_string(),
@@ -538,6 +559,12 @@ impl Client {
         self.expect_ok(Request::Interrupt { thread: thread.to_string() }).await
     }
 
+    /// Immediately force-stop a hung or silent turn without waiting for graceful
+    /// shutdown.
+    pub async fn force_stop(&self, thread: &str) -> Result<()> {
+        self.expect_ok(Request::ThreadForceStop { thread: thread.to_string() }).await
+    }
+
     /// Carry on now with a thread that waits to carry on by itself.
     pub async fn continue_now(&self, thread: &str) -> Result<()> {
         self.expect_ok(Request::ContinueNow { thread: thread.to_string() }).await
@@ -593,6 +620,42 @@ impl Client {
 
     pub async fn archive(&self, thread: &str, archived: bool) -> Result<ThreadSnapshot> {
         self.expect_thread(Request::Archive { thread: thread.to_string(), archived }).await
+    }
+
+    pub async fn set_thread_extra_dirs(&self, thread: &str, dirs: Vec<PathBuf>) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::ThreadExtraDirsSet { thread: thread.to_string(), dirs }).await
+    }
+
+    pub async fn set_project_extra_dirs(&self, project_dir: &Path, dirs: Vec<PathBuf>) -> Result<Settings> {
+        match self
+            .request(Request::ProjectExtraDirsSet { project_dir: project_dir.to_path_buf(), dirs })
+            .await?
+        {
+            Response::Settings(settings) => Ok(settings),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Move an idle thread (without its own git worktree copy) to another
+    /// project folder (capability `project_relocate`).
+    pub async fn move_thread_project(&self, thread: &str, project_dir: &Path) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::ThreadMoveProject {
+            thread: thread.to_string(),
+            project_dir: project_dir.to_path_buf(),
+        })
+        .await
+    }
+
+    /// Re-point a project whose folder moved on disk from `from` to `to`
+    /// (capability `project_relocate`). Returns how many threads moved.
+    pub async fn relocate_project(&self, from: &Path, to: &Path) -> Result<usize> {
+        match self
+            .request(Request::ProjectRelocate { from: from.to_path_buf(), to: to.to_path_buf() })
+            .await?
+        {
+            Response::ProjectRelocated { moved } => Ok(moved),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// Delete a thread for good, with its sub-agent threads (capability
@@ -798,7 +861,15 @@ impl Client {
     /// Remove a project with every thread of it (its files stay); the new
     /// list, once the threads are gone.
     pub async fn project_remove(&self, dir: &Path) -> Result<Vec<octet_core::proto::ProjectInfo>> {
-        self.projects(Request::ProjectRemove { dir: dir.to_path_buf() }).await
+        self.projects(Request::ProjectRemove { dir: dir.to_path_buf(), files: false }).await
+    }
+
+    /// Remove a project with every thread of it and delete its folder and
+    /// files for good (capability `project_files`); the new list, once they
+    /// are gone (or the project still in it, when its folder could not be
+    /// deleted whole).
+    pub async fn project_remove_with_files(&self, dir: &Path) -> Result<Vec<octet_core::proto::ProjectInfo>> {
+        self.projects(Request::ProjectRemove { dir: dir.to_path_buf(), files: true }).await
     }
 
     async fn projects(&self, request: Request) -> Result<Vec<octet_core::proto::ProjectInfo>> {
@@ -1481,6 +1552,24 @@ impl Client {
         }
     }
 
+    /// Checks and review comments of `thread`'s pull request (see
+    /// `Request::PullRequestDetails`).
+    pub async fn pull_request_details(&self, thread: &str) -> Result<octet_core::proto::PullRequestDetails> {
+        match self.request(Request::PullRequestDetails { thread: thread.to_string() }).await? {
+            Response::PullRequestDetails(details) => Ok(details),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Re-run failed GitHub Actions workflow runs for `thread`'s pull request
+    /// (see `Request::PullRequestRerunFailed`).
+    pub async fn pull_request_rerun_failed(&self, thread: &str, run_ids: Vec<String>) -> Result<usize> {
+        match self.request(Request::PullRequestRerunFailed { thread: thread.to_string(), run_ids }).await? {
+            Response::PullRequestRerun { count } => Ok(count),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// What the engine knows now of the subscriptions' programs here (see
     /// `Request::ProviderVersions`); what it finds later comes as
     /// `Notification::ProviderVersion`.
@@ -1581,6 +1670,19 @@ impl Client {
     /// stored at `seq`, or everything so far when `None`.
     pub async fn fork(&self, thread: &str, seq: Option<u64>) -> Result<ThreadSnapshot> {
         self.expect_thread(Request::Fork { thread: thread.to_string(), seq }).await
+    }
+
+    /// Open a read-only side question beside `thread`, optionally choosing a
+    /// different model/account/profile.
+    pub async fn create_side_thread(
+        &self,
+        thread: &str,
+        target: Option<Target>,
+        account: Option<String>,
+        profile: Option<String>,
+    ) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::ThreadSideCreate { thread: thread.to_string(), target, account, profile })
+            .await
     }
 
     async fn expect_text(&self, request: Request) -> Result<String> {
@@ -1703,6 +1805,17 @@ impl Client {
         self.expect_ok(Request::Pin { thread: thread.to_string(), pinned }).await
     }
 
+    /// Mute or unmute alerts for a single thread.
+    pub async fn set_thread_muted(&self, thread: &str, muted: bool) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::ThreadMute { thread: thread.to_string(), muted }).await
+    }
+
+    /// Signal that the user is actively using Octet at this computer, pausing
+    /// phone alerts for the desktop quiet window.
+    pub async fn desktop_active(&self) -> Result<()> {
+        self.expect_ok(Request::DesktopActive {}).await
+    }
+
     /// The thread's conversation as a Markdown document.
     pub async fn export(&self, thread: &str) -> Result<String> {
         self.expect_text(Request::Export { thread: thread.to_string() }).await
@@ -1795,8 +1908,31 @@ impl Client {
         device: bool,
         code_free: bool,
     ) -> Result<SignInStep> {
-        let request =
-            Request::SignInStart { provider: provider.to_string(), label, device, account: None, code_free };
+        let request = Request::SignInStart {
+            provider: provider.to_string(),
+            label,
+            device,
+            account: None,
+            code_free,
+            again: None,
+        };
+        match self.request(request).await? {
+            Response::SignIn(step) => Ok(step),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Sign an account of that computer in again, in its own folder
+    /// (`Request::SignInStart::again`): nothing is added.
+    pub async fn sign_in_again(&self, provider: &str, account: &str, device: bool) -> Result<SignInStep> {
+        let request = Request::SignInStart {
+            provider: provider.to_string(),
+            label: None,
+            device,
+            account: None,
+            code_free: false,
+            again: Some(account.to_string()),
+        };
         match self.request(request).await? {
             Response::SignIn(step) => Ok(step),
             other => Err(unexpected(&other)),
@@ -1953,6 +2089,30 @@ impl Client {
             messages,
         })
         .await
+    }
+
+    /// Open a loopback-only port-forward tunnel on this engine.
+    pub async fn port_open(&self, port: u16) -> Result<String> {
+        match self.request(Request::PortOpen { port }).await? {
+            Response::PortOpened { tunnel } => Ok(tunnel),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Write base64-encoded bytes to an open port-forward tunnel.
+    pub async fn port_write(&self, tunnel: &str, data: &str) -> Result<()> {
+        match self.request(Request::PortWrite { tunnel: tunnel.to_string(), data: data.to_string() }).await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Close an open port-forward tunnel.
+    pub async fn port_close(&self, tunnel: &str) -> Result<()> {
+        match self.request(Request::PortClose { tunnel: tunnel.to_string() }).await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
     }
 }
 

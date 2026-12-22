@@ -716,10 +716,11 @@ impl Worker {
         }
         let cwd = self.config.cwd.clone();
         let held = self.config.confine.is_some();
-        let (access, place) = match tools::access(&cwd, &call.name, &call.input, held) {
-            Ok(found) => found,
-            Err(problem) => return Outcome::error(problem),
-        };
+        let (access, place) =
+            match tools::access(&cwd, &self.config.extra_dirs, &call.name, &call.input, held) {
+                Ok(found) => found,
+                Err(problem) => return Outcome::error(problem),
+            };
         // A file the user attached may be read wherever it is, unasked.
         let access = match access {
             Access::Read { inside: false }

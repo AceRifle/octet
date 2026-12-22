@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
-use octet_core::proto::{GithubLogin, GithubRepo, GithubRepository, GITHUB_COM};
+use octet_core::proto::{
+    GithubLogin, GithubRepo, GithubRepository, PrCheck, PrComment, PullRequestDetails, GITHUB_COM,
+};
 use serde_json::Value;
 
 use crate::{gh_program, git, run};
@@ -413,9 +415,7 @@ fn run_limited(mut command: Command, limit: Duration) -> Ran {
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(pipe) = pipe {
             std::thread::spawn(move || {
-                let mut said = Vec::new();
-                let _ = pipe.take(SAID_MOST).read_to_end(&mut said);
-                let _ = tx.send(String::from_utf8_lossy(&said).into_owned());
+                let _ = tx.send(crate::read_capped(pipe, SAID_MOST));
             });
         }
         rx
@@ -796,6 +796,327 @@ fn read_repo(repo: &Value) -> Option<GithubRepo> {
     })
 }
 
+/// The most comments kept for one pull request (`pull_request_details`).
+const PR_COMMENTS_MAX: usize = 100;
+/// The most bytes kept of one pull request comment's body (UTF-8 safe).
+const PR_COMMENT_BODY_MAX: usize = 2000;
+
+/// Extract a numeric GitHub Actions workflow run id from a check's link
+/// (e.g. `https://github.com/owner/repo/actions/runs/123456/job/789` -> `Some("123456")`).
+pub fn extract_actions_run_id(link: &str) -> Option<String> {
+    let (_, after) = link.split_once("/actions/runs/")?;
+    let id = after.split(['/', '?', '#']).next()?;
+    is_valid_run_id(id).then(|| id.to_string())
+}
+
+/// Whether `id` is a non-empty ASCII-digit workflow run id.
+pub fn is_valid_run_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting a
+/// multi-byte character, appending `…` when truncated.
+fn truncate_body(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let prefix = octet_core::text::trim_trailing_incomplete_utf8(&trimmed.as_bytes()[..max_bytes]);
+    let head = String::from_utf8_lossy(prefix);
+    format!("{}…", head.trim_end())
+}
+
+/// `gh` in `dir`, acting as `account` when given, never prompting and with no
+/// console window.
+fn gh_in_dir(program: &OsStr, dir: &Path, account: Option<&AsAccount>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(account) = account {
+        command.envs(account.gh_env());
+    }
+    octet_core::proc::own_group(&mut command);
+    command
+}
+
+/// Parse `gh pr checks <number> --json name,state,bucket,link,workflow`.
+fn parse_pr_checks(said: &str) -> Option<Vec<PrCheck>> {
+    let value: Value = serde_json::from_str(said.trim()).ok()?;
+    let entries = value.as_array()?;
+    let mut checks = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let state = entry.get("state").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        let bucket =
+            entry.get("bucket").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+        let link = entry
+            .get("link")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let workflow = entry
+            .get("workflow")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let run_id = link.as_deref().and_then(extract_actions_run_id);
+        checks.push(PrCheck { name, state, bucket, link, workflow, run_id });
+    }
+    Some(checks)
+}
+
+/// Parse `gh pr view <number> --json comments,reviews` (general comments and
+/// non-empty review summary comments).
+fn parse_pr_view_comments(said: &str) -> Vec<PrComment> {
+    let Ok(value) = serde_json::from_str::<Value>(said.trim()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in value.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        let body = entry.get("body").and_then(Value::as_str).unwrap_or_default();
+        if body.trim().is_empty() {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_else(|| format!("comment-{}", out.len() + 1));
+        let author = entry
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let created_at =
+            entry.get("createdAt").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let url = entry.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(PrComment {
+            id,
+            author,
+            body: truncate_body(body, PR_COMMENT_BODY_MAX),
+            path: None,
+            line: None,
+            created_at,
+            url,
+        });
+    }
+    for entry in value.get("reviews").and_then(Value::as_array).into_iter().flatten() {
+        let body = entry.get("body").and_then(Value::as_str).unwrap_or_default();
+        if body.trim().is_empty() {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_else(|| format!("review-{}", out.len() + 1));
+        let author = entry
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let created_at = entry
+            .get("submittedAt")
+            .or_else(|| entry.get("createdAt"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let url = entry.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(PrComment {
+            id,
+            author,
+            body: truncate_body(body, PR_COMMENT_BODY_MAX),
+            path: None,
+            line: None,
+            created_at,
+            url,
+        });
+    }
+    out
+}
+
+/// Parse `gh api repos/{owner}/{repo}/pulls/<number>/comments` (inline diff
+/// review comments).
+fn parse_pr_inline_comments(said: &str) -> Vec<PrComment> {
+    let Ok(value) = serde_json::from_str::<Value>(said.trim()) else { return Vec::new() };
+    let Some(entries) = value.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries {
+        let body = entry.get("body").and_then(Value::as_str).unwrap_or_default();
+        if body.trim().is_empty() {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+            .unwrap_or_else(|| format!("inline-{}", out.len() + 1));
+        let author = entry
+            .get("user")
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let line = entry
+            .get("line")
+            .and_then(Value::as_u64)
+            .or_else(|| entry.get("original_line").and_then(Value::as_u64))
+            .and_then(|n| u32::try_from(n).ok());
+        let created_at =
+            entry.get("created_at").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let url = entry.get("html_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(PrComment {
+            id,
+            author,
+            body: truncate_body(body, PR_COMMENT_BODY_MAX),
+            path,
+            line,
+            created_at,
+            url,
+        });
+    }
+    out
+}
+
+/// Fetch checks and review comments for pull request `number` in `dir` using
+/// the person's own `gh` CLI (with `account`'s token when configured).
+pub fn pull_request_details(
+    dir: &Path,
+    number: u64,
+    account: Option<&AsAccount>,
+) -> Result<PullRequestDetails> {
+    pull_request_details_with(&gh_program(), dir, number, account)
+}
+
+fn pull_request_details_with(
+    program: &OsStr,
+    dir: &Path,
+    number: u64,
+    account: Option<&AsAccount>,
+) -> Result<PullRequestDetails> {
+    let num = number.to_string();
+
+    // 1. Checks (`gh pr checks <number> --json name,state,bucket,link,workflow`).
+    // `gh pr checks` returns exit code 8 when checks are pending and 1 when
+    // checks are failing, while still printing valid JSON to stdout.
+    let mut checks_cmd = gh_in_dir(program, dir, account);
+    checks_cmd.args(["pr", "checks", &num, "--json", "name,state,bucket,link,workflow"]);
+    let checks = match run_limited(checks_cmd, GH_LIMIT) {
+        Ran::Missing => bail!("The gh program is not installed on this computer."),
+        Ran::TooSlow => bail!("The gh program did not return pull request checks in time."),
+        Ran::Done { status, out, err } => {
+            let code = status.code();
+            if status.success() || code == Some(1) || code == Some(8) {
+                if let Some(parsed) = parse_pr_checks(&out) {
+                    parsed
+                } else if err.to_ascii_lowercase().contains("no checks reported") {
+                    Vec::new()
+                } else if !status.success() {
+                    let msg = err.trim();
+                    let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+                    return Err(refused("pull request checks", account, err));
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let msg = err.trim();
+                let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+                return Err(refused("pull request checks", account, err));
+            }
+        }
+    };
+
+    // 2. General PR comments and review summaries (`gh pr view <number> --json comments,reviews`).
+    let mut view_cmd = gh_in_dir(program, dir, account);
+    view_cmd.args(["pr", "view", &num, "--json", "comments,reviews"]);
+    let mut comments = match run_limited(view_cmd, GH_LIMIT) {
+        Ran::Done { status, out, .. } if status.success() => parse_pr_view_comments(&out),
+        Ran::Missing => bail!("The gh program is not installed on this computer."),
+        Ran::TooSlow => bail!("The gh program did not return pull request comments in time."),
+        Ran::Done { out, err, .. } => {
+            let msg = err.trim();
+            let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+            return Err(refused("pull request comments", account, err));
+        }
+    };
+
+    // 3. Inline diff review comments (`gh api repos/{owner}/{repo}/pulls/<number>/comments`).
+    // If `gh api` fails (e.g. unsupported or empty), keep the comments from `gh pr view`.
+    let mut api_cmd = gh_in_dir(program, dir, account);
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{num}/comments");
+    api_cmd.args(["api", &endpoint]);
+    if let Ran::Done { status, out, .. } = run_limited(api_cmd, GH_LIMIT) {
+        if status.success() {
+            comments.extend(parse_pr_inline_comments(&out));
+        }
+    }
+
+    comments.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    if comments.len() > PR_COMMENTS_MAX {
+        comments.truncate(PR_COMMENTS_MAX);
+    }
+
+    Ok(PullRequestDetails { number, checks, comments })
+}
+
+/// Re-run failed jobs of each GitHub Actions workflow run in `run_ids` via
+/// `gh run rerun <run_id> --failed`. Every id is validated to be non-empty
+/// ASCII digits before `gh` is ever invoked. Returns the number of distinct
+/// workflow runs re-run.
+pub fn rerun_failed_checks(dir: &Path, run_ids: &[String], account: Option<&AsAccount>) -> Result<usize> {
+    rerun_failed_checks_with(&gh_program(), dir, run_ids, account)
+}
+
+fn rerun_failed_checks_with(
+    program: &OsStr,
+    dir: &Path,
+    run_ids: &[String],
+    account: Option<&AsAccount>,
+) -> Result<usize> {
+    let mut unique: Vec<&str> = Vec::new();
+    for raw in run_ids {
+        let id = raw.as_str();
+        if !is_valid_run_id(id) {
+            bail!("Invalid workflow run id: expected digits only.");
+        }
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        bail!("No failed workflow runs to re-run.");
+    }
+    let mut count = 0usize;
+    for id in unique {
+        let mut cmd = gh_in_dir(program, dir, account);
+        cmd.args(["run", "rerun", id, "--failed"]);
+        match run_limited(cmd, GH_LIMIT) {
+            Ran::Done { status, .. } if status.success() => {
+                count += 1;
+            }
+            Ran::Missing => bail!("The gh program is not installed on this computer."),
+            Ran::TooSlow => bail!("The gh program did not answer in time when re-running workflow {id}."),
+            Ran::Done { out, err, .. } => {
+                let msg = err.trim();
+                let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+                return Err(refused("workflow re-run", account, err));
+            }
+        }
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,5 +1289,82 @@ mod tests {
         );
         assert_eq!(github_reason(r#"{"message":"Bad credentials."}"#), "Bad credentials");
         assert_eq!(github_reason("not json"), "it gave no reason");
+    }
+
+    #[test]
+    fn extracts_actions_run_ids_only_from_actions_urls() {
+        assert_eq!(
+            extract_actions_run_id("https://github.com/org/repo/actions/runs/123456789/job/987654"),
+            Some("123456789".into())
+        );
+        assert_eq!(extract_actions_run_id("https://github.com/org/repo/actions/runs/42"), Some("42".into()));
+        assert_eq!(
+            extract_actions_run_id("https://ghe.example.com/org/repo/actions/runs/555/attempts/2?pr=1"),
+            Some("555".into())
+        );
+        assert_eq!(extract_actions_run_id("https://circleci.com/gh/org/repo/123"), None);
+        assert_eq!(extract_actions_run_id("https://github.com/org/repo/pull/12"), None);
+        assert_eq!(extract_actions_run_id("https://github.com/org/repo/actions/runs/abc/job/1"), None);
+        assert_eq!(extract_actions_run_id("https://github.com/org/repo/actions/runs/"), None);
+    }
+
+    #[test]
+    fn rerun_failed_checks_rejects_empty_and_non_numeric_run_ids() {
+        let nowhere = std::env::temp_dir().join("octet-no-gh-here-at-all").join("gh");
+        let dir = std::env::temp_dir();
+
+        let empty_err =
+            rerun_failed_checks_with(nowhere.as_os_str(), &dir, &[], None).unwrap_err().to_string();
+        assert_eq!(empty_err, "No failed workflow runs to re-run.");
+
+        for bad in ["--all", "123; rm -rf /", "", "-1", "12a3", "123 456"] {
+            let err = rerun_failed_checks_with(nowhere.as_os_str(), &dir, &[bad.to_string()], None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Invalid workflow run id"), "bad={bad:?} err={err}");
+        }
+    }
+
+    #[test]
+    fn parses_pr_checks_and_comments_with_utf8_safe_truncation() {
+        let checks_json = r#"[
+            {"name":"test","state":"FAILURE","bucket":"fail","link":"https://github.com/o/r/actions/runs/888/job/1","workflow":"CI"},
+            {"name":"lint","state":"SUCCESS","bucket":"pass","link":"https://ci.example.com/1","workflow":null}
+        ]"#;
+        let checks = parse_pr_checks(checks_json).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].run_id.as_deref(), Some("888"));
+        assert_eq!(checks[0].bucket, "fail");
+        assert_eq!(checks[1].run_id, None);
+
+        let view_json = r#"{
+            "comments": [
+                {"id":"IC_1","author":{"login":"bob"},"body":"General note","createdAt":"2026-12-15T10:05:00Z","url":"https://github.com/o/r/pull/1#ic1"}
+            ],
+            "reviews": [
+                {"id":"PRR_1","author":{"login":"carol"},"body":"   ","submittedAt":"2026-12-15T10:01:00Z"},
+                {"id":"PRR_2","author":{"login":"carol"},"body":"Please fix","submittedAt":"2026-12-15T10:06:00Z","url":"https://github.com/o/r/pull/1#prr2"}
+            ]
+        }"#;
+        let view_comments = parse_pr_view_comments(view_json);
+        assert_eq!(view_comments.len(), 2);
+        assert_eq!(view_comments[0].author, "bob");
+        assert_eq!(view_comments[1].author, "carol");
+
+        let inline_json = r#"[
+            {"id":101,"user":{"login":"alice"},"body":"Check this","path":"src/main.rs","line":42,"created_at":"2026-12-15T10:00:00Z","html_url":"https://github.com/o/r/pull/1#r101"},
+            {"id":102,"user":{"login":"dan"},"body":"Old line","path":"src/lib.rs","line":null,"original_line":9,"created_at":"2026-12-15T10:02:00Z"}
+        ]"#;
+        let inline_comments = parse_pr_inline_comments(inline_json);
+        assert_eq!(inline_comments.len(), 2);
+        assert_eq!(inline_comments[0].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(inline_comments[0].line, Some(42));
+        assert_eq!(inline_comments[1].line, Some(9));
+
+        // UTF-8 safe truncation on multi-byte characters
+        let emojis = "🚀".repeat(600); // 2400 bytes
+        let truncated = truncate_body(&emojis, PR_COMMENT_BODY_MAX);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.len() <= PR_COMMENT_BODY_MAX + "…".len());
     }
 }

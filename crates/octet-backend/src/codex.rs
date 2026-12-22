@@ -178,9 +178,38 @@ pub(crate) async fn start_server(
     secrets: &[(String, String)],
 ) -> Result<Server> {
     let cmd = server_command(profile_dir, cwd, before, overrides, secrets)?;
-    let server = rpc::start(cmd, "Codex", false)?;
-    handshake(&server.rpc).await?;
-    Ok(server)
+    let rpc::Server { child, rpc, incoming } = rpc::start(cmd, "Codex", false)?;
+    let run = crate::process::ShortRun::new(child);
+    if let Err(err) = handshake(&rpc).await {
+        rpc.close().await;
+        run.end().await;
+        return Err(err);
+    }
+    Ok(Server { child: run.into_child(), rpc, incoming })
+}
+
+/// Start `codex app-server` for a short question (model list, limits,
+/// identity): in its own process group on unix, owned by [`ShortRun`] so
+/// every exit and give-up path ends it gently. The account is held in use
+/// (`codex_store::in_use`, waiting first while it is being joined) before
+/// the program starts, and the run holds it until the program has ended.
+pub(crate) async fn start_short_server(
+    profile_dir: Option<&Path>,
+) -> Result<(crate::process::ShortRun, Rpc)> {
+    let in_use = crate::codex_store::in_use(profile_dir).await;
+    let temp = std::env::temp_dir();
+    #[allow(unused_mut)]
+    let mut cmd = server_command(profile_dir, Some(temp.as_path()), &[], &[], &[])?;
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let rpc::Server { child, rpc, incoming: _ } = rpc::start(cmd, "Codex", false)?;
+    let run = crate::process::ShortRun::new(child).holding(in_use);
+    if let Err(err) = handshake(&rpc).await {
+        rpc.close().await;
+        run.end().await;
+        return Err(err);
+    }
+    Ok((run, rpc))
 }
 
 /// The command [`start_server`] starts.
@@ -192,6 +221,8 @@ fn server_command(
     secrets: &[(String, String)],
 ) -> Result<tokio::process::Command> {
     let mut cmd = find_program(&CODEX)?.command();
+    #[cfg(unix)]
+    cmd.process_group(0);
     // An account that shares its conversations keeps Codex's databases in
     // the shared store too (`codex_store`).
     let shared = crate::codex_store::sqlite_args(profile_dir);
@@ -273,6 +304,7 @@ const NOT_SEEN: &str =
 struct Opened {
     server: Server,
     thread_id: String,
+    resumed: bool,
     /// What to say in the thread once this start is the one kept.
     notes: Vec<String>,
 }
@@ -316,6 +348,7 @@ async fn open(
             }
         }
     }
+    let did_resume = resumed.is_some();
     let started = match resumed {
         Some(result) => result,
         None => {
@@ -325,13 +358,14 @@ async fn open(
     let Some(thread_id) = started["thread"]["id"].as_str().map(str::to_string) else {
         bail!("Codex did not return a session id");
     };
-    Ok(Opened { server, thread_id, notes })
+    Ok(Opened { server, thread_id, resumed: did_resume, notes })
 }
 
 // ───────────────────────── the backend ─────────────────────────
 
 pub struct CodexBackend {
     child: Child,
+    job: Option<crate::process::ChildJob>,
     rpc: Rpc,
     thread_id: String,
     config: SessionConfig,
@@ -350,6 +384,16 @@ struct Shared {
     tool_questions: std::collections::HashSet<String>,
     error_reported: bool,
     usage: Usage,
+    /// Whether this Codex process resumed an existing session via `thread/resume`.
+    resumed: bool,
+    /// Whether `prev_total_*` has been initialized from the first token update.
+    baseline_set: bool,
+    /// Cumulative totals already accounted for in earlier turns (or before resume).
+    prev_total_input: u64,
+    prev_total_output: u64,
+    /// Latest thread-cumulative totals reported by `thread/tokenUsage/updated`.
+    total_input: u64,
+    total_output: u64,
     /// What each pending file change touches, to describe its approval prompt.
     file_changes: HashMap<String, String>,
     /// Codex's own questions with choices (`item/tool/requestUserInput`)
@@ -489,7 +533,8 @@ impl CodexBackend {
             }
             opened => opened?,
         };
-        let Opened { server: Server { child, rpc, mut incoming }, thread_id, notes } = opened;
+        let Opened { server: Server { child, rpc, mut incoming }, thread_id, resumed, notes } = opened;
+        let job = crate::process::ChildJob::assign(&child);
         for text in notes {
             let _ = out.send(BackendOut::Event(EventKind::Info { text }));
         }
@@ -500,7 +545,7 @@ impl CodexBackend {
             session_id: kept,
         }));
 
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared { resumed, ..Default::default() }));
         let (task_shared, task_rpc, task_out) = (shared.clone(), rpc.clone(), out.clone());
         tokio::spawn(async move {
             while let Some(message) = incoming.recv().await {
@@ -558,7 +603,7 @@ impl CodexBackend {
         });
 
         let took_instructions = config.instructions.as_deref().is_some_and(|t| !t.trim().is_empty());
-        Ok(Self { child, rpc, thread_id, config, shared, out, took_instructions })
+        Ok(Self { child, job, rpc, thread_id, config, shared, out, took_instructions })
     }
 
     /// What a turn is given: the text (with the list of attached files),
@@ -694,10 +739,19 @@ impl Backend for CodexBackend {
     }
 
     async fn shutdown(&mut self) {
+        let pid = self.child.id();
         self.rpc.close().await;
-        if tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await.is_err() {
-            let _ = self.child.kill().await;
+        if tokio::time::timeout(crate::process::end_grace(), self.child.wait()).await.is_err() {
+            crate::process::kill_tree(pid, &mut self.child).await;
         }
+        drop(self.job.take());
+    }
+
+    async fn force_kill(&mut self) {
+        let pid = self.child.id();
+        self.rpc.close().await;
+        crate::process::kill_tree(pid, &mut self.child).await;
+        drop(self.job.take());
     }
 }
 
@@ -918,9 +972,26 @@ fn translate_notification(method: &str, params: &Value, shared: &Mutex<Shared>) 
         }
         "thread/tokenUsage/updated" => {
             let usage = &params["tokenUsage"];
+            let total_in = usage["total"]["inputTokens"].as_u64().unwrap_or(0);
+            let total_out = usage["total"]["outputTokens"].as_u64().unwrap_or(0);
+            let last_in = usage["last"]["inputTokens"].as_u64().unwrap_or(0);
+            let last_out = usage["last"]["outputTokens"].as_u64().unwrap_or(0);
             let mut shared = shared.lock().unwrap();
-            shared.usage.input_tokens = usage["total"]["inputTokens"].as_u64().unwrap_or(0);
-            shared.usage.output_tokens = usage["total"]["outputTokens"].as_u64().unwrap_or(0);
+            if !shared.baseline_set {
+                if shared.resumed && shared.turn_id.is_none() {
+                    shared.prev_total_input = total_in;
+                    shared.prev_total_output = total_out;
+                } else if shared.resumed && shared.turn_id.is_some() {
+                    shared.prev_total_input = total_in.saturating_sub(last_in);
+                    shared.prev_total_output = total_out.saturating_sub(last_out);
+                } else {
+                    shared.prev_total_input = 0;
+                    shared.prev_total_output = 0;
+                }
+                shared.baseline_set = true;
+            }
+            shared.total_input = total_in;
+            shared.total_output = total_out;
             shared.usage.context_used = usage["last"]["totalTokens"].as_u64();
             shared.usage.context_window = usage["modelContextWindow"].as_u64();
         }
@@ -948,7 +1019,14 @@ fn translate_notification(method: &str, params: &Value, shared: &Mutex<Shared>) 
                 events.push(error_event(&turn["error"]));
             }
             shared.error_reported = false;
-            events.push(EventKind::TurnCompleted { stop, usage: Some(shared.usage.clone()) });
+            let mut turn_usage = shared.usage.clone();
+            turn_usage.input_tokens = shared.total_input.saturating_sub(shared.prev_total_input);
+            turn_usage.output_tokens = shared.total_output.saturating_sub(shared.prev_total_output);
+            shared.prev_total_input = shared.total_input;
+            shared.prev_total_output = shared.total_output;
+            shared.usage.input_tokens = turn_usage.input_tokens;
+            shared.usage.output_tokens = turn_usage.output_tokens;
+            events.push(EventKind::TurnCompleted { stop, usage: Some(turn_usage) });
         }
         _ => {}
     }
@@ -1041,45 +1119,32 @@ fn looks_signed_out_error(err: &anyhow::Error) -> bool {
 /// account held in use first): `account/rateLimits/read`, read as during a
 /// thread ([`rate_limit_event`]). No conversation is opened. `None` when it
 /// could not be started, refused or had nothing to show; `SignedOut` when
-/// Codex reports the account is not authenticated. The program and what it
-/// started are ended before this returns, and when the caller gives up
+/// Codex reports the account is not authenticated. Its input is closed and
+/// the program is ended gently on every path, and when the caller gives up
 /// waiting.
 pub(crate) async fn limits_now(profile_dir: Option<&Path>) -> Option<crate::usage_check::Reading> {
-    let _in_use = crate::codex_store::in_use(profile_dir).await;
-    #[allow(unused_mut)]
-    let mut cmd = server_command(profile_dir, None, &[], &[], &[]).ok()?;
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut server = rpc::start(cmd, "Codex", false).ok()?;
-    let pid = server.child.id();
-    let ender = crate::process::EndsTree::new(pid);
-    let limits = async {
-        handshake(&server.rpc).await.ok()?;
-        match server.rpc.request("account/rateLimits/read", Value::Null).await {
-            Ok(result) => match rate_limit_event(&result["rateLimits"])? {
-                EventKind::RateLimit { windows, limited } => {
-                    Some(crate::usage_check::Reading::RateLimit { windows, limited })
-                }
-                _ => None,
-            },
-            Err(err) if looks_signed_out_error(&err) => Some(crate::usage_check::Reading::SignedOut),
-            Err(_) => None,
-        }
-    }
-    .await;
-    server.rpc.close().await;
-    crate::process::kill_tree(pid, &mut server.child).await;
-    ender.ended();
+    let (run, rpc) = start_short_server(profile_dir).await.ok()?;
+    let limits = match rpc.request("account/rateLimits/read", Value::Null).await {
+        Ok(result) => rate_limit_event(&result["rateLimits"]).and_then(|event| match event {
+            EventKind::RateLimit { windows, limited } => {
+                Some(crate::usage_check::Reading::RateLimit { windows, limited })
+            }
+            _ => None,
+        }),
+        Err(err) if looks_signed_out_error(&err) => Some(crate::usage_check::Reading::SignedOut),
+        Err(_) => None,
+    };
+    rpc.close().await;
+    run.end().await;
     limits
 }
 
 /// Who is signed in to this profile, if anyone (e.g. `name@example.com (plus)`).
 pub async fn signed_in_identity(profile_dir: Option<&Path>) -> Result<Option<String>> {
-    let _in_use = crate::codex_store::in_use(profile_dir).await;
-    let mut server = start_server(profile_dir, None, &[], &[], &[]).await?;
-    let result = server.rpc.request("account/read", json!({})).await;
-    server.rpc.close().await;
-    let _ = server.child.kill().await;
+    let (run, rpc) = start_short_server(profile_dir).await?;
+    let result = rpc.request("account/read", json!({})).await;
+    rpc.close().await;
+    run.end().await;
     let account = &result?["account"];
     Ok(match account["type"].as_str() {
         Some("chatgpt") => {
@@ -1499,6 +1564,7 @@ mod tests {
             fork: None,
             last_answer: None,
             instructions: None,
+            extra_dirs: Vec::new(),
         };
         assert!(thread_settings(&config).get("developerInstructions").is_none());
 
@@ -1507,5 +1573,94 @@ mod tests {
 
         config.instructions = Some("  Be brief. ".into());
         assert_eq!(thread_settings(&config)["developerInstructions"], json!("Be brief."));
+    }
+
+    #[test]
+    fn codex_turn_completed_emits_per_turn_token_deltas_across_turns_and_resume() {
+        let token_update = |total_in: u64, total_out: u64, last_in: u64, last_out: u64, last_total: u64| {
+            json!({
+                "tokenUsage": {
+                    "total": { "inputTokens": total_in, "outputTokens": total_out },
+                    "last": { "inputTokens": last_in, "outputTokens": last_out, "totalTokens": last_total },
+                    "modelContextWindow": 200_000
+                }
+            })
+        };
+        let finish = |shared: &Mutex<Shared>| -> Usage {
+            let events = translate_notification(
+                "turn/completed",
+                &json!({ "turn": { "status": "completed" } }),
+                shared,
+            );
+            match events.into_iter().next() {
+                Some(EventKind::TurnCompleted { usage: Some(u), .. }) => u,
+                other => panic!("expected TurnCompleted with usage, got {other:?}"),
+            }
+        };
+
+        // 1. Fresh session across 3 turns: each TurnCompleted must emit only that turn's delta.
+        let shared = Mutex::new(Shared::default());
+        translate_notification("turn/started", &json!({ "turn": { "id": "t1" } }), &shared);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(1000, 200, 1000, 200, 1200),
+            &shared,
+        );
+        let u1 = finish(&shared);
+        assert_eq!((u1.input_tokens, u1.output_tokens, u1.context_used), (1000, 200, Some(1200)));
+
+        translate_notification("turn/started", &json!({ "turn": { "id": "t2" } }), &shared);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(1600, 350, 600, 150, 1950),
+            &shared,
+        );
+        let u2 = finish(&shared);
+        assert_eq!((u2.input_tokens, u2.output_tokens, u2.context_used), (600, 150, Some(1950)));
+
+        translate_notification("turn/started", &json!({ "turn": { "id": "t3" } }), &shared);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(2100, 500, 500, 150, 2600),
+            &shared,
+        );
+        let u3 = finish(&shared);
+        assert_eq!((u3.input_tokens, u3.output_tokens, u3.context_used), (500, 150, Some(2600)));
+
+        // 2. Resumed session where pre-turn tokenUsage arrives before turn/started.
+        let resumed_pre = Mutex::new(Shared { resumed: true, ..Default::default() });
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(2100, 500, 500, 150, 2600),
+            &resumed_pre,
+        );
+        translate_notification("turn/started", &json!({ "turn": { "id": "t4" } }), &resumed_pre);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(2400, 620, 300, 120, 3020),
+            &resumed_pre,
+        );
+        let u4 = finish(&resumed_pre);
+        assert_eq!((u4.input_tokens, u4.output_tokens), (300, 120));
+
+        // 3. Resumed session where first tokenUsage arrives DURING the first resumed turn.
+        let resumed_mid = Mutex::new(Shared { resumed: true, ..Default::default() });
+        translate_notification("turn/started", &json!({ "turn": { "id": "t4" } }), &resumed_mid);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(2400, 620, 300, 120, 3020),
+            &resumed_mid,
+        );
+        let u4b = finish(&resumed_mid);
+        assert_eq!((u4b.input_tokens, u4b.output_tokens), (300, 120));
+
+        translate_notification("turn/started", &json!({ "turn": { "id": "t5" } }), &resumed_mid);
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &token_update(2900, 700, 500, 80, 3600),
+            &resumed_mid,
+        );
+        let u5 = finish(&resumed_mid);
+        assert_eq!((u5.input_tokens, u5.output_tokens), (500, 80));
     }
 }

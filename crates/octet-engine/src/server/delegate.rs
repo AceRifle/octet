@@ -10,6 +10,33 @@ use octet_routing::resolve::{resolve_choice, with_effort, Choice};
 
 use super::*;
 
+/// How long a delegated helper may go without starting or producing output
+/// before its parent thread is warned once.
+pub(super) const HELPER_SILENT_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// Silent limit for delegated helpers. Overridable ONLY in debug builds via
+/// `OCTET_HELPER_SILENT_SECS` (parsed as `u64`, `>= 1`).
+pub(super) fn helper_silent_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("OCTET_HELPER_SILENT_SECS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&secs| secs >= 1)
+    {
+        return Duration::from_secs(secs);
+    }
+    HELPER_SILENT_LIMIT
+}
+
+/// Active watchdog state for a delegated sub-agent thread.
+pub(super) struct HelperWatch {
+    pub(super) parent: String,
+    pub(super) title: String,
+    pub(super) started: bool,
+    pub(super) last_activity: Instant,
+    pub(super) warned: bool,
+}
+
 impl Engine {
     fn load_agents(&self, project_dir: Option<&Path>) -> Vec<Agent> {
         agents::load(project_dir, &self.paths.agents_dir(), &self.settings.removed_builtins.agents)
@@ -131,10 +158,18 @@ impl Engine {
             // (In the folder of a thread without a project, it has none either.)
             no_project: parent_meta.no_project,
             asks_question: false,
+            last_stop: None,
+            extra_dirs: Vec::new(),
+            side_of: None,
+            side_history_seq: None,
+            muted: false,
         };
         let id = meta.id.clone();
-        self.threads
-            .insert(id.clone(), ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false });
+        let title = meta.title.clone();
+        self.threads.insert(
+            id.clone(),
+            ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false, draft: None },
+        );
         self.saved(&id);
         let text = agents::brief(agent.as_ref(), &prompt);
         let brief = RunnerCommand::Send {
@@ -144,8 +179,96 @@ impl Engine {
             lines: Vec::new(),
             note: None,
             by_octet: false,
+            hold: false,
         };
         self.command_runner(&id, brief, true)?;
+        self.helper_watch.insert(
+            id.clone(),
+            HelperWatch {
+                parent: parent.to_string(),
+                title,
+                started: false,
+                last_activity: Instant::now(),
+                warned: false,
+            },
+        );
         Ok(Response::Thread(self.thread(&id)?.clone()))
+    }
+
+    /// Update or clear the watchdog entry when a delegated child emits an event.
+    pub(super) fn helper_watch_event(&mut self, thread: &str, kind: &EventKind) {
+        if !self.helper_watch.contains_key(thread) {
+            return;
+        }
+        match kind {
+            EventKind::TurnStarted { .. } => {
+                if let Some(watch) = self.helper_watch.get_mut(thread) {
+                    watch.started = true;
+                    watch.last_activity = Instant::now();
+                }
+            }
+            EventKind::TurnCompleted { .. } => {
+                self.helper_watch.remove(thread);
+            }
+            _ => {
+                if let Some(watch) = self.helper_watch.get_mut(thread) {
+                    watch.last_activity = Instant::now();
+                }
+            }
+        }
+    }
+
+    /// Remove any watchdog entries for a deleted or force-stopped thread.
+    pub(super) fn helper_watch_forget(&mut self, thread: &str) {
+        self.helper_watch.remove(thread);
+        self.helper_watch.retain(|_, watch| watch.parent != thread);
+    }
+
+    /// Warn a helper's parent thread ONCE if the helper never started or has
+    /// emitted no events for `helper_silent_limit()`. Helpers waiting on the
+    /// user (`WaitingApproval` or `asks_question`) are never considered silent.
+    pub(super) fn check_helper_watch(&mut self, now: Instant) {
+        let limit = helper_silent_limit();
+        let mut expired = Vec::new();
+        for (child, watch) in &mut self.helper_watch {
+            if watch.warned {
+                continue;
+            }
+            let Some(snapshot) = self.threads.get(child) else {
+                continue;
+            };
+            if snapshot.meta.status == ThreadStatus::WaitingApproval || snapshot.meta.asks_question {
+                watch.last_activity = now;
+                continue;
+            }
+            let silent = now.duration_since(watch.last_activity);
+            if silent >= limit {
+                watch.warned = true;
+                expired.push((
+                    watch.parent.clone(),
+                    child.clone(),
+                    watch.title.clone(),
+                    silent.as_secs().max(1),
+                    watch.started,
+                ));
+            }
+        }
+        for (parent, child, title, silent_secs, started) in expired {
+            if !self.threads.contains_key(&parent) {
+                continue;
+            }
+            self.broadcast(&Notification::HelperSilent {
+                parent: parent.clone(),
+                child: child.clone(),
+                title: title.clone(),
+                silent_secs,
+                started,
+            });
+            let kind = EventKind::HelperSilent { child, title, silent_secs, started };
+            let written = eventlog::EventLog::open(&self.paths.events_file(&parent))
+                .and_then(|mut log| log.append(kind.clone()))
+                .ok();
+            self.forward_event(&parent, written.unwrap_or_else(|| Event::ephemeral(kind)));
+        }
     }
 }

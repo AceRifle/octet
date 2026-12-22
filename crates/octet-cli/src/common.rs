@@ -159,6 +159,8 @@ pub fn usage_summary(account: &Account) -> String {
         parts.join(" · ")
     } else if let Some(spend) = account.spend.as_ref().and_then(spend_summary) {
         spend
+    } else if account.usage_check_failed {
+        "no answer to the last check".to_string()
     } else {
         "no usage reported yet".to_string()
     }
@@ -191,6 +193,7 @@ mod tests {
             plan: None,
             spend: None,
             signed_out: false,
+            usage_check_failed: false,
         }
     }
 
@@ -305,5 +308,21 @@ mod tests {
         account.usage.clear();
         account.spend = None;
         assert_eq!(usage_summary(&account), "no usage reported yet");
+    }
+
+    #[test]
+    fn usage_summary_reports_failed_check_only_without_windows_or_spend() {
+        let mut account = sample_account();
+        account.usage_check_failed = true;
+        assert_eq!(usage_summary(&account), "no answer to the last check");
+
+        // Old usage windows are still worth showing.
+        account.usage = vec![RateWindow { name: "5 hour".into(), used_percent: Some(25.0), resets_at: None }];
+        assert_eq!(usage_summary(&account), "5 hour 75% left");
+
+        // Signed-out takes precedence over usage_check_failed.
+        account.usage.clear();
+        account.signed_out = true;
+        assert_eq!(usage_summary(&account), "signed out — sign in again");
     }
 }

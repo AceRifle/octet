@@ -404,6 +404,10 @@ async fn automations_and_threads_to_look_at_at_the_keyboard() {
         last_run: None,
         last_thread: None,
         next_run: None,
+        reuse_thread: false,
+        thread_id: None,
+        effort: None,
+        last_error: None,
     };
     let made = h.client.put_automation(wanted).await.unwrap().remove(0);
     let run = h.client.run_automation(&made.id).await.unwrap().meta.id;
@@ -481,5 +485,38 @@ async fn attaching_a_file_and_the_tool_servers_at_the_keyboard() {
 
     term.say("/quit");
     assert_eq!(term.closed(), 0);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_thread_is_not_marked_unread_or_done() {
+    let h = Harness::start("stop-unread").await;
+    h.account("claude", "work").await;
+    // Create the thread without subscribing so no window is watching it.
+    let id = h.client.create_thread(&h.project, None, None, None).await.unwrap().meta.id;
+
+    // Start a slow turn with no window subscribed, then stop it.
+    h.hold(true);
+    h.client.send(&id, "[slow] take a while").await.unwrap();
+    h.wait_for(&id, |thread| thread.meta.status == ThreadStatus::Running).await;
+    h.client.interrupt(&id).await.unwrap();
+    h.hold(false);
+    h.wait_idle(&id).await;
+
+    let snap = h.snapshot(&id).await;
+    assert_eq!(snap.meta.last_stop, Some(octet_core::event::StopReason::Interrupted));
+    assert!(!snap.meta.unread, "a stopped (interrupted) thread must not be marked unread / Done");
+
+    // By contrast, a completed unwatched turn sets last_stop = Completed and unread = true.
+    h.client.send(&id, "finish normally").await.unwrap();
+    h.wait_for(&id, |thread| {
+        thread.meta.status == ThreadStatus::Idle
+            && thread.meta.last_stop == Some(octet_core::event::StopReason::Completed)
+    })
+    .await;
+    let done = h.snapshot(&id).await;
+    assert_eq!(done.meta.last_stop, Some(octet_core::event::StopReason::Completed));
+    assert!(done.meta.unread, "an unwatched completed turn should be marked unread");
+
     h.finish().await;
 }

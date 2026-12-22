@@ -7,6 +7,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 
 import { profileSummary } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import { markedParts } from "../lib/library";
 import { notInstalled, searchDetail } from "../lib/providerinstall";
 import { useKeyHints } from "../lib/narrow";
@@ -246,7 +247,7 @@ function useSettingsSearch() {
     chooseResult(entry);
   };
   const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeEvent(event)) return;
     if (event.key === "Escape") {
       // Escape empties the search first; an empty one lets Escape close Settings (or go back).
       if (query !== "") {

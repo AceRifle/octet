@@ -15,6 +15,7 @@ import {
   projectMark,
   providerWord,
 } from "./threadlist";
+import { shouldMarkUnreadOnThreadUpdate } from "./store";
 import type { ThreadSnapshot, Waiting } from "./types";
 
 const NOON = Date.UTC(2026, 0, 10, 12, 0);
@@ -119,6 +120,18 @@ describe("the state a card says", () => {
     expect(cardState(rowMark({ status: "idle" }, null, false), null, now)).toBeNull();
     expect(cardState(rowMark({ status: "waiting_approval" }, null, true), null, now)?.words).toBe("Approval");
     expect(cardState(rowMark({ status: "running" }, null, true), null, now)?.words).toBe("Working");
+  });
+
+  it("never labels an interrupted (stopped) thread as Done", () => {
+    expect(cardState(rowMark({ status: "idle" }, null, false), null, now, "interrupted")).toBeNull();
+    expect(cardState("unread", null, now, "interrupted")).toEqual({ mark: "unread", words: "Stopped" });
+    expect(cardState("unread", null, now, "completed")).toEqual({ mark: "unread", words: "Done" });
+
+    const running = thread("t-stop", "C:\\shop", 1, { status: "running" });
+    const stopped = thread("t-stop", "C:\\shop", 0, { status: "idle", last_stop: "interrupted" });
+    const completed = thread("t-stop", "C:\\shop", 0, { status: "idle", last_stop: "completed" });
+    expect(shouldMarkUnreadOnThreadUpdate(running, stopped, false)).toBe(false);
+    expect(shouldMarkUnreadOnThreadUpdate(running, completed, false)).toBe(true);
   });
 });
 

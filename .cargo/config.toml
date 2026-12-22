@@ -58,6 +58,13 @@ OCTET_OPENCODE_BIN = { value = "target/fenced/no-program-here", relative = true 
 OCTET_COPILOT_BIN = { value = "target/fenced/no-program-here", relative = true }
 OCTET_KIMI_BIN = { value = "target/fenced/no-program-here", relative = true }
 OCTET_GROK_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_KIRO_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_CLINE_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_KILO_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_HERMES_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_DROID_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_VIBE_BIN = { value = "target/fenced/no-program-here", relative = true }
+OCTET_PI_BIN = { value = "target/fenced/no-program-here", relative = true }
 OCTET_TAILSCALE_BIN = { value = "target/fenced/no-program-here", relative = true }
 OCTET_CLOUDFLARED_BIN = { value = "target/fenced/no-program-here", relative = true }
 OCTET_CLOUDFLARED_DOWNLOAD_URL = "http://127.0.0.1:9/cloudflared"

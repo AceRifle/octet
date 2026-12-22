@@ -364,3 +364,52 @@ async fn only_the_time_a_machine_is_away_counts_against_a_request() {
     drop(window);
     server.end().await;
 }
+
+#[tokio::test]
+async fn request_with_id_preserves_caller_id_across_reconnects() {
+    let Set { server, home, mut machine, window } = set("remote-caller-id").await;
+    let able = welcome(&["request_ids"]);
+    let (remote, mut events) = Remote::start(&window, home.id(), quick());
+    let remote = Arc::new(remote);
+    let mut there = take(&mut machine, &able).await;
+    up(&mut events).await;
+
+    let caller_id = "send-caller-chosen-id-12345";
+    let r = remote.clone();
+    let asking =
+        tokio::spawn(
+            async move { r.request_with_id(send("hello with id"), Some(caller_id.to_string())).await },
+        );
+    let first = sent(&mut there).await;
+    assert_eq!(first["request_id"], caller_id);
+
+    // Drop the channel before answering; on reconnect the exact same frame and
+    // caller request_id must be replayed.
+    drop(there);
+    down(&mut events).await;
+    let mut there = take(&mut machine, &able).await;
+    up(&mut events).await;
+    let replayed = sent(&mut there).await;
+    assert_eq!(replayed, first);
+    assert_eq!(replayed["request_id"], caller_id);
+
+    answer(&there, first["id"].as_u64().unwrap(), Response::Ok);
+    assert!(soon(asking).await.unwrap().is_ok());
+
+    // A second manual retry with the same caller_id also carries that exact ID.
+    let r2 = remote.clone();
+    let retry =
+        tokio::spawn(
+            async move { r2.request_with_id(send("hello with id"), Some(caller_id.to_string())).await },
+        );
+    let second = sent(&mut there).await;
+    assert_eq!(second["request_id"], caller_id);
+    answer(&there, second["id"].as_u64().unwrap(), Response::Ok);
+    assert!(soon(retry).await.unwrap().is_ok());
+
+    drop(remote);
+    drop(there);
+    drop(machine);
+    drop(window);
+    server.end().await;
+}

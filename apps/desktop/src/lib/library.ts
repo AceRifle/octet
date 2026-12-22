@@ -87,7 +87,7 @@ export function groupThreads(threads: Readonly<Record<string, ThreadSnapshot>>):
   const pinned: ThreadRowData[] = [];
   const groups = new Map<string, ProjectGroup>();
   const tops = Object.values(threads)
-    .filter((thread) => thread.meta.parent === null)
+    .filter((thread) => thread.meta.parent === null && (thread.meta.side_of ?? null) === null)
     .sort((a, b) => created(b) - created(a));
   for (const top of tops) {
     if (top.meta.pinned === true) {

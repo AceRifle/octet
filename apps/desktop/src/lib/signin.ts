@@ -33,6 +33,8 @@ export interface SignInFlow {
   where?: string | null;
   /** The id the subscription has on another computer, for it to have here too. */
   account?: string | null;
+  /** The id of an existing account on that computer being signed in again; `null` for a new account. */
+  again: string | null;
   /** It went through, but not as asked (signed in as somebody else): the sentence that says how. */
   note?: string | null;
   /**
@@ -101,6 +103,24 @@ export function signInScreenWords(screen: SignInScreen, name: string, problem: s
 /** The link that shows the provider's own sign-in screen instead of a followed sign-in. */
 export function ownScreenLink(name: string): string {
   return `Show ${name}'s own sign-in screen instead`;
+}
+
+/** What a sign-in started anew from the dialog carries on: the same computer, the same subscription of another computer, the same account to sign in again. */
+export function sameSignIn(flow: Pick<SignInFlow, "machine" | "account" | "again">): {
+  machine: string | null;
+  account: string | null;
+  again: string | null;
+} {
+  return {
+    machine: flow.machine ?? null,
+    account: flow.account ?? null,
+    again: flow.again,
+  };
+}
+
+/** Whether the dialog offers the program's own sign-in screen (or a terminal window) instead: never while an account is signed in again, since both add an account. */
+export function offersOwnSignIn(flow: Pick<SignInFlow, "again">): boolean {
+  return flow.again === null;
 }
 
 /**

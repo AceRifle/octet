@@ -23,6 +23,7 @@ import {
   type Hunk,
   type ReviewFile,
 } from "../lib/diff";
+import { isImeEvent } from "../lib/ime";
 import { joinPath } from "../lib/format";
 import { BUSY_REASON, gitActions, type GitAction } from "../lib/gitactions";
 import type { Offered } from "../lib/machines";
@@ -256,7 +257,7 @@ function CommentForm({
           className="diff-comment"
           onSubmit={submit}
           onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
+            if (isImeEvent(event) || event.key !== "Escape") return;
             event.stopPropagation();
             onClose();
           }}
@@ -689,7 +690,7 @@ function Actions({
           }}
           onKeyDown={(event) => {
             // Escape closes this form, not the whole pane.
-            if (event.key !== "Escape") return;
+            if (isImeEvent(event) || event.key !== "Escape") return;
             event.stopPropagation();
             if (running === null) closeForm();
           }}
@@ -712,7 +713,7 @@ function Actions({
                     disabled={running !== null || suggesting}
                     onChange={(event) => setText(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                      if (event.key !== "Enter" || event.shiftKey || isImeEvent(event)) return;
                       event.preventDefault();
                       formBox.current?.requestSubmit();
                     }}

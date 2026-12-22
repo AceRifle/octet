@@ -19,12 +19,39 @@ import {
   type SubAgent,
 } from "../lib/details";
 import { contextRow, type ContextRow } from "../lib/contextrow";
+import { folderLabel, mergedExtraDirs, type ExtraDirEntry } from "../lib/extradirs";
 import { agoShort } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import { gitActions, type GitAction } from "../lib/gitactions";
+import { readsCopy } from "../lib/machines";
+import { atTheComputer } from "../lib/phone";
+import { canMoveThread } from "../lib/projectrelocate";
 import { branchTitle, prNumber, prStateWord, prTitle, prTone } from "../lib/pullrequests";
-import { getState, openAutomations, openChangesAt, openFolder, openLink, selectThread, useStore } from "../lib/store";
+import {
+  addProjectExtraDir,
+  addThreadExtraDirs,
+  canAlertControls,
+  canExtraDirs,
+  canPrExtras,
+  canProjectRelocate,
+  getState,
+  openAutomations,
+  openChangesAt,
+  openFolder,
+  openLink,
+  openMoveThread,
+  pickExtraFolder,
+  removeProjectExtraDir,
+  removeThreadExtraDir,
+  selectThread,
+  setThreadMuted,
+  toast,
+  useStore,
+} from "../lib/store";
+import type { AiTask } from "../lib/tasks";
 import { threadNotes } from "../lib/transcript";
 import type { DiffView, ThreadSnapshot } from "../lib/types";
+import { PullRequestExtras } from "./PullRequest";
 import { Choice, Icon, IconButton, Popover, Spinner, type IconName } from "./ui";
 
 /** How the card is shown: beside the conversation, or over it (a narrow window, a phone). */
@@ -62,10 +89,44 @@ export function DetailsCard({
   const automations = useStore((state) => state.automations);
   const threadGit = useStore((state) => state.threadGit);
   const unread = useStore((state) => state.unread);
+  const settings = useStore((state) => state.settings);
+  const capabilities = useStore((state) => state.capabilities);
   const notes = useStore((state) => threadNotes(state.transcripts[meta.id]));
+  const transcriptItems = useStore((state) => state.transcripts[meta.id]?.items);
   const rows = useMemo(
     () => detailRows(getState(), meta.id, changes),
-    [meta.id, changes, threads, home, machines, connect, info, automations, threadGit, unread, notes],
+    [meta.id, changes, threads, home, machines, connect, info, automations, threadGit, unread, notes, transcriptItems],
+  );
+  const machineId = home[meta.id] ?? null;
+  const remoteMachine = machineId !== null ? machines[machineId] : undefined;
+  const isReadOnlyCopy = remoteMachine !== undefined && readsCopy(remoteMachine);
+  const showExtraDirs =
+    canExtraDirs(getState(), meta.id) &&
+    meta.no_project !== true &&
+    !meta.read_only &&
+    meta.parent === null &&
+    !isReadOnlyCopy;
+  const mayActOnExtraDirs = !meta.archived && !isReadOnlyCopy;
+  const showMoveProject =
+    !isReadOnlyCopy &&
+    connect?.rights !== "look" &&
+    canMoveThread(thread, canProjectRelocate(getState(), meta.id));
+  const showMuteAlerts =
+    !isReadOnlyCopy &&
+    connect?.rights !== "look" &&
+    !meta.archived &&
+    meta.parent === null &&
+    canAlertControls(getState(), meta.id);
+  const extraDirEntries = useMemo(
+    () =>
+      showExtraDirs
+        ? mergedExtraDirs(
+            meta.project_dir,
+            machineId === null ? settings?.project_extra_dirs : undefined,
+            meta.extra_dirs,
+          )
+        : [],
+    [showExtraDirs, meta.project_dir, meta.extra_dirs, machineId, settings?.project_extra_dirs, capabilities],
   );
   /** How full the AI's memory is: the card's last row, as T3 Code's thread details show it. */
   const context = contextRow(thread.usage);
@@ -82,7 +143,7 @@ export function DetailsCard({
       onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || document.querySelector(".popover, .dialog-backdrop") !== null) return;
+      if (isImeEvent(event) || event.key !== "Escape" || document.querySelector(".popover, .dialog-backdrop") !== null) return;
       event.stopPropagation();
       onClose();
       document.getElementById("details-button")?.focus();
@@ -122,13 +183,141 @@ export function DetailsCard({
           }}
         />
       ))}
-      {context !== null && (
+      {showMuteAlerts && (
         <>
           {rows.length > 0 && <hr className="details-line" />}
+          <div className="details-group details-move-project">
+            <button
+              type="button"
+              className="button button-quiet details-extra-add"
+              onClick={() => void setThreadMuted(meta.id, meta.muted !== true)}
+            >
+              <Icon name={meta.muted === true ? "bell" : "bellOff"} size={12} />{" "}
+              {meta.muted === true ? "Unmute alerts" : "Mute alerts"}
+            </button>
+          </div>
+        </>
+      )}
+      {showMoveProject && (
+        <>
+          {(rows.length > 0 || showMuteAlerts) && <hr className="details-line" />}
+          <div className="details-group details-move-project">
+            <button
+              type="button"
+              className="button button-quiet details-extra-add"
+              onClick={() => {
+                if (mode === "over") onClose();
+                openMoveThread(meta.id);
+              }}
+            >
+              <Icon name="folder" size={12} /> Move to project…
+            </button>
+          </div>
+        </>
+      )}
+      {showExtraDirs && (
+        <>
+          {(rows.length > 0 || showMoveProject) && <hr className="details-line" />}
+          <ExtraDirsSection
+            threadId={meta.id}
+            projectDir={meta.project_dir}
+            machineId={machineId}
+            entries={extraDirEntries}
+            mayAct={mayActOnExtraDirs}
+          />
+        </>
+      )}
+      {context !== null && (
+        <>
+          {(rows.length > 0 || showMoveProject || showExtraDirs) && <hr className="details-line" />}
           <ContextLine row={context} />
         </>
       )}
     </aside>
+  );
+}
+
+/** Extra read-context folders linked to this project or thread. */
+function ExtraDirsSection({
+  threadId,
+  projectDir,
+  machineId,
+  entries,
+  mayAct,
+}: {
+  threadId: string;
+  projectDir: string;
+  machineId: string | null;
+  entries: readonly ExtraDirEntry[];
+  mayAct: boolean;
+}) {
+  const canPickLocally = mayAct && machineId === null && atTheComputer();
+
+  const onAdd = async (scope: "thread" | "project") => {
+    const picked = await pickExtraFolder();
+    if (!picked) return;
+    if (scope === "thread") {
+      const added = await addThreadExtraDirs(threadId, [picked]);
+      if (added.length > 0) {
+        toast("info", `Added folder ${folderLabel(picked)} as extra context.`);
+      }
+    } else {
+      const added = await addProjectExtraDir(projectDir, picked, machineId);
+      if (added) {
+        toast("info", `Added folder ${folderLabel(picked)} to project context.`);
+      }
+    }
+  };
+
+  return (
+    <div className="details-group details-extra-dirs">
+      <p className="details-heading">Extra context folders</p>
+      {entries.length > 0 ? (
+        <ul className="details-extra-list" aria-label="Extra context folders">
+          {entries.map((entry) => (
+            <li key={`${entry.scope}-${entry.path}`} className="details-extra-item" title={entry.path}>
+              <Icon name="folder" size={14} className="details-icon" />
+              <span className="details-extra-name">{entry.label}</span>
+              {entry.scope === "project" && <span className="details-extra-badge">Project</span>}
+              {mayAct && (
+                <IconButton
+                  icon="x"
+                  size={12}
+                  label={`Remove ${entry.label}`}
+                  onClick={() => {
+                    if (entry.scope === "project") {
+                      void removeProjectExtraDir(projectDir, entry.path, machineId);
+                    } else {
+                      void removeThreadExtraDir(threadId, entry.path);
+                    }
+                  }}
+                />
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="details-extra-empty">No extra folders linked.</p>
+      )}
+      {canPickLocally && (
+        <div className="details-extra-actions">
+          <button
+            type="button"
+            className="button button-quiet details-extra-add"
+            onClick={() => void onAdd("thread")}
+          >
+            Add to thread
+          </button>
+          <button
+            type="button"
+            className="button button-quiet details-extra-add"
+            onClick={() => void onAdd("project")}
+          >
+            Add to project
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -252,6 +441,36 @@ export function SubAgents({ thread, working, threads }: { thread: string; workin
           )}
         </>
       )}
+    </div>
+  );
+}
+
+/** The AI's own task list (Claude's TodoWrite, Codex's update_plan, etc.). */
+function TasksRow({ items, done }: { items: readonly AiTask[]; done: number }) {
+  return (
+    <div className="details-group details-tasks">
+      <div className="details-tasks-head">
+        <span className="details-heading">Tasks</span>
+        <span className="tag details-tasks-badge">
+          {done} of {items.length}
+        </span>
+      </div>
+      <ul className="details-tasks-list" aria-label="AI task list">
+        {items.map((task, index) => (
+          <li key={`${index}-${task.label}`} className={`details-task details-task-${task.status}`}>
+            <span className="details-task-mark" aria-hidden="true">
+              {task.status === "completed" ? (
+                <Icon name="check" size={12} />
+              ) : task.status === "in_progress" ? (
+                <Spinner size={10} />
+              ) : (
+                <span className="details-task-dot" />
+              )}
+            </span>
+            <span className="details-task-label">{task.label}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -401,16 +620,28 @@ function Row({
     case "pull_request": {
       const tone = prTone(row.pr);
       const word = prStateWord(row.pr);
+      const state = getState();
+      const showExtras = canPrExtras(state, meta.id);
+      const machineId = state.home[meta.id] ?? null;
+      const remoteMachine = machineId !== null ? state.machines[machineId] : undefined;
+      const readOnly = remoteMachine !== undefined && readsCopy(remoteMachine);
+      const mayAct = !readOnly && state.connect?.rights !== "look";
+      const canInsert = !readOnly && !meta.archived && !meta.read_only && state.connect?.rights !== "look";
       return (
-        <RowButton
-          icon={tone === "merged" ? "merged" : tone === "closed" ? "pull-request-closed" : tone === "draft" ? "pull-request-draft" : "pull-request"}
-          title={prTitle(row.pr)}
-          label={`${prTitle(row.pr)}. Opens it in the browser.`}
-          onClick={() => void openLink(row.pr.url)}
-          end={word !== null ? <span className={`details-end pr-${tone}`}>{word}</span> : undefined}
-        >
-          Pull request {prNumber(row.pr)}
-        </RowButton>
+        <>
+          <RowButton
+            icon={tone === "merged" ? "merged" : tone === "closed" ? "pull-request-closed" : tone === "draft" ? "pull-request-draft" : "pull-request"}
+            title={prTitle(row.pr)}
+            label={`${prTitle(row.pr)}. Opens it in the browser.`}
+            onClick={() => void openLink(row.pr.url)}
+            end={word !== null ? <span className={`details-end pr-${tone}`}>{word}</span> : undefined}
+          >
+            Pull request {prNumber(row.pr)}
+          </RowButton>
+          {showExtras && (
+            <PullRequestExtras threadId={meta.id} pr={row.pr} mayAct={mayAct} canInsert={canInsert} />
+          )}
+        </>
       );
     }
     case "changes":
@@ -434,6 +665,8 @@ function Row({
           Changes
         </RowButton>
       );
+    case "tasks":
+      return <TasksRow items={row.items} done={row.done} />;
     case "sub_agents":
       return <SubAgents key={meta.id} thread={meta.id} working={row.working} threads={row.threads} />;
     case "about":

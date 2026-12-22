@@ -31,6 +31,7 @@ pub struct McpClient {
     /// The name the server goes by, for messages.
     name: String,
     child: Child,
+    job: Option<crate::process::ChildJob>,
     stdin: ChildStdin,
     waiting: Waiting,
     next_id: u64,
@@ -63,12 +64,15 @@ impl McpClient {
 
     async fn run(name: &str, mut cmd: Command, patience: Duration) -> Result<Self> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().with_context(|| format!("could not start the {name} tool server"))?;
+        let job = crate::process::ChildJob::assign(&child);
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
 
@@ -92,7 +96,7 @@ impl McpClient {
         });
 
         let mut client =
-            Self { name: name.to_string(), child, stdin, waiting, next_id: 0, tools: Vec::new() };
+            Self { name: name.to_string(), child, job, stdin, waiting, next_id: 0, tools: Vec::new() };
         let setup = async {
             let hello = client
                 .request(
@@ -209,15 +213,18 @@ impl McpClient {
         } else {
             text.join("\n")
         };
+        let output = octet_core::event::cap_text(&output, 30_000);
         Outcome { output, is_error: result["isError"].as_bool().unwrap_or(false) }
     }
 
     pub async fn stop(mut self) {
+        let pid = self.child.id();
         // Closing its input is how such a server is told to leave.
         drop(self.stdin);
         if tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await.is_err() {
-            let _ = self.child.kill().await;
+            crate::process::kill_tree(pid, &mut self.child).await;
         }
+        drop(self.job.take());
     }
 }
 

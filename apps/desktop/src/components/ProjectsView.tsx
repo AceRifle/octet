@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import { folderName, shortPath } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import { lineUp, runChoices, type MachineState } from "../lib/machines";
 import { useKeyHints, useNarrow } from "../lib/narrow";
 import { atTheComputer } from "../lib/phone";
@@ -21,7 +22,7 @@ import {
   projectIn,
   projectMenu,
   projectName,
-  REMOVE_ABOUT,
+  removeAbout,
   REMOVE_TITLE,
   RESET_NAME,
   showInLabel,
@@ -34,9 +35,12 @@ import {
 import { showMenu } from "../lib/showmenu";
 import {
   addProject,
+  askToRelocateProject,
   askToRemoveProject,
+  canProjectRelocate,
   changesProjects,
   closeProjects,
+  filesCanGo,
   getState,
   newThread,
   openFolder,
@@ -75,7 +79,8 @@ function useFacts(machine: string | null, exists: boolean): ProjectFacts {
   const starts = useStore((state) =>
     machine === null ? state.connect?.rights !== "look" : runChoices(state.connect, state.machines).some((there) => there.id === machine),
   );
-  return { exists, starts, opens: machine === null && atTheComputer(), change };
+  const relocate = useStore((state) => machine === null && change && canProjectRelocate(state, machine)) && atTheComputer();
+  return { exists, starts, opens: machine === null && atTheComputer(), change, relocate };
 }
 
 /** Do what an entry of a project's menu says. */
@@ -89,6 +94,9 @@ function runProjectEntry(id: ProjectMenuId, dir: string, machine: string | null)
       return;
     case "show-folder":
       void openFolder(dir);
+      return;
+    case "relocate-project":
+      void askToRelocateProject(dir, machine);
       return;
     case "remove-project":
       void askToRemoveProject(dir, machine);
@@ -264,6 +272,16 @@ function ProjectRow({ project, machine, threads }: { project: Project; machine: 
         </span>
         <span className="project-row-count">{threadsWords(threads)}</span>
       </button>
+      {!project.exists && facts.relocate === true && (
+        <Button
+          size="small"
+          kind="primary"
+          icon="folder"
+          onClick={() => void askToRelocateProject(project.dir, machine)}
+        >
+          Point to moved folder…
+        </Button>
+      )}
       {facts.change ? (
         <IconButton
           icon="pin"
@@ -296,6 +314,7 @@ function ProjectPage({ dir, machine }: { dir: string; machine: string | null }) 
   const project: Project = found ?? { dir, name: null, pinned: false, exists: true, listed: false };
   const name = projectName(project);
   const facts = useFacts(machine, project.exists);
+  const filesGo = useStore((state) => filesCanGo(state, found, machine));
   const machineName = useStore((state) => (machine === null ? null : (state.machines[machine]?.name ?? null)));
   const threads = useStore((state) => state.threads);
   const homes = useStore((state) => state.home);
@@ -360,11 +379,28 @@ function ProjectPage({ dir, machine }: { dir: string; machine: string | null }) 
                   </>
                 )}
               </div>
-              {project.exists && facts.opens && (
-                <div className="setting-control">
-                  <Button size="small" icon="folder" onClick={() => void openFolder(project.dir)}>
-                    {showInLabel(platform())}
-                  </Button>
+              {((project.exists && facts.opens) || facts.relocate === true) && (
+                <div className="setting-control project-folder-actions">
+                  {facts.relocate === true && (
+                    <Button
+                      size="small"
+                      kind={project.exists ? undefined : "primary"}
+                      icon="folder"
+                      disabled={live.some(
+                        (t) =>
+                          t.meta.status === "running" ||
+                          t.meta.status === "waiting_approval",
+                      )}
+                      onClick={() => void askToRelocateProject(project.dir, machine)}
+                    >
+                      Point to moved folder…
+                    </Button>
+                  )}
+                  {project.exists && facts.opens && (
+                    <Button size="small" icon="folder" onClick={() => void openFolder(project.dir)}>
+                      {showInLabel(platform())}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -442,7 +478,7 @@ function ProjectPage({ dir, machine }: { dir: string; machine: string | null }) 
               <div className="setting">
                 <div className="setting-text">
                   <p className="setting-title">{REMOVE_TITLE}</p>
-                  <p className="setting-about">{REMOVE_ABOUT}</p>
+                  <p className="setting-about">{removeAbout(filesGo)}</p>
                 </div>
                 <div className="setting-control">
                   <Button size="small" kind="danger" icon="trash" onClick={() => void askToRemoveProject(project.dir, machine)}>
@@ -652,7 +688,7 @@ function NameField({ project, machine, disabled }: { project: Project; machine: 
         onChange={(event) => setTyped(event.target.value)}
         onBlur={save}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (isImeEvent(event)) return;
           if (event.key === "Enter") event.currentTarget.blur();
           else if (event.key === "Escape") {
             // (Not the page's Escape: the field lets go of what was typed.)

@@ -709,6 +709,10 @@ pub fn listen() -> i32 {
 }
 
 pub fn serve(args: &[String]) -> i32 {
+    serve_with(args, None, stdin_lines())
+}
+
+pub fn serve_with(args: &[String], mut first: Option<Value>, input: Receiver<Value>) -> i32 {
     if antigravity() {
         agy_started(args);
         if cue("fake-agy-no-acp") {
@@ -720,12 +724,11 @@ pub fn serve(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let input = stdin_lines();
     let mut session: Option<Session> = None;
     let mut requests = 9000u64;
     // Whether `authenticate` was called (only asked for under `handshake`).
     let mut authenticated = false;
-    while let Ok(message) = input.recv() {
+    while let Some(message) = first.take().or_else(|| input.recv().ok()) {
         let Some(method) = message["method"].as_str() else { continue };
         let id = message["id"].clone();
         let params = &message["params"];
@@ -1066,7 +1069,7 @@ fn turn(session: &mut Session, input: &Receiver<Value>, requests: &mut u64, prom
         }
         if prompt.contains("[env]") {
             let profile = std::env::var("KIMI_CODE_HOME").unwrap_or_else(|_| "(default)".into());
-            return say(session, &format!("profile={profile} leaked={:?}", leaked_env()));
+            return say(session, &format!("profile={profile} leaked={:?}", leaked_env(false)));
         }
         if prompt.contains("[session]") {
             return say(session, &format!("session={} resumed={}", session.id, session.resumed));

@@ -29,6 +29,10 @@ pub struct ProviderSpec {
     pub name: &'static str,
     /// Program name looked up on `PATH`.
     pub bin: &'static str,
+    /// Separate executable name for ACP mode when the provider ships one
+    /// (for example `vibe-acp` alongside `vibe`). Empty when [`bin`](Self::bin)
+    /// itself speaks ACP via [`acp_args`](Self::acp_args).
+    pub acp_bin: &'static str,
     /// Environment variable that overrides the program (used by tests).
     pub bin_env: &'static str,
     /// Environment variable that points the CLI at a private profile folder.
@@ -192,6 +196,7 @@ const OWN_ADAPTER: ProviderSpec = ProviderSpec {
     id: "",
     name: "",
     bin: "",
+    acp_bin: "",
     bin_env: "",
     profile_env: "",
     install_hint: "",
@@ -371,6 +376,7 @@ pub const ANTIGRAVITY: ProviderSpec = ProviderSpec {
     id: "antigravity",
     name: "Antigravity",
     bin: "agy",
+    acp_bin: "",
     bin_env: "OCTET_AGY_BIN",
     // One sign-in for the whole computer, kept where Antigravity keeps it:
     // Octet does not move it (no `--gemini-dir`, no pretended SSH session,
@@ -608,13 +614,168 @@ pub const GROK: ProviderSpec = ProviderSpec {
     ..OWN_ADAPTER
 };
 
+pub const KIRO: ProviderSpec = ProviderSpec {
+    id: "kiro",
+    name: "Kiro",
+    bin: "kiro-cli",
+    alt_bins: &[],
+    bin_env: "OCTET_KIRO_BIN",
+    // Kiro manages its own login per computer.
+    profile_env: "",
+    acp_args: &["acp"],
+    sign_in_args: &["login"],
+    install_hint: "Install it from https://kiro.dev/cli/",
+    page: "https://kiro.dev/cli/",
+    docs: "https://kiro.dev/docs/cli/acp/",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const CLINE: ProviderSpec = ProviderSpec {
+    id: "cline",
+    name: "Cline",
+    bin: "cline",
+    alt_bins: &[],
+    bin_env: "OCTET_CLINE_BIN",
+    // Cline stores credentials in the system keychain.
+    profile_env: "",
+    acp_args: &["--acp"],
+    sign_in_args: &["auth"],
+    install_hint: "Install it with `npm install -g cline`",
+    page: "https://docs.cline.bot/cline-cli/overview",
+    docs: "https://docs.cline.bot/cline-cli/acp-editor-integrations",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const KILO: ProviderSpec = ProviderSpec {
+    id: "kilo",
+    name: "Kilo Code",
+    bin: "kilo",
+    alt_bins: &["kilocode"],
+    bin_env: "OCTET_KILO_BIN",
+    // Kilo Code manages its own login per computer.
+    profile_env: "",
+    acp_args: &["acp"],
+    sign_in_args: &["auth", "login"],
+    install_hint: "Install it with `npm install -g @kilocode/cli`",
+    page: "https://kilo.ai/docs/cli",
+    docs: "https://kilo.ai/docs/cli",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const HERMES: ProviderSpec = ProviderSpec {
+    id: "hermes",
+    name: "Hermes",
+    bin: "hermes",
+    alt_bins: &[],
+    bin_env: "OCTET_HERMES_BIN",
+    // Hermes manages its own login per computer.
+    profile_env: "",
+    acp_args: &["acp"],
+    sign_in_args: &["setup"],
+    install_hint: "Install it from https://hermesagent.com",
+    page: "https://hermesagent.com",
+    docs: "https://hermesagent.com",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const DROID: ProviderSpec = ProviderSpec {
+    id: "droid",
+    name: "Factory Droid",
+    bin: "droid",
+    alt_bins: &[],
+    bin_env: "OCTET_DROID_BIN",
+    // Factory Droid manages its own login per computer.
+    profile_env: "",
+    acp_args: &["exec", "--output-format", "acp"],
+    // Starting `droid` itself runs interactive device-pairing login / `/login`.
+    sign_in_args: &[],
+    install_hint: "Install it from https://docs.factory.ai/cli/getting-started/quickstart",
+    page: "https://docs.factory.ai/cli/getting-started/quickstart",
+    docs: "https://docs.factory.ai/cli/droid-exec/overview",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const VIBE: ProviderSpec = ProviderSpec {
+    id: "vibe",
+    name: "Mistral Vibe",
+    bin: "vibe",
+    acp_bin: "vibe-acp",
+    alt_bins: &[],
+    bin_env: "OCTET_VIBE_BIN",
+    // Mistral Vibe manages its own login per computer.
+    profile_env: "",
+    acp_args: &[],
+    // Starting `vibe` itself runs interactive setup/sign-in.
+    sign_in_args: &[],
+    install_hint:
+        "Install it with `uv tool install mistral-vibe` or from https://github.com/mistralai/mistral-vibe",
+    page: "https://github.com/mistralai/mistral-vibe",
+    docs: "https://github.com/mistralai/mistral-vibe",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: true,
+    ..OWN_ADAPTER
+};
+
+pub const PI: ProviderSpec = ProviderSpec {
+    id: "pi",
+    name: "Pi",
+    bin: "pi",
+    alt_bins: &[],
+    bin_env: "OCTET_PI_BIN",
+    // Pi manages its own `/login` credentials per computer.
+    profile_env: "",
+    // Pi uses its own documented `--mode rpc` JSONL protocol, not ACP.
+    acp_args: &[],
+    // Starting `pi` interactively lets the user run `/login`.
+    sign_in_args: &[],
+    install_hint: "Install it with `npm install -g @earendil-works/pi-coding-agent` or from https://pi.dev",
+    page: "https://pi.dev",
+    docs: "https://github.com/earendil-works/pi",
+    guided_sign_in: false,
+    untried: true,
+    authenticate: false,
+    ..OWN_ADAPTER
+};
+
 /// The programs that share the ACP adapter (Antigravity when its program
 /// can; see [`ANTIGRAVITY`]).
-pub const ACP_PROVIDERS: [&ProviderSpec; 6] = [&CURSOR, &OPENCODE, &COPILOT, &KIMI, &GROK, &ANTIGRAVITY];
+pub const ACP_PROVIDERS: [&ProviderSpec; 12] =
+    [&CURSOR, &OPENCODE, &COPILOT, &KIMI, &GROK, &KIRO, &CLINE, &KILO, &HERMES, &DROID, &VIBE, &ANTIGRAVITY];
 
 /// Every subscription provider, in the order they are offered.
-pub const PROVIDERS: [&ProviderSpec; 8] =
-    [&CLAUDE, &CODEX, &ANTIGRAVITY, &CURSOR, &OPENCODE, &COPILOT, &KIMI, &GROK];
+pub const PROVIDERS: [&ProviderSpec; 15] = [
+    &CLAUDE,
+    &CODEX,
+    &ANTIGRAVITY,
+    &CURSOR,
+    &OPENCODE,
+    &COPILOT,
+    &KIMI,
+    &GROK,
+    &KIRO,
+    &CLINE,
+    &KILO,
+    &HERMES,
+    &DROID,
+    &VIBE,
+    &PI,
+];
 
 impl ProviderSpec {
     /// Whether several accounts of this provider can be kept apart.
@@ -625,7 +786,7 @@ impl ProviderSpec {
     /// Whether this program is driven through the shared ACP adapter (for
     /// one with an [`old_adapter`](Self::old_adapter): when it can be).
     pub fn is_acp(&self) -> bool {
-        !self.acp_args.is_empty()
+        !self.acp_args.is_empty() || !self.acp_bin.is_empty()
     }
 
     /// Whether a variable of this name is one [`env_remove`](Self::env_remove)
@@ -759,6 +920,13 @@ pub fn resolve_provider(text: &str) -> Option<&'static ProviderSpec> {
         "copilot" | "github" => Some(&COPILOT),
         "kimi" | "moonshot" => Some(&KIMI),
         "grok" | "xai" => Some(&GROK),
+        "kiro" | "kiro-cli" => Some(&KIRO),
+        "cline" | "cline-cli" => Some(&CLINE),
+        "kilo" | "kilocode" | "kilo-code" => Some(&KILO),
+        "hermes" | "hermes-agent" => Some(&HERMES),
+        "droid" | "factory" | "factory-droid" => Some(&DROID),
+        "vibe" | "mistral" | "mistral-vibe" | "vibe-acp" => Some(&VIBE),
+        "pi" | "pi-coding-agent" => Some(&PI),
         _ => None,
     }
 }
@@ -907,6 +1075,24 @@ mod tests {
             ("moonshot", "kimi"),
             ("grok", "grok"),
             ("xai", "grok"),
+            ("kiro", "kiro"),
+            ("kiro-cli", "kiro"),
+            ("cline", "cline"),
+            ("cline-cli", "cline"),
+            ("kilo", "kilo"),
+            ("kilocode", "kilo"),
+            ("kilo-code", "kilo"),
+            ("hermes", "hermes"),
+            ("hermes-agent", "hermes"),
+            ("droid", "droid"),
+            ("factory", "droid"),
+            ("factory-droid", "droid"),
+            ("vibe", "vibe"),
+            ("mistral", "vibe"),
+            ("mistral-vibe", "vibe"),
+            ("vibe-acp", "vibe"),
+            ("pi", "pi"),
+            ("pi-coding-agent", "pi"),
             // What these meant before the ACP programs came.
             ("anthropic", "claude"),
             ("openai", "codex"),
@@ -919,5 +1105,153 @@ mod tests {
             assert_eq!(id(text), Some(expected), "{text}");
         }
         assert_eq!(id("nobody"), None);
+    }
+
+    #[test]
+    fn cline_uses_acp_flag_and_auth_subcommand_with_computer_wide_login() {
+        let spec = provider("cline").expect("cline is registered");
+        assert_eq!(spec.id, "cline");
+        assert_eq!(spec.name, "Cline");
+        assert_eq!(spec.bin, "cline");
+        assert!(spec.alt_bins.is_empty());
+        assert_eq!(spec.bin_env, "OCTET_CLINE_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert_eq!(spec.acp_args, ["--acp"]);
+        assert_eq!(spec.sign_in_args, ["auth"]);
+        assert!(spec.is_acp());
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(spec.authenticate);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+    }
+
+    #[test]
+    fn kilo_uses_acp_subcommand_and_auth_login_with_computer_wide_login() {
+        let spec = provider("kilo").expect("kilo is registered");
+        assert_eq!(spec.id, "kilo");
+        assert_eq!(spec.name, "Kilo Code");
+        assert_eq!(spec.bin, "kilo");
+        assert_eq!(spec.alt_bins, ["kilocode"]);
+        assert_eq!(spec.bin_env, "OCTET_KILO_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert_eq!(spec.acp_args, ["acp"]);
+        assert_eq!(spec.sign_in_args, ["auth", "login"]);
+        assert!(spec.is_acp());
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(spec.authenticate);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+    }
+
+    #[test]
+    fn hermes_uses_acp_and_setup_subcommands_with_computer_wide_login() {
+        let spec = provider("hermes").expect("hermes is registered");
+        assert_eq!(spec.id, "hermes");
+        assert_eq!(spec.name, "Hermes");
+        assert_eq!(spec.bin, "hermes");
+        assert!(spec.alt_bins.is_empty());
+        assert_eq!(spec.bin_env, "OCTET_HERMES_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert_eq!(spec.acp_args, ["acp"]);
+        assert_eq!(spec.sign_in_args, ["setup"]);
+        assert_eq!(spec.install_hint, "Install it from https://hermesagent.com");
+        assert_eq!(spec.page, "https://hermesagent.com");
+        assert_eq!(spec.docs, "https://hermesagent.com");
+        assert!(spec.is_acp());
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(spec.authenticate);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+    }
+
+    #[test]
+    fn droid_uses_exec_acp_and_empty_sign_in_args_with_computer_wide_login() {
+        let spec = provider("droid").expect("droid is registered");
+        assert_eq!(spec.id, "droid");
+        assert_eq!(spec.name, "Factory Droid");
+        assert_eq!(spec.bin, "droid");
+        assert!(spec.alt_bins.is_empty());
+        assert_eq!(spec.bin_env, "OCTET_DROID_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert_eq!(spec.acp_args, ["exec", "--output-format", "acp"]);
+        assert!(spec.sign_in_args.is_empty());
+        assert_eq!(
+            spec.install_hint,
+            "Install it from https://docs.factory.ai/cli/getting-started/quickstart"
+        );
+        assert_eq!(spec.page, "https://docs.factory.ai/cli/getting-started/quickstart");
+        assert_eq!(spec.docs, "https://docs.factory.ai/cli/droid-exec/overview");
+        assert!(spec.is_acp());
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(spec.authenticate);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+    }
+
+    #[test]
+    fn vibe_uses_separate_acp_binary_and_empty_args_with_computer_wide_login() {
+        let spec = provider("vibe").expect("vibe is registered");
+        assert_eq!(spec.id, "vibe");
+        assert_eq!(spec.name, "Mistral Vibe");
+        assert_eq!(spec.bin, "vibe");
+        assert_eq!(spec.acp_bin, "vibe-acp");
+        assert!(spec.alt_bins.is_empty());
+        assert_eq!(spec.bin_env, "OCTET_VIBE_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert!(spec.acp_args.is_empty());
+        assert!(spec.sign_in_args.is_empty());
+        assert_eq!(
+            spec.install_hint,
+            "Install it with `uv tool install mistral-vibe` or from https://github.com/mistralai/mistral-vibe"
+        );
+        assert_eq!(spec.page, "https://github.com/mistralai/mistral-vibe");
+        assert_eq!(spec.docs, "https://github.com/mistralai/mistral-vibe");
+        assert!(spec.is_acp());
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(spec.authenticate);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+    }
+
+    #[test]
+    fn pi_uses_rpc_adapter_and_computer_wide_login() {
+        let spec = provider("pi").expect("pi is registered");
+        assert_eq!(spec.id, "pi");
+        assert_eq!(spec.name, "Pi");
+        assert_eq!(spec.bin, "pi");
+        assert!(spec.acp_bin.is_empty());
+        assert!(spec.alt_bins.is_empty());
+        assert_eq!(spec.bin_env, "OCTET_PI_BIN");
+        assert_eq!(spec.profile_env, "");
+        assert!(!spec.has_profiles());
+        assert!(spec.acp_args.is_empty());
+        assert!(!spec.is_acp());
+        assert!(!ACP_PROVIDERS.iter().any(|acp| acp.id == "pi"));
+        assert!(spec.sign_in_args.is_empty());
+        assert_eq!(
+            spec.install_hint,
+            "Install it with `npm install -g @earendil-works/pi-coding-agent` or from https://pi.dev"
+        );
+        assert_eq!(spec.page, "https://pi.dev");
+        assert_eq!(spec.docs, "https://github.com/earendil-works/pi");
+        assert!(spec.docs.starts_with("https://"));
+        assert!(!spec.guided_sign_in);
+        assert!(spec.untried);
+        assert!(!spec.authenticate);
+        assert!(!spec.old_adapter);
+        assert!(spec.installer.is_none());
+        assert!(spec.upkeep.is_none());
+        assert_eq!(resolve_provider_id("pi"), Some("pi"));
+        assert_eq!(resolve_provider_id("pi-coding-agent"), Some("pi"));
     }
 }

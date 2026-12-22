@@ -242,6 +242,19 @@ pub enum EventKind {
         #[serde(default)]
         dismissed: bool,
     },
+    /// A delegated sub-agent (`child`) either never started or emitted no
+    /// output for the watchdog silent limit (default 10 minutes). Appended
+    /// once to the parent thread's log. A reader from before this skips it
+    /// (`Unknown`).
+    HelperSilent {
+        child: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        silent_secs: u64,
+        #[serde(default)]
+        started: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -598,6 +611,72 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
         tool.to_string()
     } else {
         line
+    }
+}
+
+/// Maximum characters kept in a stored `ToolResult.output`.
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 64_000;
+/// Maximum characters kept per string leaf inside an oversized `ToolCall.input`.
+pub const TOOL_INPUT_STR_MAX_CHARS: usize = 32_000;
+/// Serialized byte size above which `ToolCall.input` string leaves are capped.
+const TOOL_INPUT_JSON_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Truncate `text` to at most `max_chars` characters (plus a short omission
+/// notice) by keeping half at the start and half at the end, on UTF-8 char
+/// boundaries.
+pub fn cap_text(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head_chars = max_chars / 2;
+    let tail_chars = max_chars - head_chars;
+    let omitted = total - head_chars - tail_chars;
+    let head_end = text.char_indices().nth(head_chars).map(|(idx, _)| idx).unwrap_or(text.len());
+    let tail_start = text.char_indices().nth(total - tail_chars).map(|(idx, _)| idx).unwrap_or(text.len());
+    format!("{}\n\n… {omitted} characters omitted …\n\n{}", &text[..head_end], &text[tail_start..])
+}
+
+/// Recursively cap string leaves inside a JSON value to `max_str_chars`.
+pub fn cap_json_value(value: &mut Value, max_str_chars: usize) {
+    match value {
+        Value::String(s) => {
+            if s.len() > max_str_chars && s.chars().count() > max_str_chars {
+                *s = cap_text(s, max_str_chars);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                cap_json_value(item, max_str_chars);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                cap_json_value(v, max_str_chars);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cap oversized tool outputs and inputs before they are persisted to
+/// `events.jsonl` or forwarded to clients.
+pub fn cap_tool_event(kind: &mut EventKind) {
+    match kind {
+        EventKind::ToolResult { output, .. }
+            if output.len() > TOOL_OUTPUT_MAX_CHARS && output.chars().count() > TOOL_OUTPUT_MAX_CHARS =>
+        {
+            *output = cap_text(output, TOOL_OUTPUT_MAX_CHARS);
+        }
+        EventKind::ToolCall { input, .. }
+            if serde_json::to_string(input).is_ok_and(|s| s.len() > TOOL_INPUT_JSON_THRESHOLD_BYTES) =>
+        {
+            cap_json_value(input, TOOL_INPUT_STR_MAX_CHARS);
+        }
+        _ => {}
     }
 }
 
@@ -976,5 +1055,67 @@ mod tests {
         let long = json!({ "action": "click", "element": format!("{}\nmore", "x".repeat(100)) });
         let line = tool_summary("browser_act", &long);
         assert!(line.chars().count() < 80 && !line.contains('\n') && line.ends_with("…”"), "{line}");
+    }
+
+    #[test]
+    fn cap_tool_event_caps_huge_output_and_multibyte_utf8() {
+        // 200 KiB of multi-byte UTF-8 (each '🚀' is 4 bytes, 52_000 chars = 208_000 bytes, > 64_000 chars: use 70_000 chars)
+        let big = format!("HEAD-{}-TAIL", "🚀".repeat(70_000));
+        let mut kind = EventKind::ToolResult { id: "t1".into(), output: big, is_error: false };
+        cap_tool_event(&mut kind);
+        let EventKind::ToolResult { output, .. } = kind else { unreachable!() };
+        assert!(output.starts_with("HEAD-"));
+        assert!(output.ends_with("-TAIL"));
+        assert!(output.contains("characters omitted"), "expected omission notice");
+        assert!(output.chars().count() < TOOL_OUTPUT_MAX_CHARS + 100);
+    }
+
+    #[test]
+    fn cap_tool_event_caps_huge_input_strings_preserving_valid_json() {
+        use serde_json::json;
+        let big_str = "你".repeat(70_000);
+        let mut kind = EventKind::ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            input: json!({
+                "path": "big.txt",
+                "nested": { "content": big_str },
+                "items": ["short", "x".repeat(40_000)],
+                "count": 42
+            }),
+        };
+        cap_tool_event(&mut kind);
+        let EventKind::ToolCall { input, .. } = kind else { unreachable!() };
+        // JSON structure is preserved.
+        assert_eq!(input["path"], "big.txt");
+        assert_eq!(input["count"], 42);
+        assert_eq!(input["items"][0], "short");
+        let nested = input["nested"]["content"].as_str().unwrap();
+        assert!(nested.contains("characters omitted"));
+        assert!(nested.chars().count() < TOOL_INPUT_STR_MAX_CHARS + 100);
+        let item1 = input["items"][1].as_str().unwrap();
+        assert!(item1.contains("characters omitted"));
+        assert!(item1.chars().count() < TOOL_INPUT_STR_MAX_CHARS + 100);
+        // Round-trips cleanly as valid JSON.
+        let serialized = serde_json::to_string(&input).unwrap();
+        let reparsed: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, input);
+    }
+
+    #[test]
+    fn cap_tool_event_leaves_small_events_untouched() {
+        use serde_json::json;
+        let mut res =
+            EventKind::ToolResult { id: "t1".into(), output: "hello world".into(), is_error: false };
+        cap_tool_event(&mut res);
+        assert_eq!(
+            res,
+            EventKind::ToolResult { id: "t1".into(), output: "hello world".into(), is_error: false }
+        );
+
+        let orig = json!({ "command": "echo hi", "content": "a".repeat(1000) });
+        let mut call = EventKind::ToolCall { id: "c1".into(), name: "Bash".into(), input: orig.clone() };
+        cap_tool_event(&mut call);
+        assert_eq!(call, EventKind::ToolCall { id: "c1".into(), name: "Bash".into(), input: orig });
     }
 }

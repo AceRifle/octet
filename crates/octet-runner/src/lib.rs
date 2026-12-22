@@ -262,6 +262,7 @@ struct BackendKey {
     /// tool servers is started again.
     disabled_mcp_servers: std::collections::BTreeSet<String>,
     mcp_trusted: bool,
+    extra_dirs: Vec<std::path::PathBuf>,
 }
 
 impl BackendKey {
@@ -275,6 +276,7 @@ impl BackendKey {
             work_dir: work_dir(config),
             disabled_mcp_servers: config.disabled_mcp_servers.clone(),
             mcp_trusted: config.mcp_trusted,
+            extra_dirs: config.extra_dirs.clone(),
         }
     }
 }
@@ -580,7 +582,7 @@ impl Runner {
                 self.config = Some(*config);
                 self.pump().await
             }
-            RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet } => {
+            RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet, hold } => {
                 // What the engine did to make the thread's copy ready
                 // (files brought, a set-up command and its output): plain
                 // lines and folded steps, nothing that speaks for the AI.
@@ -605,6 +607,12 @@ impl Runner {
                     self.queue.push_front(message);
                 } else {
                     self.queue.push(message);
+                }
+                if hold {
+                    self.paused = true;
+                    self.queue.save();
+                    self.send_state();
+                    return Flow::Continue;
                 }
                 self.paused = false;
                 self.pump().await
@@ -655,6 +663,28 @@ impl Runner {
                 } else {
                     Flow::Continue
                 }
+            }
+            RunnerCommand::ForceStop => {
+                if let Some(waiting) = self.waiting.take() {
+                    self.append(waiting.error());
+                }
+                if let Some(message) = self.steer_next.take() {
+                    self.queue.push_front(message);
+                }
+                self.interrupt_deadline = None;
+                self.deny_own();
+                self.approvals.clear();
+                self.force_stop_backend().await;
+                if self.turn.is_some() {
+                    self.close_turn(StopReason::Interrupted, None);
+                    self.queue.save();
+                    self.send_state();
+                } else if self.status.is_busy() {
+                    self.status = ThreadStatus::Idle;
+                    self.touch();
+                    self.send_state();
+                }
+                Flow::Continue
             }
             RunnerCommand::Ask { id, tool, summary, detail } => {
                 if self.turn.is_none() {
@@ -742,7 +772,7 @@ impl Runner {
                 Flow::Continue
             }
             RunnerCommand::Retire => {
-                if self.turn.is_some() {
+                if self.turn.is_some() || self.background {
                     self.retiring = true;
                     Flow::Continue
                 } else {
@@ -1015,6 +1045,7 @@ impl Runner {
                 fork: None,
                 last_answer,
                 instructions: config.instructions.clone().filter(|text| !text.trim().is_empty()),
+                extra_dirs: config.extra_dirs.clone(),
             },
             tx,
         )
@@ -1053,7 +1084,7 @@ impl Runner {
         });
         self.usage = None;
         self.forget_sessions();
-        if self.retiring {
+        if self.retiring && !self.background {
             return self.retire();
         }
         self.pump().await
@@ -1184,7 +1215,7 @@ impl Runner {
                 }
             }
         }
-        if self.retiring {
+        if self.retiring && !self.background {
             return self.retire();
         }
         self.pump().await
@@ -1579,13 +1610,17 @@ impl Runner {
                     self.background = running;
                     // When the list empties, the quiet time starts from now.
                     self.touch();
+                    self.send_state();
+                    if !self.background && self.retiring && self.turn.is_none() {
+                        return self.retire();
+                    }
                 }
                 Flow::Continue
             }
             BackendOut::Exited { error } => {
                 self.live = None;
                 // What it ran in the background went with it.
-                self.background = false;
+                let was_background = std::mem::replace(&mut self.background, false);
                 if self.turn.as_ref().is_some_and(|turn| turn.compact.is_some()) {
                     return self.finish_compact(StopReason::Failed, None).await;
                 }
@@ -1593,7 +1628,15 @@ impl Runner {
                     return self.ask_route().await;
                 }
                 self.flush_limit();
-                let Some(turn) = self.turn.as_mut() else { return Flow::Continue };
+                let Some(turn) = self.turn.as_mut() else {
+                    if was_background {
+                        self.send_state();
+                        if self.retiring {
+                            return self.retire();
+                        }
+                    }
+                    return Flow::Continue;
+                };
                 if turn.resumed && !turn.produced && !turn.retried {
                     // The vendor could not pick its session up again (it may
                     // have been cleaned away). Start a fresh one and brief it.
@@ -1957,6 +2000,7 @@ impl Runner {
                     fork,
                     last_answer,
                     instructions: config.instructions.clone().filter(|text| !text.trim().is_empty()),
+                    extra_dirs: config.extra_dirs.clone(),
                 },
                 tx,
             )
@@ -2076,7 +2120,7 @@ impl Runner {
             return self.finish_compact(stop, usage).await;
         }
         self.close_turn(stop, usage);
-        if self.retiring {
+        if self.retiring && !self.background {
             return self.retire();
         }
         self.pump().await
@@ -2098,8 +2142,16 @@ impl Runner {
         self.interrupt_deadline = None;
         self.deny_own();
         self.approvals.clear();
-        if usage.is_some() {
-            self.usage = usage.clone();
+        if let Some(mut next_usage) = usage.clone() {
+            if let Some(prev) = &self.usage {
+                if next_usage.context_used.is_none() {
+                    next_usage.context_used = prev.context_used;
+                }
+                if next_usage.context_window.is_none() {
+                    next_usage.context_window = prev.context_window;
+                }
+            }
+            self.usage = Some(next_usage);
         }
         self.append(EventKind::TurnCompleted { stop, usage });
         self.status = if stop == StopReason::Failed { ThreadStatus::Error } else { ThreadStatus::Idle };
@@ -2191,7 +2243,8 @@ impl Runner {
 
     // ───────────────────────── plumbing ─────────────────────────
 
-    fn append(&mut self, kind: EventKind) {
+    fn append(&mut self, mut kind: EventKind) {
+        octet_core::event::cap_tool_event(&mut kind);
         self.history.note(&kind);
         match self.log.append(kind.clone()) {
             Ok(event) => self.send(RunnerMessage::Event(event)),
@@ -2215,6 +2268,7 @@ impl Runner {
             reset_sessions: false,
             queue_held: self.paused && !self.queue.is_empty(),
             questions: self.questions.clone(),
+            background: self.background,
         }
     }
 
@@ -2282,6 +2336,13 @@ impl Runner {
     async fn stop_backend(&mut self) {
         if let Some(mut live) = self.live.take() {
             live.backend.shutdown().await;
+        }
+        self.background = false;
+    }
+
+    async fn force_stop_backend(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            live.backend.force_kill().await;
         }
         self.background = false;
     }
@@ -2434,5 +2495,78 @@ mod tests {
         some.disabled_mcp_servers.insert("NOTES".into());
         some.mcp_trusted = false;
         assert!(names(&some).is_empty());
+    }
+
+    #[tokio::test]
+    async fn retire_waits_until_background_work_finishes() {
+        let root = std::env::temp_dir().join(format!("octet-runner-retire-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&root);
+        paths.ensure().unwrap();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-retire", out_tx).unwrap();
+
+        // Vendor reports background work running.
+        let flow = runner.on_backend(BackendOut::Background { running: true }).await;
+        assert!(matches!(flow, Flow::Continue));
+        assert!(runner.background);
+        assert!(runner.state().background);
+
+        // State was published immediately so the engine knows about background work.
+        let mut saw_bg_true = false;
+        while let Ok(msg) = out_rx.try_recv() {
+            if let Out::Message(RunnerMessage::State(state)) = msg {
+                if state.background {
+                    saw_bg_true = true;
+                }
+            }
+        }
+        assert!(saw_bg_true, "Runner must publish state when background flips true");
+
+        // Retire arrives while background work is active: must be deferred.
+        let flow = runner.on_command(RunnerCommand::Retire).await;
+        assert!(matches!(flow, Flow::Continue), "Retire must wait while background is active");
+        assert!(runner.retiring);
+
+        // Background work finishes: deferred retire completes immediately.
+        let flow = runner.on_backend(BackendOut::Background { running: false }).await;
+        assert!(
+            matches!(flow, Flow::Exit { handover: false }),
+            "Deferred retire should exit once background ends"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn close_turn_preserves_prior_context_used_when_new_turn_has_none() {
+        let root = std::env::temp_dir().join(format!("octet-runner-ctx-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&root);
+        paths.ensure().unwrap();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-ctx", out_tx).unwrap();
+        runner.usage = Some(Usage {
+            input_tokens: 500,
+            output_tokens: 100,
+            context_used: Some(12_000),
+            context_window: Some(200_000),
+            cost_usd: Some(0.05),
+        });
+
+        runner.close_turn(
+            StopReason::Failed,
+            Some(Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                context_used: None,
+                context_window: None,
+                cost_usd: None,
+            }),
+        );
+
+        let usage = runner.usage.as_ref().expect("usage should remain present");
+        assert_eq!(usage.context_used, Some(12_000));
+        assert_eq!(usage.context_window, Some(200_000));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

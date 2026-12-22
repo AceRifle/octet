@@ -85,6 +85,10 @@ fn automation(project: &Path, name: &str, prompt: &str, schedule: Schedule) -> A
         last_run: None,
         last_thread: None,
         next_run: None,
+        reuse_thread: false,
+        thread_id: None,
+        effort: None,
+        last_error: None,
     }
 }
 
@@ -827,4 +831,96 @@ fn the_engine_stays_for_an_automation_and_leaves_without_one() {
     });
     runtime.shutdown_timeout(Duration::from_secs(5));
     assert!(wait(false, pid, Duration::from_secs(40)), "the engine stayed although nothing is left to do");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn once_automation_fires_once_disables_itself_and_rejects_past() {
+    let h = start("auto-once").await;
+    let _stop = StopAtEnd::of(&h);
+    h.account("claude", "main").await;
+
+    // A past timestamp on a new enabled Once automation is refused.
+    let past = Utc::now() - chrono::Duration::seconds(60);
+    let err = h
+        .client
+        .put_automation(automation(&h.project, "Too late", "hello", Schedule::Once { at: past }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Choose a date and time in the future."), "{err}");
+
+    // A future timestamp runs once and disables itself.
+    let future = Utc::now() + chrono::Duration::seconds(2);
+    let made =
+        put(&h, automation(&h.project, "One shot", "run once please", Schedule::Once { at: future })).await;
+    assert!(made.enabled);
+    assert_eq!(made.next_run, Some(future));
+
+    let started = wait_for_runs(&h, &made.id, 1).await;
+    assert_eq!(started.len(), 1);
+    finished_unseen(&h, &started[0].meta.id).await;
+
+    let after = kept(&h, &made.id).await;
+    assert!(!after.enabled, "Once automation should disable itself after firing: {after:?}");
+    assert_eq!(after.next_run, None);
+    assert!(after.last_run.is_some());
+
+    // Wait a moment and confirm no second run starts.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(runs(&h, &made.id).await.len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reuse_thread_clears_and_reuses_same_thread_without_creating_a_second() {
+    let h = start("auto-reuse").await;
+    let _stop = StopAtEnd::of(&h);
+    h.account("claude", "main").await;
+
+    let mut wanted = automation(&h.project, "Daily brief", "first run prompt", far());
+    wanted.enabled = false;
+    wanted.reuse_thread = true;
+    let made = put(&h, wanted).await;
+    assert!(made.reuse_thread);
+    assert_eq!(made.thread_id, None);
+
+    // First run creates a single thread titled after the automation name.
+    let first = h.client.run_automation(&made.id).await.unwrap();
+    assert_eq!(first.meta.title, "Daily brief");
+    finished_unseen(&h, &first.meta.id).await;
+
+    let after_first = kept(&h, &made.id).await;
+    assert_eq!(after_first.thread_id.as_deref(), Some(first.meta.id.as_str()));
+    assert_eq!(runs(&h, &made.id).await.len(), 1);
+
+    // Second run reuses the exact same thread and clears the conversation first.
+    let second = h.client.run_automation(&made.id).await.unwrap();
+    assert_eq!(second.meta.id, first.meta.id, "must reuse the exact same thread_id");
+    finished_unseen(&h, &second.meta.id).await;
+
+    assert_eq!(runs(&h, &made.id).await.len(), 1, "must not create a second thread");
+    let events = h.history(&first.meta.id).await;
+    assert!(
+        events.iter().any(|event| matches!(event.kind, EventKind::Cleared)),
+        "expected EventKind::Cleared before the second run: {events:?}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automation_effort_applies_to_created_and_reused_threads() {
+    let h = start("auto-effort").await;
+    let _stop = StopAtEnd::of(&h);
+    h.account("claude", "main").await;
+
+    let mut wanted = automation(&h.project, "Deep check", "check thoroughly", far());
+    wanted.enabled = false;
+    wanted.effort = Some("high".into());
+    let made = put(&h, wanted).await;
+    assert_eq!(made.effort.as_deref(), Some("high"));
+
+    let thread = h.client.run_automation(&made.id).await.unwrap();
+    assert_eq!(thread.meta.target.effort.as_deref(), Some("high"), "{:?}", thread.meta.target);
+    finished_unseen(&h, &thread.meta.id).await;
+    h.finish().await;
 }

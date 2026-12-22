@@ -698,3 +698,59 @@ async fn a_service_that_refuses_pictures_does_not_end_the_thread() {
         h.finish().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_threads_removes_only_unreferenced_attachments_and_prunes_empty_month_dir() {
+    let mut h = Harness::start("attach-delete-gc").await;
+    h.account("claude", "work").await;
+
+    let month_dir = h.paths.attachments_dir().join("2026-12");
+    std::fs::create_dir_all(&month_dir).unwrap();
+    let exclusive = month_dir.join("pic.png");
+    let shared = month_dir.join("shared.png");
+    std::fs::write(&exclusive, PNG).unwrap();
+    std::fs::write(&shared, PNG).unwrap();
+
+    // Outside file (user's own file, not under <home>/attachments/) must never be deleted.
+    let (outside, _) = files(&h);
+
+    let t1 = h.thread().await;
+    h.client.send_with(&t1, "t1 msg", &[exclusive.clone(), shared.clone(), outside.clone()]).await.unwrap();
+    assert_eq!(stop_reason(&h.turn(&t1).await), StopReason::Completed);
+    h.wait_idle(&t1).await;
+
+    let t2 = h.thread().await;
+    h.client.send_with(&t2, "t2 msg", std::slice::from_ref(&shared)).await.unwrap();
+    assert_eq!(stop_reason(&h.turn(&t2).await), StopReason::Completed);
+    h.wait_idle(&t2).await;
+
+    // Permanently delete thread 1.
+    h.client.delete_thread(&t1, false).await.unwrap();
+    // Wait briefly for the off-loop disk removal to finish.
+    for _ in 0..40 {
+        if !h.paths.thread_dir(&t1).exists() && !exclusive.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert!(!exclusive.exists(), "exclusive attachment should be deleted when thread 1 is deleted");
+    assert!(shared.exists(), "shared attachment referenced by thread 2 must be preserved");
+    assert!(outside.exists(), "user file outside attachments/ must never be deleted");
+    assert!(month_dir.is_dir(), "month directory still holds shared attachment");
+
+    // Permanently delete thread 2: shared attachment is removed and empty month dir is pruned.
+    h.client.delete_thread(&t2, false).await.unwrap();
+    for _ in 0..40 {
+        if !h.paths.thread_dir(&t2).exists() && !month_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert!(!shared.exists(), "shared attachment should be deleted once no thread references it");
+    assert!(!month_dir.exists(), "empty month directory should be pruned");
+    assert!(outside.exists(), "user file outside attachments/ must still exist");
+
+    h.finish().await;
+}

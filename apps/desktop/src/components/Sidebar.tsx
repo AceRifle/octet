@@ -15,6 +15,7 @@ import {
 import { toLookAt, toLookAtWords } from "../lib/automations";
 import { CARRY_ON, notWaiting, rowMark, rowWords } from "../lib/carryon";
 import { agoShort, pathShown, STATUS_WORD } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import { groupThreads, markedParts, SEARCH_MIN, type ThreadRowData } from "../lib/library";
 import {
   ALL,
@@ -34,6 +35,7 @@ import {
 import {
   askForFolder,
   asksQuestion,
+  canProjectRelocate,
   chooseMachineFilter,
   getState,
   isUnread,
@@ -67,6 +69,7 @@ import {
 import { useKeyHints, useNarrow } from "../lib/narrow";
 import { isOwnFolder, NO_PROJECT } from "../lib/noproject";
 import { FOLDER_NOT_FOUND, NO_FOLDER_TITLE, pinKey, pinnedGroupsFirst } from "../lib/projectpages";
+import { addRecentSearch, clearRecentSearches, readRecentSearches, removeRecentSearch } from "../lib/recentsearches";
 import { openMenuAt } from "./ContextMenu";
 import { atTheComputer, onPhone } from "../lib/phone";
 import { branchTitle } from "../lib/pullrequests";
@@ -149,9 +152,10 @@ const STATE_ICON: Readonly<Record<CardState["mark"], IconName>> = {
 /** A thread's state at the right end of its card, in its colour; else how long ago it changed. */
 function CardEnd({ state, time }: { state: CardState | null; time: string }) {
   if (state === null) return <span className="thread-time">{time}</span>;
+  const icon: IconName = state.mark === "unread" && state.words === "Stopped" ? "stop" : STATE_ICON[state.mark];
   return (
     <span className={`card-state card-state-${state.mark}`}>
-      <Icon name={STATE_ICON[state.mark]} size={16} className={state.mark === "waiting" ? "thread-waiting-mark" : undefined} />
+      <Icon name={icon} size={16} className={state.mark === "waiting" ? "thread-waiting-mark" : undefined} />
       <span className="card-state-words">{state.words}</span>
     </span>
   );
@@ -161,6 +165,14 @@ function PinMark() {
   return (
     <span className="card-pin" role="img" aria-label="Pinned" title="Pinned to the top">
       <Icon name="pin" size={11} />
+    </span>
+  );
+}
+
+function MutedMark() {
+  return (
+    <span className="card-pin" role="img" aria-label="Alerts muted" title="Alerts muted for this thread">
+      <Icon name="bellOff" size={11} />
     </span>
   );
 }
@@ -220,8 +232,9 @@ export function ThreadCard({
   const asking = useStore((state) => asksQuestion(state, meta.id, meta));
   const shows = rowMark(meta, waiting, unread, asking);
   const waitWords = waiting !== null ? rowWords(waiting, now) : null;
-  const state = cardState(shows, waiting, now);
+  const state = cardState(shows, waiting, now, meta.last_stop);
   const pinned = meta.pinned === true && meta.parent === null && !meta.archived;
+  const muted = meta.muted === true && meta.parent === null && !meta.archived;
   /** The branch it works on and that branch's pull request, as its engine knows them (else its copy's branch). */
   const git = useStore((all) => all.threadGit[meta.id]);
   const pullRequest = git?.pull_request ?? null;
@@ -292,6 +305,7 @@ export function ThreadCard({
             {folderGone && <MissingMark size={11} />}
             {machineTag}
             {pinned && <PinMark />}
+            {muted && <MutedMark />}
             <CardEnd state={state} time={time} />
           </span>
         )}
@@ -299,6 +313,7 @@ export function ThreadCard({
           <span className="thread-title">{meta.title}</span>
           {!head && machineTag}
           {!head && pinned && <PinMark />}
+          {!head && muted && <MutedMark />}
           {sub && <ProviderIcon provider={meta.target.provider} name={catalogName} size={12} title={who} className="card-sub-provider" />}
           {!head && <CardEnd state={state} time={time} />}
           {head && !foot && whoWords}
@@ -654,6 +669,7 @@ function GroupHead({
   const narrow = useNarrow();
   const pages = useStore((state) => !none && showsProjects(state, where)) && atTheComputer() && !narrow;
   const change = useStore((state) => changesProjects(state, where));
+  const relocate = useStore((state) => !none && where === null && canProjectRelocate(state, where) && changesProjects(state, where)) && atTheComputer();
   const machineName = useStore((state) => (where === null ? null : (state.machines[where]?.name ?? null)));
   const path = none ? "" : pathShown(project, home, homeShort);
   return (
@@ -674,6 +690,7 @@ function GroupHead({
       data-project-pages={pages ? "yes" : undefined}
       data-project-change={pages && change ? "yes" : undefined}
       data-project-missing={gone ? "yes" : undefined}
+      data-project-relocate={relocate ? "yes" : undefined}
     >
       <button type="button" className="project-name" onClick={onToggle} aria-expanded={!closed}>
         <Icon name={closed ? "right" : "down"} size={13} className="project-chevron" />
@@ -683,7 +700,7 @@ function GroupHead({
         {/* (A folder of another computer: the same name may be a folder here too.) */}
         {machineName !== null && <span className="thread-machine">{machineName}</span>}
       </button>
-      {pages && (
+      {(pages || relocate) && (
         <IconButton
           icon="ellipsis"
           size={14}
@@ -863,7 +880,7 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
       for (const machine of keys) {
         const list = archivedKept[machine ?? ""] ?? [];
         for (const thread of list) {
-          if (thread.meta.parent !== null) continue;
+          if (thread.meta.parent !== null || (thread.meta.side_of ?? null) !== null) continue;
           if (!(thread.meta.id in put)) {
             put[thread.meta.id] = thread;
             archivedMachine[thread.meta.id] = machine;
@@ -941,6 +958,8 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
   const [found, setFound] = useState<{ query: string; found: Found } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [active, setActive] = useState(0);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [recent, setRecent] = useState<string[]>(() => readRecentSearches());
   const field = useRef<HTMLInputElement>(null);
   const wanted = query.trim();
   const searching = wanted.length >= SEARCH_MIN;
@@ -957,7 +976,11 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
     const timer = setTimeout(() => {
       // Each computer's hits show as it answers: a slow one holds up nobody.
       searchEverywhere(wanted, alsoArchived, (now) => current && setFound({ query: wanted, found: now })).then(
-        (all) => current && setFound({ query: wanted, found: all }),
+        (all) => {
+          if (!current) return;
+          setFound({ query: wanted, found: all });
+          setRecent(addRecentSearch(wanted));
+        },
         (err: unknown) => current && setProblem(err instanceof Error ? err.message : String(err)),
       );
     }, 200);
@@ -983,6 +1006,7 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
     leave();
   };
   const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeEvent(event)) return;
     const count = shownHits?.length ?? 0;
     if (event.key === "Escape") {
       // Escape leaves the search, not the screen behind it.
@@ -997,6 +1021,7 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
       setActive((active - 1 + count) % count);
     } else if (event.key === "Enter") {
       event.preventDefault();
+      if (wanted.length >= SEARCH_MIN) setRecent(addRecentSearch(wanted));
       // Only what belongs to the words in the field is opened.
       const hit = hits?.[Math.min(active, hits.length - 1)];
       if (hit) open(hit);
@@ -1056,6 +1081,11 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
               aria-label="Search threads"
               aria-controls="search-results"
               onChange={(event) => setQuery(event.target.value)}
+              onFocus={() => {
+                setRecent(readRecentSearches());
+                setSearchFocused(true);
+              }}
+              onBlur={() => setSearchFocused(false)}
               onKeyDown={onKey}
             />
             {query !== "" && (
@@ -1092,6 +1122,51 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
             onClick={() => newThread()}
           />
         </div>
+        {searchFocused && query === "" && recent.length > 0 && (
+          <div className="recent-searches" aria-label="Recent searches">
+            <div className="recent-searches-head">
+              <span>Recent searches</span>
+              <button
+                type="button"
+                className="link recent-searches-clear"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  clearRecentSearches();
+                  setRecent([]);
+                }}
+              >
+                Clear
+              </button>
+            </div>
+            <ul className="recent-searches-list">
+              {recent.map((entry) => (
+                <li key={entry} className="recent-search-item">
+                  <button
+                    type="button"
+                    className="recent-search-pick"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      setQuery(entry);
+                      field.current?.focus();
+                    }}
+                  >
+                    <Icon name="history" size={12} />
+                    <span className="recent-search-text">{entry}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="recent-search-remove"
+                    aria-label={`Remove ${entry}`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => setRecent(removeRecentSearch(entry))}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
       {phone && <ListLine held={held.holding} narrow={narrow} />}
       {/* In the phone layout the list has the screen to itself: a newer Octet is offered here too. */}

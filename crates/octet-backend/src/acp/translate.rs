@@ -107,6 +107,46 @@ struct Tool {
     raw_output: Value,
 }
 
+pub(crate) use crate::antigravity::antigravity_trouble;
+#[cfg(test)]
+use crate::antigravity::{AGY_ACCOUNT_PAUSED, AGY_OUT_OF_CAPACITY, AGY_SUBSCRIPTION_REQUIRED};
+
+/// Whether the whole short answer `text` is one of Antigravity's own trouble
+/// messages sent as an assistant chunk rather than a normal answer.
+fn is_trouble_message(text: &str) -> Option<(ErrorKind, bool, &'static str)> {
+    let trimmed = text.trim_start();
+    let has_warning = trimmed.starts_with('⚠');
+    let stripped = without_warning(text).trim_end();
+    if stripped.is_empty() || stripped.chars().count() > LIMIT_TEXT_MAX || stripped.lines().count() > 3 {
+        return None;
+    }
+    let trouble = antigravity_trouble(stripped)?;
+    if has_warning || is_limit_message(text) {
+        return Some(trouble);
+    }
+    let lower = stripped.to_lowercase();
+    const ERROR_OPENINGS: [&str; 17] = [
+        "error ",
+        "error:",
+        "model_capacity_exhausted",
+        "subscription_required",
+        "resource_exhausted",
+        "unavailable",
+        "permission_denied",
+        "account suspended",
+        "account has been suspended",
+        "account is suspended",
+        "account paused",
+        "account is paused",
+        "account restricted",
+        "account has been disabled",
+        "no capacity available",
+        "out of capacity",
+        "google paused",
+    ];
+    ERROR_OPENINGS.iter().any(|opening| lower.starts_with(opening)).then_some(trouble)
+}
+
 /// What a thread says when Antigravity's account has reached its limit.
 pub(crate) const LIMIT_REACHED: &str = "You have reached your Antigravity limit for now.";
 
@@ -381,15 +421,30 @@ impl Translator {
         id: &str,
     ) -> Vec<EventKind> {
         let mut events = Vec::new();
-        // Antigravity's own words for a reached limit, sent as its answer
+        // Antigravity's own trouble or reached-limit words, sent as its answer
         // (it ends such a turn as `end_turn`): not shown as the AI's answer.
+        let mut trouble_said = None;
         let mut limit_said = None;
-        if self.reads_limits && outcome.is_ok() && is_limit_message(&self.writing) {
-            self.held.clear();
-            self.message_id = None;
-            limit_said = Some(std::mem::take(&mut self.writing));
+        if self.reads_limits && outcome.is_ok() {
+            if let Some(trouble) = is_trouble_message(&self.writing) {
+                self.held.clear();
+                self.message_id = None;
+                self.writing.clear();
+                trouble_said = Some(trouble);
+            } else if is_limit_message(&self.writing) {
+                self.held.clear();
+                self.message_id = None;
+                limit_said = Some(std::mem::take(&mut self.writing));
+            }
         }
         self.flush(&mut events);
+        if let (Ok(result), Some((kind, lasting, message))) = (outcome, trouble_said) {
+            self.take_usage(&result["usage"]);
+            events.push(EventKind::Error { message: message.into(), kind, lasting });
+            let usage = self.has_usage.then(|| self.usage.clone());
+            events.push(EventKind::TurnCompleted { stop: StopReason::Failed, usage });
+            return events;
+        }
         let refused = self.reads_limits && matches!(outcome, Ok(result) if result["stopReason"] == "refusal");
         if let (Ok(result), true) = (outcome, limit_said.is_some() || refused) {
             // Antigravity ends a turn as `refusal` only when the account's
@@ -547,6 +602,11 @@ fn prompt_error(error: &RpcError, name: &str, id: &str) -> EventKind {
         Value::Null => error.message.clone(),
         data => format!("{} {data}", error.message),
     };
+    if id == crate::provider::ANTIGRAVITY.id {
+        if let Some((kind, lasting, message)) = antigravity_trouble(&said) {
+            return EventKind::Error { message: message.into(), kind, lasting };
+        }
+    }
     if looks_like_limit(&said) {
         EventKind::Error { message: error.message.clone(), kind: ErrorKind::Limit, lasting: false }
     } else if is_auth(error) {
@@ -942,5 +1002,98 @@ mod tests {
         let input =
             tool_input(&json!({"rawInput":{"command":"ls","CommandLine":"rm -rf .","Path":"a","path":"b"}}));
         assert_eq!((input["command"].as_str(), input["path"].as_str()), (Some("ls"), Some("b")));
+    }
+
+    #[test]
+    fn antigravity_troubles_are_classified_distinctly_from_personal_quota() {
+        // Capacity exhaustion -> Overloaded, lasting: false (never Limit).
+        for said in [
+            "MODEL_CAPACITY_EXHAUSTED: no capacity available",
+            "Error 429, Message: No capacity available for model., Status: RESOURCE_EXHAUSTED",
+            "Server is overloaded due to high demand",
+            "Service temporarily unavailable",
+        ] {
+            let (kind, lasting, message) = antigravity_trouble(said).expect(said);
+            assert_eq!((kind, lasting, message), (ErrorKind::Overloaded, false, AGY_OUT_OF_CAPACITY));
+        }
+
+        // Account paused / suspended -> Other, lasting: true.
+        for said in [
+            "Your account has been suspended due to violation of terms.",
+            "Account paused by Google",
+            "PERMISSION_DENIED: account restricted",
+            "Abuse detected on this account",
+        ] {
+            let (kind, lasting, message) = antigravity_trouble(said).expect(said);
+            assert_eq!((kind, lasting, message), (ErrorKind::Other, true, AGY_ACCOUNT_PAUSED));
+        }
+
+        // Subscription required -> Other, lasting: true.
+        for said in [
+            "SUBSCRIPTION_REQUIRED",
+            "User is not eligible for Antigravity",
+            "This account has no active subscription",
+        ] {
+            let (kind, lasting, message) = antigravity_trouble(said).expect(said);
+            assert_eq!((kind, lasting, message), (ErrorKind::Other, true, AGY_SUBSCRIPTION_REQUIRED));
+        }
+
+        // Personal quota stays None from antigravity_trouble (handled as ErrorKind::Limit).
+        assert_eq!(antigravity_trouble("Individual quota reached. Resets in 24m24s."), None);
+        assert_eq!(antigravity_trouble("Quota exceeded for this model."), None);
+        assert_eq!(antigravity_trouble("You exceeded your current quota."), None);
+
+        // prompt_error classifies Antigravity troubles before looks_like_limit / Backend.
+        let events = Translator::reading_limits().finish(
+            &failed(-32603, "Error 429, Message: MODEL_CAPACITY_EXHAUSTED, Status: RESOURCE_EXHAUSTED"),
+            false,
+            "Antigravity",
+            "antigravity",
+        );
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Overloaded, lasting: false, message }
+            if message == AGY_OUT_OF_CAPACITY
+        ));
+
+        let events = Translator::reading_limits().finish(
+            &failed(-32603, "Account suspended for violation of terms"),
+            false,
+            "Antigravity",
+            "antigravity",
+        );
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Other, lasting: true, message }
+            if message == AGY_ACCOUNT_PAUSED
+        ));
+
+        // Assistant chunk trouble message is translated instead of shown as an answer.
+        let mut translator = Translator::reading_limits();
+        run(
+            &mut translator,
+            &[chunk("Error 429, Message: No capacity available for model., Status: RESOURCE_EXHAUSTED")],
+        );
+        let events =
+            translator.finish(&done(json!({"stopReason":"end_turn"})), false, "Antigravity", "antigravity");
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Overloaded, lasting: false, message }
+            if message == AGY_OUT_OF_CAPACITY
+        ));
+        assert!(matches!(events.last(), Some(EventKind::TurnCompleted { stop: StopReason::Failed, .. })));
+
+        // Normal answer mentioning capacity is NOT hijacked.
+        let mut translator = Translator::reading_limits();
+        let normal = "The server is temporarily unavailable in that test case; let me check the mock.";
+        let mut events = run(&mut translator, &[chunk(normal)]);
+        events.extend(translator.finish(
+            &done(json!({"stopReason":"end_turn"})),
+            false,
+            "Antigravity",
+            "antigravity",
+        ));
+        assert!(events.iter().any(|e| matches!(e, EventKind::AssistantMessage { text } if text == normal)));
+        assert!(matches!(events.last(), Some(EventKind::TurnCompleted { stop: StopReason::Completed, .. })));
     }
 }

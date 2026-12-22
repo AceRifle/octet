@@ -329,10 +329,15 @@ impl Engine {
                     title_auto: false,
                     no_project: source.no_project,
                     asks_question: false,
+                    last_stop: None,
+                    extra_dirs: Vec::new(),
+                    side_of: None,
+                    side_history_seq: None,
+                    muted: false,
                 };
                 engine.threads.insert(
                     fork.clone(),
-                    ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false },
+                    ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false, draft: None },
                 );
                 engine.saved(&fork);
                 Ok(Response::Thread(engine.thread(&fork)?.clone()))
@@ -340,6 +345,163 @@ impl Engine {
         );
         Ok(None)
     }
+
+    /// Open a read-only side question thread beside `thread`, snapshotting its
+    /// live conversation history (even while `thread` is currently running).
+    pub(super) fn create_side_thread(
+        &mut self,
+        reply: Reply,
+        thread: &str,
+        target: Option<Target>,
+        account: Option<String>,
+        profile: Option<String>,
+    ) -> Result<Option<Response>> {
+        let source = self.thread(thread)?.meta.clone();
+        if source.archived {
+            bail!("This thread is archived. Unarchive it before opening a side question.");
+        }
+        if source.side_of.is_some() {
+            bail!("Cannot open a side question from another side question.");
+        }
+        let (target, account, profile) = match profile {
+            Some(alias) => {
+                let alias = self.profile(&alias)?.alias.clone();
+                let start = self.profile_start(&alias)?;
+                (start.target, Some(start.account), Some(alias))
+            }
+            None => match (target, account) {
+                (Some(target), account) => {
+                    let account = match account {
+                        Some(id) => {
+                            let found = self.account_here(&id)?;
+                            if found.provider != target.provider {
+                                bail!("That account belongs to {}, not {}.", found.provider, target.provider);
+                            }
+                            Some(found.id.clone())
+                        }
+                        None if source.target.provider == target.provider => source.account.clone(),
+                        None => self.last_account_for(&target.provider),
+                    };
+                    (target, account, None)
+                }
+                (None, Some(id)) => {
+                    let found = self.account_here(&id)?;
+                    if found.provider != source.target.provider {
+                        bail!("That account belongs to {}, not {}.", found.provider, source.target.provider);
+                    }
+                    (source.target.clone(), Some(found.id.clone()), None)
+                }
+                (None, None) => (source.target.clone(), source.account.clone(), source.profile.clone()),
+            },
+        };
+        let owner_workspace = self.owner(&source).workspace.clone();
+        let side = octet_core::new_id();
+        let source_events = self.paths.events_file(thread);
+        let side_dir = self.paths.thread_dir(&side);
+        let side_events = self.paths.events_file(&side);
+        let title = format!("Side question: {}", source.title);
+
+        self.later(
+            reply,
+            move || -> Result<u64> {
+                let raw = match eventlog::read(&source_events, 0) {
+                    Ok(events) => events,
+                    Err(_) if !source_events.exists() => Vec::new(),
+                    Err(err) => return Err(err.into()),
+                };
+                let log = side_log(live(raw));
+                let copied_last_seq = log.len() as u64;
+                std::fs::create_dir_all(&side_dir)?;
+                let written = (|| -> Result<()> {
+                    let mut file =
+                        std::fs::OpenOptions::new().write(true).create_new(true).open(&side_events)?;
+                    for event in &log {
+                        let mut line = serde_json::to_string(event)?;
+                        line.push('\n');
+                        file.write_all(line.as_bytes())?;
+                    }
+                    file.flush()?;
+                    Ok(())
+                })();
+                if written.is_err() {
+                    let _ = std::fs::remove_dir_all(&side_dir);
+                }
+                written?;
+                Ok(copied_last_seq)
+            },
+            move |engine, copied| {
+                let copied_last_seq = copied?;
+                let now = Utc::now();
+                let meta = ThreadMeta {
+                    id: side.clone(),
+                    title,
+                    project_dir: source.project_dir,
+                    target,
+                    account,
+                    permission: source.permission,
+                    status: ThreadStatus::Idle,
+                    backend_sessions: BTreeMap::new(),
+                    archived: false,
+                    parent: None,
+                    profile,
+                    agent: None,
+                    read_only: true,
+                    isolation: Isolation::Folder,
+                    workspace: owner_workspace,
+                    pinned: false,
+                    automation: None,
+                    unread: false,
+                    created_at: now,
+                    updated_at: now,
+                    carried_on: 0,
+                    waiting: None,
+                    title_auto: false,
+                    no_project: source.no_project,
+                    asks_question: false,
+                    last_stop: None,
+                    extra_dirs: source.extra_dirs,
+                    side_of: Some(source.id),
+                    side_history_seq: Some(copied_last_seq),
+                    muted: false,
+                };
+                engine.threads.insert(
+                    side.clone(),
+                    ThreadSnapshot { meta, queue: Vec::new(), usage: None, queue_held: false, draft: None },
+                );
+                engine.saved(&side);
+                Ok(Response::Thread(engine.thread(&side)?.clone()))
+            },
+        );
+        Ok(None)
+    }
+}
+
+/// Snapshot a thread's live conversation log for a read-only side question:
+/// renumbered from 1, stripping vendor session markers and checkpoints so the
+/// side thread never touches or resumes the parent thread's vendor session.
+fn side_log(events: Vec<Event>) -> Vec<Event> {
+    let mut log: Vec<Event> = events
+        .into_iter()
+        .filter(|event| event.seq.is_some())
+        .filter(|event| {
+            !matches!(
+                event.kind,
+                EventKind::Checkpoint { .. }
+                    | EventKind::BackendSession { .. }
+                    | EventKind::RateLimit { .. }
+                    | EventKind::UsageWindows { .. }
+                    | EventKind::SessionCut { .. }
+                    | EventKind::SessionPoint { .. }
+                    | EventKind::Rewound { .. }
+                    | EventKind::Note { .. }
+                    | EventKind::Unknown
+            )
+        })
+        .collect();
+    for (index, event) in log.iter_mut().enumerate() {
+        event.seq = Some(index as u64 + 1);
+    }
+    log
 }
 
 #[cfg(test)]

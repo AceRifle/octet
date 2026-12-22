@@ -87,19 +87,59 @@ pub(crate) fn pictures_dir(state_dir: &Path) -> PathBuf {
 /// cannot serve, and for a thread that may only look the tools that change
 /// files, which stay refused in that folder too. `--add-dir` takes several
 /// folders, so an option always follows it.
+#[cfg(test)]
 pub(crate) fn walls(permission: PermissionMode, read_only: bool, pictures: &Path) -> Vec<OsString> {
+    walls_with_extras(permission, read_only, pictures, Path::new(""), &[])
+}
+
+fn dir_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let kept = if trimmed.is_empty() { text.as_ref() } else { trimmed };
+    #[cfg(windows)]
+    {
+        kept.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        kept.to_string()
+    }
+}
+
+pub(crate) fn walls_with_extras(
+    permission: PermissionMode,
+    read_only: bool,
+    pictures: &Path,
+    cwd: &Path,
+    extra_dirs: &[PathBuf],
+) -> Vec<OsString> {
     let refused = match read_only {
         true => format!("{NOT_SERVED},{READ_ONLY_DISALLOWED}"),
         false => NOT_SERVED.to_string(),
     };
-    vec![
+    let mut args: Vec<OsString> = vec![
         "--permission-mode".into(),
         permission_flag(permission).into(),
         "--add-dir".into(),
         pictures.into(),
-        "--disallowedTools".into(),
-        refused.into(),
-    ]
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(dir_key(pictures));
+    if !cwd.as_os_str().is_empty() {
+        seen.insert(dir_key(cwd));
+    }
+    for dir in extra_dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(dir_key(dir)) {
+            args.push("--add-dir".into());
+            args.push(dir.into());
+        }
+    }
+    args.push("--disallowedTools".into());
+    args.push(refused.into());
+    args
 }
 
 pub(crate) fn system_prompt_args(instructions: Option<&str>) -> Vec<&str> {
@@ -111,6 +151,7 @@ pub(crate) fn system_prompt_args(instructions: Option<&str>) -> Vec<&str> {
 
 pub struct ClaudeBackend {
     child: Child,
+    job: Option<crate::process::ChildJob>,
     /// Written to by the backend and by the reader (which asks for the
     /// limits after a turn), one whole line at a time. `None` once given up
     /// at the stop, which is what ends Claude Code's input.
@@ -154,6 +195,11 @@ struct Shared {
     session_id: Option<String>,
     context_used: Option<u64>,
     context_window: Option<u64>,
+    /// Cumulative `total_cost_usd` already reported by earlier turns in this Claude process.
+    last_total_cost_usd: f64,
+    /// Tokens from intermediate steered `result` frames (`queued_turn_count > 0`) folded into the final result.
+    pending_input_tokens: u64,
+    pending_output_tokens: u64,
     /// Control requests Octet sent that wait for their answer, by id.
     replies: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     next_request: u64,
@@ -171,8 +217,6 @@ struct Shared {
     /// A fork (`SessionConfig::fork`): the conversation `init` must name
     /// before anything Claude Code says is passed on.
     expect_session: Option<String>,
-    /// It did not take the fork up: it is stopped at once.
-    refused: bool,
     /// The id of Claude Code's last answer in its conversation, and whether
     /// that is known for sure (not for a conversation picked up from
     /// before, whose last answer Octet was not told).
@@ -305,6 +349,14 @@ pub fn permission_flag(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// How Octet names itself to Claude Code (`CLAUDE_CODE_ENTRYPOINT`).
+pub const CLAUDE_ENTRYPOINT: &str = "octet";
+
+/// How long Claude Code keeps conversations before its startup clean-up
+/// sweep removes them (10 years), passed via `--settings` without touching
+/// `CLAUDE_CONFIG_DIR`.
+pub const CLEANUP_PERIOD_DAYS: u32 = 3650;
+
 /// The streaming arguments shared by a real session and model discovery.
 /// The settings Octet hands Claude Code (`--settings`): one `PreToolUse`
 /// hook for the commands, which runs `octet __guard claude <switch>`
@@ -326,6 +378,19 @@ pub(crate) fn guard_settings(guard: &crate::Guard) -> Value {
     })
 }
 
+/// The settings file Octet hands Claude Code on every thread start
+/// (`--settings`): keeps conversations for 10 years, plus the command guard
+/// hook when the guard is on.
+pub(crate) fn thread_settings(guard: Option<&crate::Guard>) -> Value {
+    let mut settings = json!({ "cleanupPeriodDays": CLEANUP_PERIOD_DAYS });
+    if let Some(guard) = guard {
+        if let Some(hooks) = guard_settings(guard).get("hooks").cloned() {
+            settings["hooks"] = hooks;
+        }
+    }
+    settings
+}
+
 pub(crate) fn base_args() -> Vec<&'static str> {
     vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
 }
@@ -341,6 +406,8 @@ impl ClaudeBackend {
         let pictures = pictures_dir(&config.state_dir);
         std::fs::create_dir_all(&pictures).with_context(|| format!("cannot make {}", pictures.display()))?;
         let mut cmd = program()?.command();
+        #[cfg(unix)]
+        cmd.process_group(0);
         cmd.args(base_args())
             // Each message Octet writes comes back with the id Octet gave
             // it, which says where it stands among the answers.
@@ -350,11 +417,18 @@ impl ClaudeBackend {
                 "--permission-prompt-tool",
                 "stdio",
             ])
-            .args(walls(config.permission, config.read_only, &pictures))
+            .args(walls_with_extras(
+                config.permission,
+                config.read_only,
+                &pictures,
+                &config.cwd,
+                &config.extra_dirs,
+            ))
             .current_dir(&config.cwd)
             // Claude Code's own updater must not change the program under
             // a running thread (documented: background updates only).
-            .env("DISABLE_AUTOUPDATER", "1");
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("CLAUDE_CODE_ENTRYPOINT", CLAUDE_ENTRYPOINT);
         // "default" is the CLI's own recommended model: let it choose.
         if config.target.model != "default" {
             cmd.args(["--model", &config.target.model]);
@@ -411,21 +485,19 @@ impl ClaudeBackend {
             // A sub-agent may work for a long time (milliseconds).
             cmd.env("MCP_TOOL_TIMEOUT", "14400000");
         }
-        if let Some(guard) = config.guard.as_ref().filter(|guard| crate::Guard::on(Some(guard))) {
-            // The guard against catastrophic commands, as a hook, given only
-            // while the guard is on (off, Claude Code is started as before
-            // the guard, which is the way out should a version of it refuse
-            // the setting). The hook looks the switch up itself, so
-            // switching it off, or on again, takes effect on the next
-            // command. Hooks of the user's own settings are added to it,
-            // never replaced.
-            let file = config.state_dir.join("guard-settings.json");
-            octet_core::paths::write_private(&file, &serde_json::to_vec_pretty(&guard_settings(guard))?)
-                .with_context(|| format!("cannot write {}", file.display()))?;
-            cmd.arg("--settings").arg(&file);
-        }
+        // Always pass `--settings` so Claude Code keeps conversations for 10
+        // years without Octet ever writing into `CLAUDE_CONFIG_DIR`. When the
+        // command guard is on, its `PreToolUse` hook is included in the same
+        // file (hooks of the user's own settings are added to it, never
+        // replaced).
+        let guard = config.guard.as_ref().filter(|guard| crate::Guard::on(Some(guard)));
+        let file = config.state_dir.join("claude-settings.json");
+        octet_core::paths::write_private(&file, &serde_json::to_vec_pretty(&thread_settings(guard))?)
+            .with_context(|| format!("cannot write {}", file.display()))?;
+        cmd.arg("--settings").arg(&file);
 
         let mut child = cmd.spawn().context("could not start Claude Code")?;
+        let job = crate::process::ChildJob::assign(&child);
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let stderr = collect_stderr(child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?);
@@ -442,7 +514,7 @@ impl ClaudeBackend {
         let reader = Reader { shared: shared.clone(), stdin: stdin.clone(), out: out.clone() };
         tokio::spawn(reader.run(stdout, stderr));
 
-        Ok(Self { child, stdin, shared, out, pictures, took_instructions })
+        Ok(Self { child, job, stdin, shared, out, pictures, took_instructions })
     }
 
     /// The user's message: its text with the list of attached files, and a
@@ -546,7 +618,6 @@ impl Reader {
             if !fork_taken(&message, &self.shared) {
                 // Not the conversation asked for: nothing of it is passed
                 // on, and the runner starts a new one that is told.
-                self.shared.lock().unwrap().refused = true;
                 let _ = self.out.send(BackendOut::ForkRefused);
                 return;
             }
@@ -762,6 +833,10 @@ fn display_name(entry: &serde_json::Map<String, Value>) -> Option<&str> {
 /// `get_usage` once it has answered `initialize`.
 const USAGE_CHECK_ANSWER: Duration = Duration::from_secs(8);
 
+/// How long the second Claude Code of a check ([`usage_now`], after an
+/// inconclusive answer) gets to answer `initialize`.
+const SECOND_LOOK_ANSWER: Duration = Duration::from_secs(8);
+
 /// Payload for Claude Code's `get_usage` control request. `skip_behaviors`
 /// skips scanning local transcripts on disk, keeping the probe fast.
 fn usage_request() -> Value {
@@ -774,7 +849,7 @@ fn usage_control_request(id: &str) -> Value {
 }
 
 /// Where Claude Code's enterprise-managed MCP config lives on this OS.
-fn managed_mcp_path() -> &'static Path {
+pub(crate) fn managed_mcp_path() -> &'static Path {
     #[cfg(windows)]
     {
         Path::new(r"C:\Program Files\ClaudeCode\managed-mcp.json")
@@ -789,46 +864,138 @@ fn managed_mcp_path() -> &'static Path {
     }
 }
 
-/// Probe-hygiene flags for a standalone `usage_now` start: no session files,
-/// no hooks, no MCP servers (and `--strict-mcp-config` when no enterprise
-/// managed MCP file is present).
-fn usage_probe_args(has_managed_mcp: bool) -> Vec<&'static str> {
-    let mut args = vec![
-        "--no-session-persistence",
-        "--settings",
-        r#"{"disableAllHooks":true}"#,
-        "--mcp-config",
-        r#"{"mcpServers":{}}"#,
+/// Scratch directory for a standalone Claude Code probe (`catalog`,
+/// `usage_now`, `signed_out_now`). Holds `settings.json` and `mcp.json` so no
+/// inline JSON is passed on the command line (which `cmd.exe` mangles for
+/// `.cmd`/`.bat` wrappers on Windows), and gives the probe an empty `cwd` so
+/// it cannot pick up a project's `.claude/` or hold a directory handle.
+/// Cleaned up on drop (held by `ShortRun::holding` until the process exits).
+pub(crate) struct ProbeDir {
+    dir: PathBuf,
+}
+
+impl ProbeDir {
+    pub(crate) fn new() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("octet-probe-{}", octet_core::new_uuid()));
+        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        let probe = Self { dir };
+        let settings = json!({ "disableAllHooks": true, "cleanupPeriodDays": CLEANUP_PERIOD_DAYS });
+        octet_core::paths::write_private(&probe.settings_path(), &serde_json::to_vec(&settings)?)?;
+        octet_core::paths::write_private(&probe.mcp_path(), br#"{"mcpServers":{}}"#)?;
+        Ok(probe)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn settings_path(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+
+    pub(crate) fn mcp_path(&self) -> PathBuf {
+        self.dir.join("mcp.json")
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Probe-hygiene flags for a standalone Claude Code start: no session files,
+/// no user/project setting sources, no slash commands, no hooks, no MCP
+/// servers (and `--strict-mcp-config` when no enterprise managed MCP file is
+/// present).
+fn usage_probe_args(settings: &Path, mcp: &Path, has_managed_mcp: bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--no-session-persistence".into(),
+        "--setting-sources".into(),
+        "".into(),
+        "--disable-slash-commands".into(),
+        "--settings".into(),
+        settings.as_os_str().to_owned(),
+        "--mcp-config".into(),
+        mcp.as_os_str().to_owned(),
     ];
     if !has_managed_mcp {
-        args.push("--strict-mcp-config");
+        args.push("--strict-mcp-config".into());
     }
     args
 }
 
-/// Interpret an answer to a standalone `get_usage` probe as a usage check
-/// reading: the rate-limit windows when available, [`Reading::SignedOut`] when
-/// Claude Code explicitly reports no subscription and no rate limits
-/// (`rate_limits_available: false` with `subscription_type: null`), or `None`
-/// when nothing usable was returned.
-fn usage_reading(answer: &Value) -> Option<crate::usage_check::Reading> {
-    if let Some(windows) = usage_windows(answer).filter(|windows| !windows.is_empty()) {
+/// Whether Claude Code's `initialize` answer says nobody is signed in
+/// (`account.tokenSource == "none"`).
+fn signed_out_at_start(init: &Value) -> bool {
+    init.get("account")
+        .and_then(Value::as_object)
+        .and_then(|account| account.get("tokenSource"))
+        .and_then(Value::as_str)
+        == Some("none")
+}
+
+/// Interpret an answer to a standalone `get_usage` probe together with the
+/// `initialize` answer from the same start: the rate-limit windows when
+/// available; [`Reading::SignedOut`] when `initialize`'s `account` names a
+/// non-empty `subscriptionType` and `get_usage` reports a present, null
+/// `subscription_type` (a refused renewal that just erased the sign-in), or
+/// as a fallback for an older program whose `initialize` answer has no
+/// `account.tokenSource` key when `get_usage` reports
+/// `rate_limits_available: false` and a present, null `subscription_type`;
+/// or `None` when nothing usable was returned (such as a plan named without
+/// limits, which cannot be told from being offline).
+fn usage_reading(init: &Value, usage: &Value) -> Option<crate::usage_check::Reading> {
+    if let Some(windows) = usage_windows(usage).filter(|windows| !windows.is_empty()) {
         return Some(crate::usage_check::Reading::UsageWindows { windows });
     }
-    if answer["rate_limits_available"] == false && answer.get("subscription_type") == Some(&Value::Null) {
+    let account = init.get("account").and_then(Value::as_object);
+    let named_plan = account
+        .and_then(|account| account.get("subscriptionType"))
+        .and_then(Value::as_str)
+        .is_some_and(|plan| !plan.trim().is_empty());
+    let null_subscription = usage.get("subscription_type") == Some(&Value::Null);
+    if named_plan && null_subscription {
+        return Some(crate::usage_check::Reading::SignedOut);
+    }
+    let has_token_source = account.is_some_and(|account| account.contains_key("tokenSource"));
+    if !has_token_source && usage["rate_limits_available"] == false && null_subscription {
         return Some(crate::usage_check::Reading::SignedOut);
     }
     None
 }
 
+/// Whether an inconclusive `get_usage` answer from a program that looked
+/// signed in is worth a second start: `initialize`'s `account` names a
+/// non-empty `subscriptionType`, and [`usage_reading`] still has nothing to
+/// say (no usable windows, `subscription_type` not null). Claude Code that
+/// was just refused a renewal erases its sign-in right after such an answer,
+/// so a second start's `initialize` can tell whether it is signed out.
+fn worth_second_look(init: &Value, usage: &Value) -> bool {
+    let named_plan = init
+        .get("account")
+        .and_then(Value::as_object)
+        .and_then(|account| account.get("subscriptionType"))
+        .and_then(Value::as_str)
+        .is_some_and(|plan| !plan.trim().is_empty());
+    named_plan && usage_reading(init, usage).is_none()
+}
+
 /// Build a standalone probe command for Claude Code (model discovery or
 /// usage checks): no session files, no hooks, no MCP servers, no auto-update
-/// or IDE auto-connect, scoped to `profile_dir` when given.
-pub(crate) fn probe_command(profile_dir: Option<&Path>) -> Result<tokio::process::Command> {
+/// or IDE auto-connect, empty scratch `cwd`, scoped to `profile_dir` when given.
+pub(crate) fn probe_command(profile_dir: Option<&Path>) -> Result<(tokio::process::Command, ProbeDir)> {
+    let probe_dir = ProbeDir::new()?;
     let mut cmd = program()?.command();
-    cmd.args(base_args())
-        .args(usage_probe_args(managed_mcp_path().exists()))
+    cmd.current_dir(probe_dir.path())
+        .args(base_args())
+        .args(usage_probe_args(
+            &probe_dir.settings_path(),
+            &probe_dir.mcp_path(),
+            managed_mcp_path().exists(),
+        ))
         .env("DISABLE_AUTOUPDATER", "1")
+        .env("CLAUDE_CODE_ENTRYPOINT", CLAUDE_ENTRYPOINT)
         .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
         .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
         .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1");
@@ -837,61 +1004,126 @@ pub(crate) fn probe_command(profile_dir: Option<&Path>) -> Result<tokio::process
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    Ok(cmd)
+    Ok((cmd, probe_dir))
 }
 
 /// What is left of the limits of the account in `profile_dir`, from a
 /// Claude Code started for nothing else, as the model list's start is
-/// (`catalog`): `initialize`, then `get_usage`, read as after a turn
-/// ([`usage_reading`]). No message is sent, so no turn is run. `None`
-/// when it could not be started, did not answer within its own short
-/// time, refused, or had nothing to show. The program and what it started
-/// are ended before this returns, and when the caller gives up waiting.
+/// (`catalog`): `initialize` (which already says `account.tokenSource: "none"`
+/// when nobody is signed in, returning [`Reading::SignedOut`] without asking
+/// `get_usage`), then `get_usage`, read as after a turn ([`usage_reading`]).
+/// No message is sent, so no turn is run. When that answer is inconclusive
+/// although the program looked signed in ([`worth_second_look`]), Claude Code
+/// is started once more, after the first has ended, and asked `initialize`
+/// only: a refused renewal erases the sign-in right after such an answer, so
+/// [`Reading::SignedOut`] when it now says so ([`signed_out_now`]).
+/// `None` when it could not be started,
+/// did not answer within its own short time, refused, or had nothing to show.
+/// Its input is closed and the program is ended gently on every path; if the
+/// wait for `get_usage` or the caller's wait runs out, a background task gives
+/// it [`crate::process::given_up_grace`] before ending its tree.
 pub(crate) async fn usage_now(profile_dir: Option<&Path>) -> Option<crate::usage_check::Reading> {
-    let mut cmd = probe_command(profile_dir).ok()?;
-    let mut child = cmd.spawn().ok()?;
-    let pid = child.id();
-    let ender = crate::process::EndsTree::new(pid);
-    let windows = async {
-        let mut stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
+    let (mut cmd, probe_dir) = probe_command(profile_dir).ok()?;
+    let mut run = crate::process::ShortRun::new(cmd.spawn().ok()?).holding(probe_dir);
+    // `Some((reading, second_look))` when the program answered, refused or
+    // closed; `None` when the wait for `get_usage` ran out (then `run` is
+    // dropped so a background task gives it `given_up_grace` without
+    // delaying the caller).
+    let outcome: Option<(Option<crate::usage_check::Reading>, bool)> = async {
+        let Some(mut stdin) = run.child().stdin.take() else { return Some((None, false)) };
+        let Some(stdout) = run.child().stdout.take() else { return Some((None, false)) };
         // Read and dropped, so that it never stops for want of a reader.
-        let _stderr = collect_stderr(child.stderr.take()?);
+        let Some(stderr) = run.child().stderr.take() else { return Some((None, false)) };
+        let _stderr = collect_stderr(stderr);
         let mut lines = BufReader::new(stdout).lines();
-        // The answer to one control request: what it carries when it went
-        // well (as `answered` reads it), `None` when refused or closed.
-        async fn answer(
-            lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-            id: &str,
-        ) -> Option<Value> {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                let response = &message["response"];
-                if message["type"] == "control_response" && response["request_id"] == id {
-                    return (response["subtype"] == "success").then(|| response["response"].clone());
-                }
-            }
-            None
+        let Some(init_answer) = probe_initialize(&mut stdin, &mut lines).await else {
+            return Some((None, false));
+        };
+        if signed_out_at_start(&init_answer) {
+            return Some((Some(crate::usage_check::Reading::SignedOut), false));
         }
-        let init = json!({
-            "type": "control_request",
-            "request_id": "octet-init",
-            "request": { "subtype": "initialize" },
-        });
-        stdin.write_all(format!("{init}\n").as_bytes()).await.ok()?;
-        stdin.flush().await.ok()?;
-        answer(&mut lines, "octet-init").await?;
         let ask = usage_control_request("octet-usage");
-        stdin.write_all(format!("{ask}\n").as_bytes()).await.ok()?;
-        stdin.flush().await.ok()?;
-        let usage =
-            tokio::time::timeout(USAGE_CHECK_ANSWER, answer(&mut lines, "octet-usage")).await.ok()??;
-        usage_reading(&usage)
+        if stdin.write_all(format!("{ask}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+            return Some((None, false));
+        }
+        match tokio::time::timeout(USAGE_CHECK_ANSWER, probe_answer(&mut lines, "octet-usage")).await {
+            Ok(Some(usage)) => {
+                Some((usage_reading(&init_answer, &usage), worth_second_look(&init_answer, &usage)))
+            }
+            Ok(None) => Some((None, false)),
+            Err(_) => None,
+        }
     }
     .await;
-    crate::process::kill_tree(pid, &mut child).await;
-    ender.ended();
-    windows
+    let (reading, second_look) = outcome?;
+    run.end().await;
+    if second_look && signed_out_now(profile_dir).await {
+        return Some(crate::usage_check::Reading::SignedOut);
+    }
+    reading
+}
+
+/// The answer to one control request of a probe start: what it carries when
+/// it went well (as `answered` reads it), `None` when refused or closed.
+async fn probe_answer(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: &str,
+) -> Option<Value> {
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let response = &message["response"];
+        if message["type"] == "control_response" && response["request_id"] == id {
+            return (response["subtype"] == "success").then(|| response["response"].clone());
+        }
+    }
+    None
+}
+
+/// Ask a probe start `initialize` and wait for its answer (`None` when it
+/// could not be asked, refused or closed).
+async fn probe_initialize(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) -> Option<Value> {
+    let init = json!({
+        "type": "control_request",
+        "request_id": "octet-init",
+        "request": { "subtype": "initialize" },
+    });
+    if stdin.write_all(format!("{init}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        return None;
+    }
+    probe_answer(lines, "octet-init").await
+}
+
+/// The second start of a [`usage_now`] check: Claude Code started the same
+/// way and asked `initialize` only. `true` when it says nobody is signed in
+/// ([`signed_out_at_start`]); `false` when it could not be started, still
+/// says signed in, refused, closed, or did not answer within
+/// [`SECOND_LOOK_ANSWER`] (then it is dropped, and a background task gives it
+/// [`crate::process::given_up_grace`]). Ended gently otherwise.
+async fn signed_out_now(profile_dir: Option<&Path>) -> bool {
+    let Ok((mut cmd, probe_dir)) = probe_command(profile_dir) else { return false };
+    let Ok(child) = cmd.spawn() else { return false };
+    let mut run = crate::process::ShortRun::new(child).holding(probe_dir);
+    // `Some(signed_out)` when it answered, refused or closed; `None` when
+    // the wait ran out.
+    let outcome: Option<bool> = async {
+        let Some(mut stdin) = run.child().stdin.take() else { return Some(false) };
+        let Some(stdout) = run.child().stdout.take() else { return Some(false) };
+        let Some(stderr) = run.child().stderr.take() else { return Some(false) };
+        let _stderr = collect_stderr(stderr);
+        let mut lines = BufReader::new(stdout).lines();
+        match tokio::time::timeout(SECOND_LOOK_ANSWER, probe_initialize(&mut stdin, &mut lines)).await {
+            Ok(Some(init_answer)) => Some(signed_out_at_start(&init_answer)),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+    .await;
+    let Some(signed_out) = outcome else { return false };
+    run.end().await;
+    signed_out
 }
 
 #[async_trait]
@@ -1023,19 +1255,22 @@ impl Backend for ClaudeBackend {
     }
 
     async fn shutdown(&mut self) {
-        if self.shared.lock().unwrap().refused {
-            // It did not take the conversation up: nothing of its work is
-            // wanted, and it is not given time to go on with it.
-            let _ = self.child.kill().await;
-            return;
-        }
+        let pid = self.child.id();
         // Its input ends when the handle is given up (`shutdown` of it only
         // flushes on Windows, and the program would wait until killed).
         drop(self.stdin.lock().await.take());
-        let exited = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        let exited = tokio::time::timeout(crate::process::end_grace(), self.child.wait()).await;
         if exited.is_err() {
-            let _ = self.child.kill().await;
+            crate::process::kill_tree(pid, &mut self.child).await;
         }
+        drop(self.job.take());
+    }
+
+    async fn force_kill(&mut self) {
+        let pid = self.child.id();
+        drop(self.stdin.lock().await.take());
+        crate::process::kill_tree(pid, &mut self.child).await;
+        drop(self.job.take());
     }
 }
 
@@ -1088,6 +1323,11 @@ fn task_ended(task: &Value) -> bool {
     OVER.contains(&status.to_ascii_lowercase().as_str())
         || ["exit_code", "exitCode"].iter().any(|field| task.get(field).is_some_and(|code| !code.is_null()))
         || ["ended", "done", "finished"].iter().any(|field| task[field] == true)
+}
+
+/// Whether a Claude Code stream-json frame is a replayed history line on `--resume`.
+fn is_replay(message: &Value) -> bool {
+    message["isReplay"].as_bool() == Some(true) || message["message"]["isReplay"].as_bool() == Some(true)
 }
 
 /// Translate one line of Claude Code output into canonical events.
@@ -1153,6 +1393,9 @@ fn translate(message: &Value, shared: &Mutex<Shared>) -> Vec<EventKind> {
             }
         }
         "assistant" if !from_subagent => {
+            if is_replay(message) {
+                return events;
+            }
             if let Some(uuid) = message["uuid"].as_str().filter(|uuid| !uuid.is_empty()) {
                 let mut shared = shared.lock().unwrap();
                 shared.last_answer = Some(uuid.to_string());
@@ -1259,9 +1502,20 @@ fn translate(message: &Value, shared: &Mutex<Shared>) -> Vec<EventKind> {
             }
         }
         "result" => {
+            if is_replay(message) {
+                return events;
+            }
+            let usage = &message["usage"];
+            let turn_in = usage["input_tokens"].as_u64().unwrap_or(0)
+                + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            let turn_out = usage["output_tokens"].as_u64().unwrap_or(0);
             // A message steered in mid-turn can be run as a follow-on turn;
             // the work is only over when nothing is queued behind this result.
             if message["queued_turn_count"].as_u64().unwrap_or(0) > 0 {
+                let mut shared = shared.lock().unwrap();
+                shared.pending_input_tokens = shared.pending_input_tokens.saturating_add(turn_in);
+                shared.pending_output_tokens = shared.pending_output_tokens.saturating_add(turn_out);
                 return events;
             }
             let mut shared = shared.lock().unwrap();
@@ -1292,17 +1546,27 @@ fn translate(message: &Value, shared: &Mutex<Shared>) -> Vec<EventKind> {
                 let (kind, lasting) = classify(None, status_of(message), message, &text);
                 events.push(EventKind::Error { message: text, kind, lasting });
             }
-            let usage = &message["usage"];
+            let input_tokens = shared.pending_input_tokens.saturating_add(turn_in);
+            let output_tokens = shared.pending_output_tokens.saturating_add(turn_out);
+            shared.pending_input_tokens = 0;
+            shared.pending_output_tokens = 0;
+            let cost_usd = message["total_cost_usd"].as_f64().map(|total| {
+                let delta = if total >= shared.last_total_cost_usd {
+                    total - shared.last_total_cost_usd
+                } else {
+                    total
+                };
+                shared.last_total_cost_usd = total;
+                delta
+            });
             events.push(EventKind::TurnCompleted {
                 stop,
                 usage: Some(Usage {
-                    input_tokens: usage["input_tokens"].as_u64().unwrap_or(0)
-                        + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
-                        + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-                    output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+                    input_tokens,
+                    output_tokens,
                     context_used: shared.context_used,
                     context_window: shared.context_window,
-                    cost_usd: message["total_cost_usd"].as_f64(),
+                    cost_usd,
                 }),
             });
             shared.interrupted = false;
@@ -1501,6 +1765,26 @@ mod tests {
     }
 
     #[test]
+    fn thread_and_probe_settings_keep_conversations_ten_years() {
+        assert_eq!(CLAUDE_ENTRYPOINT, "octet");
+        assert_eq!(CLEANUP_PERIOD_DAYS, 3650);
+
+        let plain = thread_settings(None);
+        assert_eq!(plain, json!({ "cleanupPeriodDays": 3650 }));
+
+        let guard =
+            crate::Guard { program: "/opt/octet/octet".into(), switch: "/home/leo/.octet/guard-off".into() };
+        let guarded = thread_settings(Some(&guard));
+        assert_eq!(guarded["cleanupPeriodDays"], json!(3650));
+        assert_eq!(guarded["hooks"], guard_settings(&guard)["hooks"]);
+
+        let probe = ProbeDir::new().unwrap();
+        let probe_settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(probe.settings_path()).unwrap()).unwrap();
+        assert_eq!(probe_settings, json!({ "disableAllHooks": true, "cleanupPeriodDays": 3650 }));
+    }
+
+    #[test]
     fn octets_own_tools_browser_ones_too_are_allowed_without_asking_claude_code() {
         // The browser, server and secret tools are asked about by Octet
         // itself, so Claude Code must not ask a second time.
@@ -1562,6 +1846,30 @@ mod tests {
                 assert_eq!(args.iter().filter(|a| *a == "--add-dir").count(), 1);
             }
         }
+    }
+
+    #[test]
+    fn claude_walls_passes_extra_dirs_without_duplicates_or_cwd() {
+        let cwd = Path::new("/work/project");
+        let pictures = pictures_dir(Path::new("/home/me/.octet/threads/t1"));
+        let extra_a = PathBuf::from("/shared/docs");
+        let extra_b = PathBuf::from("/shared/specs");
+        let extras =
+            vec![extra_a.clone(), pictures.clone(), cwd.to_path_buf(), extra_a.clone(), extra_b.clone()];
+        let args: Vec<String> = walls_with_extras(PermissionMode::Ask, false, &pictures, cwd, &extras)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let add_dirs: Vec<&str> =
+            args.windows(2).filter(|pair| pair[0] == "--add-dir").map(|pair| pair[1].as_str()).collect();
+        assert_eq!(
+            add_dirs,
+            vec![
+                pictures.to_string_lossy().as_ref(),
+                extra_a.to_string_lossy().as_ref(),
+                extra_b.to_string_lossy().as_ref(),
+            ]
+        );
     }
 
     #[test]
@@ -2183,27 +2491,48 @@ mod tests {
 
     #[test]
     fn usage_probe_args_and_request_shape() {
+        let probe_dir = ProbeDir::new().unwrap();
+        let dir_path = probe_dir.path().to_path_buf();
         assert_eq!(
-            usage_probe_args(false),
+            serde_json::from_str::<Value>(&std::fs::read_to_string(probe_dir.settings_path()).unwrap())
+                .unwrap(),
+            json!({"disableAllHooks": true, "cleanupPeriodDays": 3650})
+        );
+        assert_eq!(std::fs::read_to_string(probe_dir.mcp_path()).unwrap(), r#"{"mcpServers":{}}"#);
+        let settings = probe_dir.settings_path();
+        let mcp = probe_dir.mcp_path();
+        let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+            args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(
+            to_strings(usage_probe_args(&settings, &mcp, false)),
             vec![
                 "--no-session-persistence",
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
                 "--settings",
-                r#"{"disableAllHooks":true}"#,
+                &settings.to_string_lossy(),
                 "--mcp-config",
-                r#"{"mcpServers":{}}"#,
+                &mcp.to_string_lossy(),
                 "--strict-mcp-config",
             ]
         );
         assert_eq!(
-            usage_probe_args(true),
+            to_strings(usage_probe_args(&settings, &mcp, true)),
             vec![
                 "--no-session-persistence",
+                "--setting-sources",
+                "",
+                "--disable-slash-commands",
                 "--settings",
-                r#"{"disableAllHooks":true}"#,
+                &settings.to_string_lossy(),
                 "--mcp-config",
-                r#"{"mcpServers":{}}"#,
+                &mcp.to_string_lossy(),
             ]
         );
+        drop(probe_dir);
+        assert!(!dir_path.exists(), "ProbeDir must clean up on drop");
         assert_eq!(usage_request(), json!({ "subtype": "get_usage", "skip_behaviors": true }));
         assert_eq!(
             usage_control_request("octet-usage"),
@@ -2213,21 +2542,181 @@ mod tests {
                 "request": { "subtype": "get_usage", "skip_behaviors": true },
             })
         );
-        // Signed-out Claude Code answers rate_limits_available: false and subscription_type: null.
+        // Signed-out Claude Code (older program without `account` in `initialize`)
+        // answers rate_limits_available: false and subscription_type: null.
         assert_eq!(
-            usage_reading(&json!({
-                "rate_limits_available": false,
-                "subscription_type": null,
-                "rate_limits": null,
-            })),
+            usage_reading(
+                &json!({}),
+                &json!({
+                    "rate_limits_available": false,
+                    "subscription_type": null,
+                    "rate_limits": null,
+                }),
+            ),
             Some(crate::usage_check::Reading::SignedOut)
         );
         // Without an explicit null subscription_type, unavailable limits stay inconclusive.
-        assert_eq!(usage_reading(&json!({ "rate_limits_available": false })), None);
+        assert_eq!(usage_reading(&json!({}), &json!({ "rate_limits_available": false })), None);
         assert_eq!(
-            usage_reading(&json!({ "rate_limits_available": false, "subscription_type": "max" })),
+            usage_reading(&json!({}), &json!({ "rate_limits_available": false, "subscription_type": "max" })),
             None
         );
+    }
+
+    #[test]
+    fn usage_reading_matches_claude_code_2_1_339_states() {
+        // Never signed in: initialize reports tokenSource "none".
+        let never_signed_in = json!({
+            "account": { "tokenSource": "none", "apiProvider": "firstParty" },
+        });
+        assert!(signed_out_at_start(&never_signed_in));
+
+        // Login ran out (expired and renewal refused): initialize also reports tokenSource "none".
+        let expired = json!({
+            "account": { "tokenSource": "none", "apiProvider": "firstParty" },
+        });
+        assert!(signed_out_at_start(&expired));
+
+        // Refused renewal on the same start: initialize still names the plan,
+        // get_usage reports subscription_type: null (the program just erased
+        // the sign-in) -> SignedOut at once.
+        let plan_init = json!({
+            "account": { "subscriptionType": "Claude Max", "apiProvider": "firstParty" },
+        });
+        assert!(!signed_out_at_start(&plan_init));
+        assert_eq!(
+            usage_reading(
+                &plan_init,
+                &json!({
+                    "subscription_type": null,
+                    "rate_limits_available": true,
+                    "rate_limits": null,
+                }),
+            ),
+            Some(crate::usage_check::Reading::SignedOut)
+        );
+
+        // No network (renewal could not be tried) or refused by the service
+        // before running out locally: plan still named, no limits -> None.
+        assert_eq!(
+            usage_reading(
+                &plan_init,
+                &json!({
+                    "subscription_type": "max",
+                    "rate_limits_available": true,
+                    "rate_limits": null,
+                }),
+            ),
+            None
+        );
+
+        // Healthy: windows for 5 hour and weekly.
+        let healthy_init = json!({
+            "account": {
+                "email": "user@example.com",
+                "organization": "Org",
+                "subscriptionType": "Claude Max",
+                "apiProvider": "firstParty",
+            },
+        });
+        assert!(!signed_out_at_start(&healthy_init));
+        match usage_reading(
+            &healthy_init,
+            &json!({
+                "subscription_type": "max",
+                "rate_limits_available": true,
+                "rate_limits": {
+                    "five_hour": { "utilization": 18.0, "resets_at": "2030-01-01T05:00:00Z" },
+                    "seven_day": { "utilization": 42.0, "resets_at": "2030-01-07T00:00:00Z" },
+                },
+            }),
+        ) {
+            Some(crate::usage_check::Reading::UsageWindows { windows }) => {
+                let names: Vec<(&str, Option<f64>)> =
+                    windows.iter().map(|w| (w.name.as_str(), w.used_percent)).collect();
+                assert!(names.contains(&("5 hour", Some(18.0))), "{names:?}");
+                assert!(names.contains(&("weekly", Some(42.0))), "{names:?}");
+            }
+            other => panic!("expected UsageWindows, got {other:?}"),
+        }
+
+        // Old program (no `account` in initialize) falls back to get_usage fields.
+        assert!(!signed_out_at_start(&json!({})));
+        assert_eq!(
+            usage_reading(
+                &json!({}),
+                &json!({
+                    "subscription_type": null,
+                    "rate_limits_available": false,
+                    "rate_limits": null,
+                }),
+            ),
+            Some(crate::usage_check::Reading::SignedOut)
+        );
+        // When account.tokenSource is present and not "none", the fallback does not apply.
+        let oauth_init = json!({
+            "account": { "tokenSource": "oauth", "apiProvider": "firstParty" },
+        });
+        assert!(!signed_out_at_start(&oauth_init));
+        assert_eq!(
+            usage_reading(
+                &oauth_init,
+                &json!({
+                    "subscription_type": null,
+                    "rate_limits_available": false,
+                    "rate_limits": null,
+                }),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_second_look_only_after_an_inconclusive_answer_of_a_signed_in_program() {
+        let plan_init = json!({
+            "account": { "subscriptionType": "Claude Max", "apiProvider": "firstParty" },
+        });
+        // Refused by the service before running out here: plan named, no
+        // limits, subscription_type still named -> worth a second look.
+        let inconclusive =
+            json!({ "subscription_type": "max", "rate_limits_available": true, "rate_limits": null });
+        assert!(worth_second_look(&plan_init, &inconclusive));
+        // Without subscription_type at all it is just as inconclusive.
+        assert!(worth_second_look(&plan_init, &json!({ "rate_limits_available": true })));
+        // Already signed out (subscription_type: null) -> no.
+        assert!(!worth_second_look(
+            &plan_init,
+            &json!({ "subscription_type": null, "rate_limits_available": true, "rate_limits": null }),
+        ));
+        // Windows were read -> no.
+        let windows = json!({
+            "subscription_type": "max",
+            "rate_limits_available": true,
+            "rate_limits": { "five_hour": { "utilization": 18.0, "resets_at": "2030-01-01T05:00:00Z" } },
+        });
+        assert!(!worth_second_look(&plan_init, &windows));
+        let healthy_init = json!({
+            "account": { "email": "user@example.com", "subscriptionType": "Claude Max", "apiProvider": "firstParty" },
+        });
+        assert!(!worth_second_look(&healthy_init, &windows));
+        // Signed out at start (never signed in, or ran out): no plan named -> no.
+        let none = json!({ "account": { "tokenSource": "none", "apiProvider": "firstParty" } });
+        assert!(!worth_second_look(&none, &inconclusive));
+        // Old program without `account`, and an `oauth` one without a plan -> no.
+        assert!(!worth_second_look(&json!({}), &inconclusive));
+        assert!(!worth_second_look(
+            &json!({}),
+            &json!({ "subscription_type": null, "rate_limits_available": false, "rate_limits": null }),
+        ));
+        let oauth_init = json!({ "account": { "tokenSource": "oauth", "apiProvider": "firstParty" } });
+        assert!(!worth_second_look(
+            &oauth_init,
+            &json!({ "subscription_type": null, "rate_limits_available": false, "rate_limits": null }),
+        ));
+        assert!(!worth_second_look(&oauth_init, &inconclusive));
+        // A blank plan name counts as none.
+        let blank = json!({ "account": { "subscriptionType": "  " } });
+        assert!(!worth_second_look(&blank, &inconclusive));
     }
 
     #[test]
@@ -2235,5 +2724,91 @@ mod tests {
         assert_eq!(system_prompt_args(Some("  Be brief. ")), vec!["--append-system-prompt", "Be brief."]);
         assert!(system_prompt_args(None).is_empty());
         assert!(system_prompt_args(Some("   ")).is_empty());
+    }
+
+    #[test]
+    fn claude_emits_incremental_cost_skips_replays_and_folds_steered_results() {
+        let shared = Mutex::new(Shared::default());
+
+        // (a) Replayed assistant and result frames on --resume are ignored.
+        let replay_assistant = json!({
+            "type": "assistant",
+            "isReplay": true,
+            "uuid": "old-u1",
+            "message": {
+                "content": [{ "type": "text", "text": "old reply" }],
+                "usage": { "input_tokens": 9999, "output_tokens": 999 }
+            }
+        });
+        assert!(translate(&replay_assistant, &shared).is_empty());
+        assert_eq!(shared.lock().unwrap().context_used, None);
+
+        let replay_result = json!({
+            "type": "result",
+            "isReplay": true,
+            "is_error": false,
+            "total_cost_usd": 0.50,
+            "usage": { "input_tokens": 9999, "output_tokens": 999 }
+        });
+        assert!(translate(&replay_result, &shared).is_empty());
+
+        // (b) Multi-turn cumulative total_cost_usd emits incremental cost deltas.
+        let turn1 = translate(
+            &json!({
+                "type": "result",
+                "is_error": false,
+                "total_cost_usd": 0.12,
+                "usage": { "input_tokens": 100, "output_tokens": 20 }
+            }),
+            &shared,
+        );
+        let Some(EventKind::TurnCompleted { usage: Some(u1), .. }) = turn1.into_iter().next() else {
+            panic!("expected TurnCompleted for turn 1");
+        };
+        assert!((u1.cost_usd.unwrap() - 0.12).abs() < 1e-9, "turn 1 cost: {:?}", u1.cost_usd);
+
+        let turn2 = translate(
+            &json!({
+                "type": "result",
+                "is_error": false,
+                "total_cost_usd": 0.30,
+                "usage": { "input_tokens": 200, "output_tokens": 30 }
+            }),
+            &shared,
+        );
+        let Some(EventKind::TurnCompleted { usage: Some(u2), .. }) = turn2.into_iter().next() else {
+            panic!("expected TurnCompleted for turn 2");
+        };
+        assert!((u2.cost_usd.unwrap() - 0.18).abs() < 1e-9, "turn 2 cost delta: {:?}", u2.cost_usd);
+
+        // (c) Steered intermediate result (queued_turn_count > 0) folds tokens into final result.
+        let steered_mid = translate(
+            &json!({
+                "type": "result",
+                "queued_turn_count": 1,
+                "is_error": false,
+                "total_cost_usd": 0.35,
+                "usage": { "input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 25 }
+            }),
+            &shared,
+        );
+        assert!(steered_mid.is_empty());
+
+        let steered_final = translate(
+            &json!({
+                "type": "result",
+                "queued_turn_count": 0,
+                "is_error": false,
+                "total_cost_usd": 0.42,
+                "usage": { "input_tokens": 200, "output_tokens": 40 }
+            }),
+            &shared,
+        );
+        let Some(EventKind::TurnCompleted { usage: Some(u3), .. }) = steered_final.into_iter().next() else {
+            panic!("expected TurnCompleted for steered final");
+        };
+        assert_eq!(u3.input_tokens, 350);
+        assert_eq!(u3.output_tokens, 65);
+        assert!((u3.cost_usd.unwrap() - 0.12).abs() < 1e-9, "steered cost delta: {:?}", u3.cost_usd);
     }
 }

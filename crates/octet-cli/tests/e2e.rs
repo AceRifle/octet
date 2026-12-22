@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use octet_core::event::{ApprovalDecision, ErrorKind, EventKind, StopReason};
-use octet_core::model::{PermissionMode, Target, ThreadStatus};
+use octet_core::model::{PermissionMode, Target, ThreadStatus, WaitReason};
 
 const PROVIDERS: [&str; 3] = ["claude", "codex", "antigravity"];
 /// The providers that can take a message mid-turn and ask for permission.
@@ -224,6 +224,9 @@ async fn limits_and_sign_in_problems_are_reported_as_such() {
         let events = h.ask(&thread, "[auth] anything").await;
         let kinds: Vec<ErrorKind> = errors(&events).into_iter().map(|(kind, _)| kind).collect();
         assert_eq!(kinds, [ErrorKind::Auth], "{provider}");
+        h.wait_for(&thread, |s| s.meta.waiting.as_ref().is_some_and(|w| w.reason == WaitReason::SignedOut))
+            .await;
+        h.client.cancel_wait(&thread).await.unwrap();
 
         // The thread is not broken by either: the next message works.
         assert_eq!(answer(&h.ask(&thread, "still there?").await), "You said: still there?");

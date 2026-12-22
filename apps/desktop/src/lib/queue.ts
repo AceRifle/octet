@@ -56,3 +56,24 @@ export interface QueueRefusal {
   id: number;
   text: string;
 }
+
+/**
+ * Quiet wait label for a queued message: `"Waiting since 14:05"` under a minute,
+ * `"Waiting since 14:05 · 3m"` after a minute, or `"Waiting since 14:05 · 1h 15m"` after an hour.
+ * Returns `null` when `queuedAt` is missing or invalid.
+ */
+export function queuedSinceWords(queuedAt: string | null | undefined, now = Date.now()): string | null {
+  if (!queuedAt) return null;
+  const ts = Date.parse(queuedAt);
+  if (Number.isNaN(ts)) return null;
+  const at = new Date(ts);
+  const hh = String(at.getHours()).padStart(2, "0");
+  const mm = String(at.getMinutes()).padStart(2, "0");
+  const elapsedMs = Math.max(0, now - ts);
+  const totalMins = Math.floor(elapsedMs / 60_000);
+  if (totalMins < 1) return `Waiting since ${hh}:${mm}`;
+  if (totalMins < 60) return `Waiting since ${hh}:${mm} · ${totalMins}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `Waiting since ${hh}:${mm} · ${hours}h ${mins}m` : `Waiting since ${hh}:${mm} · ${hours}h`;
+}

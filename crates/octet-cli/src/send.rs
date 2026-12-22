@@ -193,7 +193,14 @@ mod tests {
     use super::*;
 
     fn queued(id: u64, text: &str) -> QueuedMessage {
-        QueuedMessage { id, text: text.into(), prompt: None, attachments: Vec::new(), by_octet: false }
+        QueuedMessage {
+            id,
+            text: text.into(),
+            prompt: None,
+            attachments: Vec::new(),
+            by_octet: false,
+            queued_at: None,
+        }
     }
 
     #[test]

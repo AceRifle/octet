@@ -109,6 +109,7 @@ fn start_record(who: &str, args: &[String], profile_env: &str, settings: Option<
         "cwd": std::env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned()),
         "stdin": question,
         "in_args": held_by_args(args, question),
+        "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
     }));
 }
 

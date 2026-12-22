@@ -20,6 +20,7 @@ import type {
   LocalServer,
 } from "./types";
 import { lookOnly } from "./machines";
+import { matchesAnyShortcut, matchesShortcut } from "./shortcuts";
 
 // ───────────────────────── sizes ─────────────────────────
 
@@ -239,10 +240,9 @@ export interface KeyLike {
   altGraph?: boolean;
 }
 
-/** The shortcut that shows and hides the browser pane: Ctrl+' (the key beside Enter on a US keyboard). */
+/** The shortcut that shows and hides the browser pane (customizable in Settings). */
 export function isBrowserShortcut(event: KeyLike): boolean {
-  const plain = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.altGraph !== true;
-  return plain && (event.key === "'" || event.code === "Quote");
+  return matchesShortcut(event, "toggle_browser");
 }
 
 /** The key that takes the keyboard from the page to the address bar, as in a browser: F6. */
@@ -251,19 +251,13 @@ export function isLeaveKey(event: KeyLike): boolean {
 }
 
 /**
- * Octet's own shortcuts, which never go to the page: Ctrl+' (this pane),
- * Ctrl+` (the terminals), Ctrl+N, Ctrl+K, Ctrl+, and Ctrl+M (a new thread,
- * the command palette, Settings, dictation), and F6 (to the address bar).
+ * Octet's own shortcuts, which never go to the page: respects customized and
+ * unassigned shortcuts from the registry, plus F6 (to the address bar).
  */
 export function isOctetShortcut(event: KeyLike): boolean {
-  if (isBrowserShortcut(event) || isLeaveKey(event)) return true;
+  if (isLeaveKey(event)) return true;
   if (event.altGraph === true) return false;
-  const command = (event.ctrlKey || event.metaKey) && !event.altKey;
-  if (!command) return false;
-  const key = event.key.toLowerCase();
-  if (key === "`" && !event.shiftKey) return true;
-  if ((key === "n" || key === "k" || key === "m") && !event.shiftKey) return true;
-  return key === ",";
+  return matchesAnyShortcut(event);
 }
 
 /**

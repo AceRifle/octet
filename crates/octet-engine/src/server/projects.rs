@@ -285,4 +285,233 @@ impl Engine {
         );
         Ok(None)
     }
+
+    /// Move an idle thread (without its own git worktree copy) to another
+    /// existing project folder (`Request::ThreadMoveProject`).
+    pub(super) fn thread_move_project(&mut self, thread: &str, project_dir: PathBuf) -> Result<Response> {
+        if self.deleting(thread) {
+            bail!(super::delete::BEING_DELETED);
+        }
+        let new_dir = super::existing_dir(&project_dir)?;
+        let new_key = super::project_pages::key(&new_dir);
+        if self.project_is_own(&new_key) {
+            bail!("That folder is one of Octet's own, not a project.");
+        }
+        self.refuse_while_removing(&new_dir)?;
+
+        let meta = self.thread(thread)?.meta.clone();
+        if meta.archived {
+            bail!("This thread is archived. Unarchive it before moving it to another project.");
+        }
+        if !self.at_rest(&meta) {
+            bail!("Wait for this thread to finish before moving it to another project.");
+        }
+        if meta.parent.is_some() {
+            bail!("A sub-agent thread cannot be moved to another project.");
+        }
+        if meta.side_of.is_some() {
+            bail!("A side question thread cannot be moved to another project.");
+        }
+        if meta.workspace.is_some() {
+            bail!(
+                "This thread has its own git copy of its project. Merge or remove its changes first, or start a new thread in the other project."
+            );
+        }
+        if !meta.no_project && super::project_pages::key(&meta.project_dir) == new_key {
+            return Ok(Response::Thread(self.thread(thread)?.clone()));
+        }
+
+        // Stop any idle runner so the next turn starts cleanly in the new folder.
+        self.stop_idle_runner(thread);
+
+        if let Some(snapshot) = self.threads.get_mut(thread) {
+            snapshot.meta.project_dir = new_dir;
+            snapshot.meta.no_project = false;
+            snapshot.meta.backend_sessions.clear();
+            snapshot.meta.updated_at = Utc::now();
+        }
+        self.saved(thread);
+        self.refresh_projects_list();
+        Ok(Response::Thread(self.thread(thread)?.clone()))
+    }
+
+    /// Re-point a project whose folder moved on disk from `from` to `to`
+    /// (`Request::ProjectRelocate`).
+    pub(super) fn project_relocate(
+        &mut self,
+        reply: Reply,
+        from: PathBuf,
+        to: PathBuf,
+    ) -> Result<Option<Response>> {
+        if !from.is_absolute() {
+            bail!("{} is not the whole path of a folder.", from.display());
+        }
+        let new_dir = super::existing_dir(&to)?;
+        let from_key = super::project_pages::key(&from);
+        let to_key = super::project_pages::key(&new_dir);
+        if from_key == to_key {
+            bail!("Choose a different folder to point this project to.");
+        }
+        if self.project_is_own(&to_key) {
+            bail!("That folder is one of Octet's own, not a project.");
+        }
+        self.refuse_while_removing(&from)?;
+        self.refuse_while_removing(&new_dir)?;
+        self.refuse_while_merging(&from)?;
+        self.refuse_while_merging(&new_dir)?;
+
+        let matching_ids: Vec<String> = self
+            .threads
+            .values()
+            .filter(|t| !t.meta.no_project && super::project_pages::key(&t.meta.project_dir) == from_key)
+            .map(|t| t.meta.id.clone())
+            .collect();
+
+        for id in &matching_ids {
+            if self.deleting(id) {
+                bail!(super::delete::BEING_DELETED);
+            }
+            let meta = &self.threads[id].meta;
+            if !self.at_rest(meta) {
+                bail!("Wait for all threads in this project to finish before pointing it to a moved folder.");
+            }
+        }
+
+        let has_settings_refs =
+            self.settings.trusted_mcp_projects.iter().any(|p| super::project_pages::key(p) == from_key)
+                || self.settings.trusted_setup.keys().any(|p| super::project_pages::key(p) == from_key)
+                || self.settings.project_extra_dirs.keys().any(|p| super::project_pages::key(p) == from_key);
+        let has_other_refs = has_settings_refs
+            || self.has_project_record(&from_key)
+            || self.has_servers_for_project(&from_key)
+            || self.has_automations_for_project(&from_key);
+
+        if matching_ids.is_empty() && !has_other_refs {
+            bail!("No project was found at that folder.");
+        }
+
+        let mut worktrees: Vec<PathBuf> = Vec::new();
+        for id in &matching_ids {
+            if let Some(wt) = self.threads.get(id).and_then(|t| t.meta.workspace.as_ref()) {
+                worktrees.push(wt.path.clone());
+            }
+            self.stop_idle_runner(id);
+            if let Some(snapshot) = self.threads.get_mut(id) {
+                snapshot.meta.project_dir = new_dir.clone();
+                if let Some(ws) = snapshot.meta.workspace.as_mut() {
+                    if super::project_pages::key(&ws.repo) == from_key {
+                        ws.repo = new_dir.clone();
+                    }
+                }
+                snapshot.meta.updated_at = Utc::now();
+            }
+            self.saved(id);
+        }
+
+        // Migrate per-project settings keys from `from` -> `new_dir`.
+        let mut settings_changed = false;
+        if self.settings.trusted_mcp_projects.iter().any(|p| super::project_pages::key(p) == from_key) {
+            self.settings.trusted_mcp_projects.retain(|p| super::project_pages::key(p) != from_key);
+            self.settings.trusted_mcp_projects.insert(new_dir.clone());
+            settings_changed = true;
+        }
+
+        let setup_keys: Vec<PathBuf> = self
+            .settings
+            .trusted_setup
+            .keys()
+            .filter(|p| super::project_pages::key(p) == from_key)
+            .cloned()
+            .collect();
+        if !setup_keys.is_empty() {
+            let mut moved_setup = None;
+            for k in setup_keys {
+                if let Some(cmd) = self.settings.trusted_setup.remove(&k) {
+                    moved_setup = Some(cmd);
+                }
+            }
+            if let Some(cmd) = moved_setup {
+                let to_already =
+                    self.settings.trusted_setup.keys().any(|p| super::project_pages::key(p) == to_key);
+                if !to_already {
+                    self.settings.trusted_setup.insert(new_dir.clone(), cmd);
+                }
+            }
+            settings_changed = true;
+        }
+
+        let extra_keys: Vec<PathBuf> = self
+            .settings
+            .project_extra_dirs
+            .keys()
+            .filter(|p| super::project_pages::key(p) == from_key)
+            .cloned()
+            .collect();
+        if !extra_keys.is_empty() {
+            let mut moved_dirs = Vec::new();
+            for k in extra_keys {
+                if let Some(dirs) = self.settings.project_extra_dirs.remove(&k) {
+                    moved_dirs.extend(dirs);
+                }
+            }
+            if !moved_dirs.is_empty() {
+                let existing_to_key = self
+                    .settings
+                    .project_extra_dirs
+                    .keys()
+                    .find(|p| super::project_pages::key(p) == to_key)
+                    .cloned();
+                let target = match existing_to_key {
+                    Some(existing) => self.settings.project_extra_dirs.entry(existing).or_default(),
+                    None => self.settings.project_extra_dirs.entry(new_dir.clone()).or_default(),
+                };
+                for d in moved_dirs {
+                    let d_key = super::project_pages::key(&d);
+                    if d_key != to_key && !target.iter().any(|e| super::project_pages::key(e) == d_key) {
+                        target.push(d);
+                    }
+                }
+            }
+            settings_changed = true;
+        }
+
+        if settings_changed {
+            if let Err(err) = self.store.set_setting("settings", &self.settings) {
+                eprintln!("[{}] could not save relocated settings: {err:#}", Utc::now());
+            }
+            self.broadcast(&Notification::Settings(self.settings.clone()));
+        }
+
+        // Migrate project record, servers, and automations.
+        self.project_record_relocated(&from_key, &new_dir);
+        self.servers_project_relocated(&from, &from_key, &new_dir);
+        self.automations_project_relocated(&from_key, &new_dir);
+        self.refresh_projects_list();
+
+        let moved = matching_ids.len();
+        if worktrees.is_empty() {
+            return Ok(Some(Response::ProjectRelocated { moved }));
+        }
+
+        // Best-effort git worktree repair off the loop before answering.
+        let repo = new_dir;
+        self.later(
+            reply,
+            move || {
+                for wt in worktrees {
+                    if let Err(err) = git::repair_worktree(&repo, &wt) {
+                        eprintln!(
+                            "[{}] could not repair git worktree {} for {}: {err:#}",
+                            Utc::now(),
+                            wt.display(),
+                            repo.display()
+                        );
+                    }
+                }
+                Ok(moved)
+            },
+            |_, result| result.map(|moved| Response::ProjectRelocated { moved }),
+        );
+        Ok(None)
+    }
 }

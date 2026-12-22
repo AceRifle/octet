@@ -7,6 +7,7 @@
 import { useSyncExternalStore } from "react";
 
 import { isUnknownCommand } from "./accounts";
+import { clearSendId, sendIdFor } from "./sendid";
 import { carriedOf, type Carried } from "./adopt";
 import {
   addPending,
@@ -34,6 +35,13 @@ import { exportFileName } from "./library";
 import { dataOf, pageCopiesPictures, pngBlob, pngOf, saveName } from "./pictures";
 import { fileNameOf, shotName, SHOT_FAILED, SHOT_SAVED, type PageFound } from "./browsermore";
 import { copyText } from "./clipboard";
+import {
+  addExtraDirList,
+  EXTRA_DIRS_CAPABILITY,
+  projectExtraDirsFor,
+  removeExtraDirList,
+} from "./extradirs";
+import { PROJECT_RELOCATE, relocateQuestion } from "./projectrelocate";
 import {
   ALL,
   HERE,
@@ -66,7 +74,7 @@ import {
   type MachineState,
   type RememberedDraft,
 } from "./machines";
-import { answersItself, signedInNow, signInLineLost, signInNeedsNewer } from "./elsewhere";
+import { answersItself, signedInAgain, signedInNow, signInLineLost, signInNeedsNewer } from "./elsewhere";
 import { ALLOW_FIRST, ANDROID_ASKS, atTheComputer, NONE_ON, onPhone, PHONE_TRYING, phoneLayer, phoneUpdateReady } from "./phone";
 import type { OnScreen, Step } from "./back";
 import { isNarrow } from "./narrow";
@@ -113,6 +121,7 @@ import { deleteQuestion, KIND_WORD, listChoicesDropped, restoreQuestion, type Sa
 import { Questions, type Answer, type Asked, type Question } from "./confirm";
 import { opensAsking, USAGE_CHECK } from "./usagecard";
 import { OPENED_KEY, openedNow } from "./palette";
+import { pruneVisits, recordVisit } from "./recentthreads";
 import { pastedFileName } from "./paste";
 import { draftFolder, NO_PROJECT_CAPABILITY, NO_PROJECT_KEY, type DraftFolder } from "./noproject";
 import {
@@ -126,11 +135,13 @@ import {
   TOKEN_NEEDS_NEWER,
 } from "./github";
 import {
+  FILES_KEPT,
   folderKey,
   githubFieldsOf,
   joinProjects,
   nameIn,
   pinKey,
+  PROJECT_FILES,
   PROJECT_PAGES,
   projectIn,
   projectName,
@@ -173,7 +184,8 @@ import {
   type SecretAddInput,
   type SecretsChoice,
 } from "./secrets";
-import { addToUnsent } from "./unsent";
+import { addToUnsent, applyRemoteDraft, deleteUnsent, moveUnsent } from "./unsent";
+import { finishSoundEnabled, playFinishSound } from "./sound";
 import { ENTER_STEERS_KEY, QUEUE_HELD, type QueueRefusal } from "./queue";
 import { STEP_CHANGES } from "./steps";
 import type { GitAction } from "./gitactions";
@@ -235,6 +247,7 @@ import type {
   Proposal,
   ProviderCatalog,
   ProviderVersion,
+  PullRequestDetails,
   Request,
   Response,
   SearchHit,
@@ -279,6 +292,7 @@ import {
 
 export type SettingsTab =
   | "general"
+  | "shortcuts"
   | "voice"
   | "accounts"
   | "usage"
@@ -379,6 +393,8 @@ export interface State {
   view: View;
   /** In the Projects view: the project whose page is open (`machine`: its computer, `null` this one); `null` for the list. */
   projectPage: ProjectPage | null;
+  /** The thread currently open in the "Move to project…" modal, if any. */
+  movingThread: string | null;
   /**
    * The projects each computer's engine keeps (capability `project_pages`),
    * as it last listed them, by computer (`""`: this one; on a phone the
@@ -431,6 +447,12 @@ export interface State {
   usageChecks: readonly string[];
   /** What the thread on screen changed is open (beside it, or in the phone layout over it). */
   reviewing: boolean;
+  /** Whether the read-only side question drawer is open beside the active thread. */
+  sideQuestionOpen: boolean;
+  /** Active side-question thread id per parent thread id. */
+  sideThreadByParent: Record<string, string>;
+  /** Unsent side-question draft text per parent thread id. */
+  sideDraftByParent: Record<string, string>;
   /**
    * An action of the Changes pane asked for from elsewhere (the details
    * card's menu): the pane opens at it. `n` tells two asks for the same apart.
@@ -464,6 +486,10 @@ export interface State {
   commands: Readonly<Record<string, readonly CommandInfo[]>>;
   /** A message the conversation on screen should scroll to and point out (a search result was opened). */
   focus: { thread: string; seq: number } | null;
+  /** Recently visited thread IDs (newest first) for Ctrl+Tab switching. */
+  recentThreads: readonly string[];
+  /** Incremented when the "Jump back to my last message" shortcut fires. */
+  jumpUserMessageTick: number;
   /**
    * The files waiting to go with the next message, per thread (see
    * `NEW_THREAD` for a thread that does not exist yet). Kept until sent.
@@ -685,6 +711,7 @@ let state: State = {
   selected: null,
   view: "chat",
   projectPage: null,
+  movingThread: null,
   projectLists: {},
   archivedThreads: {},
   removingProjects: {},
@@ -702,6 +729,9 @@ let state: State = {
   libraryRev: 0,
   usageChecks: [],
   reviewing: false,
+  sideQuestionOpen: false,
+  sideThreadByParent: {},
+  sideDraftByParent: {},
   reviewAt: null,
   catchingUp: {},
   automations: null,
@@ -724,6 +754,8 @@ let state: State = {
   diffLayout: remembered("octet.diffLayout") === "split" ? "split" : "inline",
   commands: {},
   focus: null,
+  recentThreads: [],
+  jumpUserMessageTick: 0,
   attached: {},
   terminals: {},
   terminalsShown: {},
@@ -1020,9 +1052,9 @@ let nextToast = 1;
  * Left out, the request finds its own way: to the computer its thread (or
  * its terminal's thread) lives on, else to this one (`machineFor`).
  */
-async function ask(req: Request, machine?: string | null): Promise<Response> {
+async function ask(req: Request, machine?: string | null, requestId?: string | null): Promise<Response> {
   api ??= await backend();
-  return api.request(req, machineFor(req, state, machine));
+  return api.request(req, machineFor(req, state, machine), requestId);
 }
 
 function has<K extends string>(response: Response, key: K): response is Extract<Response, Record<K, unknown>> {
@@ -1187,7 +1219,13 @@ function refresh(): Promise<void> {
       }
       // (The other computers' threads stay as they are: only this one was asked.)
       // (Not one being deleted right now: it is out of the list until its engine says how that went.)
-      if (has(threads, "threads")) patch.threads = withLocalThreads(state.threads, state.home, threads.threads.filter((one) => !deleting.has(one.meta.id)));
+      if (has(threads, "threads")) {
+        const visible = threads.threads.filter((one) => !deleting.has(one.meta.id));
+        patch.threads = withLocalThreads(state.threads, state.home, visible);
+        for (const one of visible) {
+          if (one.draft !== undefined && one.draft !== null) applyRemoteDraft(one.meta.id, one.draft);
+        }
+      }
       if (has(accounts, "accounts")) patch.accounts = accounts.accounts;
       if (has(catalog, "catalog")) patch.catalog = catalog.catalog;
       if (has(profiles, "profiles")) patch.profiles = profiles.profiles;
@@ -1325,6 +1363,9 @@ async function follow(thread: string): Promise<void> {
   if (snapshot.meta.unread === true && state.selected === thread && state.view === "chat") {
     snapshot = { ...snapshot, meta: { ...snapshot.meta, unread: false } };
   }
+  if (snapshot.draft !== undefined && snapshot.draft !== null) {
+    applyRemoteDraft(thread, snapshot.draft);
+  }
   set({
     threads: { ...state.threads, [thread]: snapshot },
     transcripts: {
@@ -1404,6 +1445,15 @@ function takeIn(): void {
       const list = events.get(note.event.thread) ?? [];
       list.push(note.event.event);
       events.set(note.event.thread, list);
+    } else if ("thread_draft" in note) {
+      const id = note.thread_draft.thread;
+      if ((home[id] ?? null) !== machine) continue;
+      const incoming = note.thread_draft.draft ?? null;
+      const existing = threads[id];
+      if (existing !== undefined) {
+        threads = { ...threads, [id]: { ...existing, draft: incoming } };
+      }
+      applyRemoteDraft(id, incoming ?? { text: "", updated_at: new Date().toISOString() });
     } else if ("thread_deleted" in note) {
       // Deleted here, from another window or from another device: of a thread that is that computer's.
       const id = note.thread_deleted.thread;
@@ -1415,6 +1465,9 @@ function takeIn(): void {
     } else if ("projects" in note) {
       // A computer's projects changed (a name, a pin, one removed): its whole list, as it is now.
       projectLists = { ...projectLists, [machine ?? ""]: Array.isArray(note.projects) ? note.projects : [] };
+    } else if ("project_files_kept" in note) {
+      // A project's threads went but its folder could not be deleted whole: the engine's sentence says why (its list follows).
+      toast("error", note.project_files_kept.error, { title: FILES_KEPT });
     } else if ("project_work" in note) {
       // A project's work changed (a merge, a commit, the end of a turn): as it is now.
       const key = pinKey(machine, note.project_work.dir);
@@ -1477,12 +1530,10 @@ function takeIn(): void {
       threads = { ...threads, [id]: now };
       if (machine !== null && home[id] !== machine) home = { ...home, [id]: machine };
       if (before === undefined && inNewFolder(projectLists[machine ?? ""], now)) projectsStale.add(machine ?? "");
-      const wasBusy = before !== undefined && before.meta.status !== "idle" && before.meta.status !== "error";
-      const finished = wasBusy && (now.meta.status === "idle" || now.meta.status === "error");
-      const asks = now.meta.status === "waiting_approval" && before?.meta.status !== "waiting_approval";
       const looking = state.selected === id && state.view === "chat" && !document.hidden;
       // A sub-agent reports to the thread that started it, not to the sidebar's "to look at" count.
-      if ((finished || asks) && !looking && now.meta.parent === null) unread = { ...unread, [id]: true };
+      if (shouldMarkUnreadOnThreadUpdate(before, now, looking)) unread = { ...unread, [id]: true };
+      if (shouldPlayFinishSound(before, now) && finishSoundEnabled()) playFinishSound();
     } else if (machine !== null && ("accounts" in note || "catalog" in note || "profiles" in note)) {
       // What belongs to another computer's engine is kept with that computer.
       const known = machines[machine]!;
@@ -1664,6 +1715,15 @@ export function selectThread(thread: string | null, open = true): void {
     patch.opened = openedNow(state.opened, thread);
     remember(OPENED_KEY, patch.opened as string[]);
   }
+  if (thread !== null) {
+    const activeIds = new Set(
+      Object.values(state.threads)
+        .filter((entry) => !entry.meta.archived && (entry.meta.parent ?? null) === null && (entry.meta.side_of ?? null) === null)
+        .map((entry) => entry.meta.id),
+    );
+    activeIds.add(thread);
+    patch.recentThreads = pruneVisits(recordVisit(state.recentThreads, thread), activeIds);
+  }
   set(patch);
   remember("octet.thread", thread ?? "");
   if (thread !== null) recentTranscripts = touchRecent(recentTranscripts, thread);
@@ -1676,7 +1736,7 @@ export function selectThread(thread: string | null, open = true): void {
 /** Whether a thread has something in it nobody has looked at yet. */
 export function isUnread(from: State, thread: string): boolean {
   const snapshot = from.threads[thread];
-  if (snapshot !== undefined && snapshot.meta.parent !== null) return false;
+  if (snapshot !== undefined && (snapshot.meta.parent !== null || (snapshot.meta.side_of ?? null) !== null)) return false;
   return from.unread[thread] === true || snapshot?.meta.unread === true;
 }
 
@@ -1687,7 +1747,7 @@ export function isUnread(from: State, thread: string): boolean {
  */
 export async function markNotLookedAt(thread: string): Promise<void> {
   const snapshot = state.threads[thread];
-  if (snapshot === undefined || snapshot.meta.parent !== null) return;
+  if (snapshot === undefined || snapshot.meta.parent !== null || (snapshot.meta.side_of ?? null) !== null) return;
   set({ unread: { ...state.unread, [thread]: true } });
   try {
     await ask({ mark_read: { thread, unread: true } });
@@ -1740,8 +1800,10 @@ export function backToList(): void {
 
 /** Open or close what the thread on screen changed. */
 export function setReviewing(open: boolean): void {
-  // One side pane at a time: the changes take the place of the browser.
-  if (state.reviewing !== open || (open && state.browsing)) set({ reviewing: open, ...(open ? { browsing: false } : {}) });
+  // One side pane at a time: the changes take the place of the browser / side question.
+  if (state.reviewing !== open || (open && (state.browsing || state.sideQuestionOpen))) {
+    set({ reviewing: open, ...(open ? { browsing: false, sideQuestionOpen: false } : {}) });
+  }
 }
 
 /**
@@ -1753,6 +1815,7 @@ export function openChangesAt(thread: string, action: GitAction): void {
   const patch: Partial<State> = {
     reviewing: true,
     browsing: false,
+    sideQuestionOpen: false,
     reviewAt: { thread, action, n: (state.reviewAt?.n ?? 0) + 1 },
   };
   if (isNarrow() && state.terminalsShown[thread] === true) {
@@ -1777,13 +1840,127 @@ export function showBrowser(open: boolean): void {
     if (state.browsing) set({ browsing: false });
     return;
   }
-  const patch: Partial<State> = { browsing: true, reviewing: false };
+  const patch: Partial<State> = { browsing: true, reviewing: false, sideQuestionOpen: false };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
     const { [thread]: _shown, ...others } = state.terminalsShown;
     patch.terminalsShown = others;
   }
   set(patch);
+}
+
+/** Whether a read-only side question can be opened beside `thread`. */
+export function canSideQuestion(from: State, thread: ThreadSnapshot | string | null | undefined): boolean {
+  if (thread === null || thread === undefined) return false;
+  const snapshot = typeof thread === "string" ? from.threads[thread] : thread;
+  if (snapshot === undefined) return false;
+  if (snapshot.meta.archived || (snapshot.meta.side_of ?? null) !== null) return false;
+  return can(from, "side_question", from.home[snapshot.meta.id] ?? null);
+}
+
+/** Open or close the read-only side question drawer beside the active thread. */
+export function showSideQuestion(open: boolean): void {
+  if (!open) {
+    if (state.sideQuestionOpen) set({ sideQuestionOpen: false });
+    return;
+  }
+  const patch: Partial<State> = { sideQuestionOpen: true, browsing: false, reviewing: false };
+  const thread = state.selected;
+  if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
+    const { [thread]: _shown, ...others } = state.terminalsShown;
+    patch.terminalsShown = others;
+  }
+  set(patch);
+}
+
+/** Update the unsent draft text in the side question composer for `parentThread`. */
+export function setSideDraft(parentThread: string, text: string): void {
+  if (state.sideDraftByParent[parentThread] === text) return;
+  set({ sideDraftByParent: { ...state.sideDraftByParent, [parentThread]: text } });
+}
+
+/** Open the side question drawer pre-filled with a formatted quote from the transcript. */
+export function openSideQuestionWithQuote(parentThread: string, formattedQuote: string): void {
+  if (formattedQuote !== "") {
+    const current = state.sideDraftByParent[parentThread] ?? "";
+    const next = current.trim() === "" ? formattedQuote : `${current.trimEnd()}\n\n${formattedQuote}`;
+    set({ sideDraftByParent: { ...state.sideDraftByParent, [parentThread]: next } });
+  }
+  showSideQuestion(true);
+}
+
+/** Clear the active side-question thread for `parentThread` so the next question snapshots fresh history. */
+export function resetSideQuestion(parentThread: string): void {
+  if (!(parentThread in state.sideThreadByParent)) return;
+  const { [parentThread]: _removed, ...rest } = state.sideThreadByParent;
+  set({ sideThreadByParent: rest });
+}
+
+/** Create a read-only side question thread beside `parentThread`, subscribe to it, and record it as active. */
+export async function createSideThread(
+  parentThread: string,
+  options?: { target?: Target | null; account?: string | null; profile?: string | null },
+): Promise<ThreadSnapshot | null> {
+  try {
+    const machine = state.home[parentThread] ?? null;
+    const response = await ask({
+      thread_side_create: {
+        thread: parentThread,
+        target: options?.target ?? null,
+        account: options?.account ?? null,
+        profile: options?.profile ?? null,
+      },
+    });
+    if (!has(response, "thread")) throw new Error("The engine did not start the side question.");
+    const side = response.thread;
+    set({
+      threads: { ...state.threads, [side.meta.id]: side },
+      home: machine === null ? state.home : { ...state.home, [side.meta.id]: machine },
+      sideThreadByParent: { ...state.sideThreadByParent, [parentThread]: side.meta.id },
+    });
+    if (!following.has(side.meta.id)) await follow(side.meta.id);
+    return side;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
+/** Change the model/provider of a specific thread (used by SideQuestionPane so it never touches the main thread). */
+export async function setThreadModel(thread: string, target: Target): Promise<boolean> {
+  try {
+    await ask({ set_target: { thread, target } });
+    return true;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return false;
+  }
+}
+
+/** Ensure a side question thread exists for `parentThread`, open the drawer, and send `text` there. */
+export async function sendSideQuestion(
+  parentThread: string,
+  text: string,
+  options?: { target?: Target | null; account?: string | null; profile?: string | null },
+): Promise<boolean> {
+  const trimmed = text.trim();
+  showSideQuestion(true);
+  if (trimmed === "") return true;
+  let sideId = state.sideThreadByParent[parentThread];
+  if (sideId === undefined || !(sideId in state.threads)) {
+    const created = await createSideThread(parentThread, options);
+    if (created === null) return false;
+    sideId = created.meta.id;
+  } else if (!following.has(sideId)) {
+    await follow(sideId);
+  }
+  try {
+    await ask({ send: { thread: sideId, text: trimmed, attachments: [] } });
+    return true;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return false;
+  }
 }
 
 /** What the page has open, for `back.ts`. */
@@ -2004,6 +2181,7 @@ export async function send(text: string, attachments: readonly Pending[] = []): 
       if (!has(response, "thread")) throw new Error("The engine did not create the thread.");
       const created = response.thread;
       thread = created.meta.id;
+      moveUnsent(NEW_THREAD, thread);
       set({
         threads: { ...state.threads, [thread]: created },
         // Known before anything is asked about it: that is how requests find their way.
@@ -2022,6 +2200,7 @@ export async function send(text: string, attachments: readonly Pending[] = []): 
       await follow(thread);
     }
     await sendWaitingForCopy(thread, text, attachments);
+    deleteUnsent(thread);
     return true;
   } catch (err) {
     toast("error", attachments.length > 0 && isTooOld(err) ? ATTACH_NEEDS_NEWER : messageOf(err));
@@ -2104,17 +2283,20 @@ function carried(attachments: readonly Pending[]): { attachments?: string[] } {
  */
 async function sendWaitingForCopy(thread: string, text: string, attachments: readonly Pending[]): Promise<void> {
   const request: Request = { send: { thread, text, ...carried(attachments) } };
+  const requestId = sendIdFor(thread, "send", text, attachments.map(carriedPath));
   const meta = state.threads[thread]?.meta;
   const first = (state.transcripts[thread] ?? EMPTY).items.length === 0;
   const mayCopy = meta !== undefined && (meta.isolation ?? "auto") !== "folder" && !meta.workspace && first;
   if (!mayCopy) {
-    await ask(request);
+    await ask(request, undefined, requestId);
+    clearSendId(thread, "send");
     return;
   }
   // Only when it takes noticeably long: most first messages need no copy.
   const timer = setTimeout(() => set({ preparing: { ...state.preparing, [thread]: true } }), 400);
   try {
-    await ask(request);
+    await ask(request, undefined, requestId);
+    clearSendId(thread, "send");
   } finally {
     clearTimeout(timer);
     if (thread in state.preparing) {
@@ -2133,14 +2315,21 @@ export async function steer(
   try {
     if (!mayTalkTo(state.home[thread] ?? null)) return false;
     if (!(await canGoWith(attachments, state.home[thread] ?? null))) return false;
-    await ask({
-      steer: {
-        thread,
-        text: "text" in what ? what.text : null,
-        queue_id: "queueId" in what ? what.queueId : null,
-        ...carried(attachments),
+    const requestId =
+      "text" in what ? sendIdFor(thread, "steer", what.text, attachments.map(carriedPath)) : undefined;
+    await ask(
+      {
+        steer: {
+          thread,
+          text: "text" in what ? what.text : null,
+          queue_id: "queueId" in what ? what.queueId : null,
+          ...carried(attachments),
+        },
       },
-    });
+      undefined,
+      requestId,
+    );
+    if ("text" in what) clearSendId(thread, "steer");
     return true;
   } catch (err) {
     toast("error", attachments.length > 0 && isTooOld(err) ? ATTACH_NEEDS_NEWER : messageOf(err));
@@ -2159,6 +2348,7 @@ export function attachKey(): string {
 }
 
 function setAttached(key: string, list: readonly Pending[]): void {
+  clearSendId(key);
   const { [key]: _before, ...rest } = state.attached;
   set({ attached: list.length === 0 ? rest : { ...rest, [key]: list } });
 }
@@ -2439,9 +2629,67 @@ export function interrupt(thread: string): void {
   run(ask({ interrupt: { thread } }));
 }
 
+export const FORCE_STOP_CAPABILITY = "force_stop";
+
+/** Whether the engine of `thread`'s computer supports `thread_force_stop`. */
+export function canForceStop(from: State, thread: string): boolean {
+  return canIn(from, thread, FORCE_STOP_CAPABILITY);
+}
+
+/** Immediately force-stop a hung or silent turn without waiting for graceful shutdown. */
+export function forceStopThread(thread: string): void {
+  run(ask({ thread_force_stop: { thread } }));
+}
+
 /** Whether the engine of a thread's computer can do this (`can`, for that thread). */
 export function canIn(from: State, thread: string, capability: string): boolean {
   return can(from, capability, from.home[thread] ?? null);
+}
+
+// ───────────────────────── synced unsent drafts (`draft_sync`) ─────────────────────────
+
+export const DRAFT_SYNC = "draft_sync";
+const DRAFT_SYNC_DEBOUNCE_MS = 500;
+const draftSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Whether this device may sync unsent drafts for `thread` to its engine. */
+export function canSyncDraft(from: State, thread: string): boolean {
+  if (thread === NEW_THREAD || !(thread in from.threads)) return false;
+  if (!canIn(from, thread, DRAFT_SYNC)) return false;
+  const machine = from.home[thread] ?? null;
+  if (machine === null) return true;
+  const there = from.machines[machine];
+  if (there === undefined || !lineUp(there) || readsCopy(there)) return false;
+  if (from.connect?.rights === "look") return false;
+  return true;
+}
+
+/** Cancel any pending debounced draft sync for `thread` (e.g. right before/on send). */
+export function cancelDraftSync(thread: string): void {
+  const timer = draftSyncTimers.get(thread);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    draftSyncTimers.delete(thread);
+  }
+}
+
+/**
+ * Debounced push of a thread's unsent draft to its engine (~500 ms).
+ * Failures are swallowed silently so transient disconnects never interrupt typing.
+ */
+export function syncThreadDraft(thread: string, text: string, updatedAt = Date.now()): void {
+  if (!canSyncDraft(state, thread)) return;
+  cancelDraftSync(thread);
+  const timer = setTimeout(() => {
+    draftSyncTimers.delete(thread);
+    if (!canSyncDraft(state, thread)) return;
+    const machine = state.home[thread] ?? null;
+    void ask(
+      { thread_draft_set: { thread, text, updated_at: new Date(updatedAt).toISOString() } },
+      machine,
+    ).catch(() => {});
+  }, DRAFT_SYNC_DEBOUNCE_MS);
+  draftSyncTimers.set(thread, timer);
 }
 
 // ───────────────────────── the queue: held, and changed before it goes ─────────────────────────
@@ -2838,6 +3086,219 @@ export function renameThread(thread: string, title: string): void {
   if (title.trim() !== "") run(ask({ rename: { thread, title: title.trim() } }));
 }
 
+/** Whether the engine for `thread` (or this computer when omitted) supports extra context folders. */
+export function canExtraDirs(from: State, thread?: string | null): boolean {
+  const machine = thread !== undefined && thread !== null ? (from.home[thread] ?? null) : null;
+  return can(from, EXTRA_DIRS_CAPABILITY, machine);
+}
+
+/** Whether the engine supports automatic compaction at chosen context fullness. */
+export function canAutoCompact(from: State): boolean {
+  return can(from, "auto_compact");
+}
+
+/** Let the user pick an extra context folder on this computer. */
+export async function pickExtraFolder(): Promise<string | null> {
+  if (api === null) return null;
+  try {
+    return await api.pickFolder();
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
+/** Replace the extra context folders linked to a thread. */
+export async function setThreadExtraDirs(thread: string, dirs: string[]): Promise<ThreadSnapshot | null> {
+  try {
+    const answer = await ask({ thread_extra_dirs_set: { thread, dirs } });
+    if (typeof answer === "object" && answer !== null && "thread" in answer) {
+      const updated = answer.thread;
+      set({ threads: { ...state.threads, [updated.meta.id]: updated } });
+      return updated;
+    }
+    return null;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
+/** Add one or more extra context folders to a thread, returning the folders actually added. */
+export async function addThreadExtraDirs(thread: string, incoming: string[]): Promise<string[]> {
+  const current = state.threads[thread];
+  if (current === undefined) return [];
+  const { next, added } = addExtraDirList(current.meta.extra_dirs ?? [], incoming, current.meta.project_dir);
+  if (added.length === 0) return [];
+  const updated = await setThreadExtraDirs(thread, next);
+  return updated !== null ? added : [];
+}
+
+/** Remove one extra context folder from a thread. */
+export async function removeThreadExtraDir(thread: string, dir: string): Promise<void> {
+  const current = state.threads[thread];
+  if (current === undefined) return;
+  const next = removeExtraDirList(current.meta.extra_dirs ?? [], dir);
+  await setThreadExtraDirs(thread, next);
+}
+
+/** Replace the extra context folders linked to a project. */
+export async function setProjectExtraDirs(
+  projectDir: string,
+  dirs: string[],
+  machine?: string | null,
+): Promise<Settings | null> {
+  try {
+    const answer = await ask({ project_extra_dirs_set: { project_dir: projectDir, dirs } }, machine ?? null);
+    if (typeof answer === "object" && answer !== null && "settings" in answer) {
+      if ((machine ?? null) === null) {
+        set({ settings: answer.settings });
+      }
+      return answer.settings;
+    }
+    return null;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
+/** Add one extra context folder to a project. */
+export async function addProjectExtraDir(
+  projectDir: string,
+  dir: string,
+  machine?: string | null,
+): Promise<boolean> {
+  const existing = projectExtraDirsFor(projectDir, state.settings?.project_extra_dirs);
+  const { next, added } = addExtraDirList(existing, [dir], projectDir);
+  if (added.length === 0) return false;
+  const updated = await setProjectExtraDirs(projectDir, next, machine);
+  return updated !== null;
+}
+
+/** Remove one extra context folder from a project. */
+export async function removeProjectExtraDir(
+  projectDir: string,
+  dir: string,
+  machine?: string | null,
+): Promise<void> {
+  const existing = projectExtraDirsFor(projectDir, state.settings?.project_extra_dirs);
+  const next = removeExtraDirList(existing, dir);
+  await setProjectExtraDirs(projectDir, next, machine);
+}
+
+/**
+ * Whether the engine owning `threadOrMachine` (a thread id, a machine id, or
+ * `null`/omitted for this computer) supports moving threads and relocating
+ * moved project folders (`project_relocate`).
+ */
+export function canProjectRelocate(from: State, threadOrMachine?: string | null): boolean {
+  if (threadOrMachine === undefined || threadOrMachine === null) {
+    return can(from, PROJECT_RELOCATE, null);
+  }
+  if (threadOrMachine in from.threads || threadOrMachine in from.home) {
+    return can(from, PROJECT_RELOCATE, from.home[threadOrMachine] ?? null);
+  }
+  const archived = archivedEntryOf(from, threadOrMachine);
+  if (archived !== null) {
+    return can(from, PROJECT_RELOCATE, archived.machine);
+  }
+  return can(from, PROJECT_RELOCATE, threadOrMachine);
+}
+
+/** Open the "Move to project…" modal for a thread. */
+export function openMoveThread(thread: string): void {
+  set({ movingThread: thread });
+}
+
+/** Close the "Move to project…" modal. */
+export function closeMoveThread(): void {
+  if (state.movingThread !== null) set({ movingThread: null });
+}
+
+/**
+ * Ask the user to pick the moved folder for a project and confirm before
+ * re-pointing all matching threads and settings (`project_relocate`).
+ */
+export async function askToRelocateProject(from: string, machine?: string | null): Promise<boolean> {
+  const targetMachine = machine ?? null;
+  if (targetMachine !== null || !atTheComputer()) return false;
+  const picked = await (await backend()).pickFolder();
+  if (picked === null || picked.trim() === "") return false;
+  if (sameFolder(from, picked)) {
+    toast("error", "Choose a different folder to point this project to.");
+    return false;
+  }
+  const liveCount = Object.values(state.threads).filter(
+    (t) => (state.home[t.meta.id] ?? null) === targetMachine && t.meta.no_project !== true && sameFolder(t.meta.project_dir, from),
+  ).length;
+  const archivedList = state.archivedThreads[listKey(targetMachine)] ?? [];
+  const archivedCount = archivedList.filter(
+    (t) => t.meta.no_project !== true && sameFolder(t.meta.project_dir, from),
+  ).length;
+  const totalThreads = liveCount + archivedCount;
+  const asked = askQuestion(relocateQuestion(from, picked, totalThreads));
+  const answer = await asked.answer;
+  if (!answer.yes) return false;
+  const moved = await relocateProject(from, picked, targetMachine);
+  return moved !== null;
+}
+
+/** Move an idle thread (without a git worktree copy) to another project folder. */
+export async function moveThreadProject(thread: string, projectDir: string): Promise<ThreadSnapshot | null> {
+  const machine = state.home[thread] ?? null;
+  try {
+    const answer = await ask({ thread_move_project: { thread, project_dir: projectDir } }, machine);
+    if (typeof answer === "object" && answer !== null && "thread" in answer) {
+      const updated = answer.thread;
+      set({ threads: { ...state.threads, [thread]: updated } });
+      toast("info", "Thread moved to another project.");
+      return updated;
+    }
+    return null;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
+/** Re-point a project whose folder moved on disk from `from` to `to`. */
+export async function relocateProject(
+  from: string,
+  to: string,
+  machine?: string | null,
+): Promise<number | null> {
+  const targetMachine = machine ?? null;
+  try {
+    const answer = await ask({ project_relocate: { from, to } }, targetMachine);
+    if (typeof answer === "object" && answer !== null && "project_relocated" in answer) {
+      const moved = answer.project_relocated.moved;
+      if (
+        state.projectPage !== null &&
+        state.projectPage.machine === targetMachine &&
+        sameFolder(state.projectPage.dir, from)
+      ) {
+        set({ projectPage: { dir: to, machine: targetMachine } });
+      }
+      const there = targetMachine !== null ? state.machines[targetMachine] : undefined;
+      const draft = there?.draft ?? state.draft;
+      if (draft.project !== null && sameFolder(draft.project, from)) {
+        if (there !== undefined) remember(`octet.project.${there.id}`, to);
+        else remember("octet.project", to);
+        changeDraft({ project: to }, targetMachine);
+      }
+      void loadProjects(targetMachine);
+      const countText = moved === 1 ? "1 thread" : `${moved} threads`;
+      toast("info", moved > 0 ? `Project pointed to new folder (${countText} updated).` : "Project pointed to new folder.");
+      return moved;
+    }
+    return null;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
+}
+
 /** Find a thread in either the live list or the loaded archived lists, along with its computer (`null`: this one). */
 export function archivedEntryOf(
   from: State,
@@ -3219,6 +3680,12 @@ export function clearFocus(): void {
   if (state.focus !== null) set({ focus: null });
 }
 
+/** Signal the active thread transcript to jump back to the user's last message. */
+export function jumpToLastUserMessage(): void {
+  if (state.view !== "chat" || state.selected === null) return;
+  set({ jumpUserMessageTick: state.jumpUserMessageTick + 1 });
+}
+
 /** Keep a thread at the top of the list, or let it go again. */
 export async function pinThread(thread: string, pinned: boolean): Promise<void> {
   try {
@@ -3231,6 +3698,41 @@ export async function pinThread(thread: string, pinned: boolean): Promise<void> 
   } catch (err) {
     toast("error", isTooOld(err) ? needsNewer("Pinning a thread") : messageOf(err));
   }
+}
+
+/** Whether this engine (or the thread's engine) supports alert controls (`alert_controls`). */
+export function canAlertControls(from: State, thread?: string | null): boolean {
+  const machine = thread !== undefined && thread !== null ? (from.home[thread] ?? null) : null;
+  return can(from, "alert_controls", machine);
+}
+
+/** Whether this engine supports extra automation options (`automation_extras`: once, reuse thread, effort). */
+export function canAutomationExtras(from: State): boolean {
+  return can(from, "automation_extras", null);
+}
+
+/** Mute or unmute alerts for a single thread. */
+export async function setThreadMuted(thread: string, muted: boolean): Promise<void> {
+  try {
+    const response = await ask({ thread_mute: { thread, muted } });
+    if (has(response, "thread")) {
+      const updated = response.thread;
+      set({ threads: { ...state.threads, [thread]: updated } });
+      return;
+    }
+    const now = state.threads[thread];
+    if (now !== undefined && (now.meta.muted ?? false) !== muted) {
+      set({ threads: { ...state.threads, [thread]: { ...now, meta: { ...now.meta, muted } } } });
+    }
+  } catch (err) {
+    toast("error", isTooOld(err) ? needsNewer("Muting alerts for a thread") : messageOf(err));
+  }
+}
+
+/** Tell the local engine that the user is actively using Octet at this computer. */
+export function notifyDesktopActive(): void {
+  if (!atTheComputer() || !canAlertControls(state)) return;
+  void ask({ desktop_active: {} }, null).catch(() => undefined);
 }
 
 /** Save a thread's conversation as a Markdown file the user chooses the place of (once at a time). */
@@ -3867,6 +4369,34 @@ export function threadGitOf(from: State, thread: string): ThreadGit | undefined 
   return from.threadGit[thread];
 }
 
+/** Whether the engine for `thread` (or this computer) supports PR checks & review comments (`pr_extras`). */
+export function canPrExtras(from: State, thread?: string | null): boolean {
+  const machine = thread !== undefined && thread !== null ? (from.home[thread] ?? null) : null;
+  if (machine === null) return can(from, "pr_extras");
+  const there = from.machines[machine];
+  return there !== undefined && lineUp(there) && !readsCopy(there) && can(from, "pr_extras", machine);
+}
+
+/** Fetch checks and review comments for `thread`'s pull request. */
+export async function loadPullRequestDetails(thread: string): Promise<PullRequestDetails> {
+  const machine = state.home[thread] ?? null;
+  const response = await ask({ pull_request_details: { thread } }, machine);
+  if (!has(response, "pull_request_details")) {
+    throw new Error("The engine returned an unexpected answer for pull request details.");
+  }
+  return response.pull_request_details;
+}
+
+/** Re-run failed GitHub Actions workflow runs for `thread`'s pull request. */
+export async function rerunFailedChecks(thread: string, runIds: readonly string[]): Promise<number> {
+  const machine = state.home[thread] ?? null;
+  const response = await ask({ pull_request_rerun_failed: { thread, run_ids: [...runIds] } }, machine);
+  if (!has(response, "pull_request_rerun")) {
+    throw new Error("The engine returned an unexpected answer when re-running checks.");
+  }
+  return response.pull_request_rerun.count ?? 0;
+}
+
 type SignInEnd = { id: string; account?: Account | null; error?: string | null; note?: string | null };
 /** Sign-ins that ended before this window knew their id (the engine's answer was still on its way). */
 const endedEarly = new Map<string, SignInEnd>();
@@ -3892,7 +4422,12 @@ function signInEnded(end: SignInEnd): void {
       return;
     }
     set({ signIn: null });
-    toast("info", signedInNow(flow.name, end.account.label, flow.where ?? null));
+    toast(
+      "info",
+      flow.again !== null
+        ? signedInAgain(flow.name, end.account.label, flow.where ?? null)
+        : signedInNow(flow.name, end.account.label, flow.where ?? null),
+    );
   } else {
     set({ signIn: { ...flow, sending: false, problem: end.error ?? `The sign-in to ${flow.name} did not go through.` } });
   }
@@ -3926,6 +4461,8 @@ export interface SignInWhere {
   machine?: string | null;
   /** The id the subscription has on another computer (`AccountElsewhere.account`), for it to have here too. */
   account?: string | null;
+  /** The account of that computer to sign in again in its own folder; nothing is added. */
+  again?: string | null;
 }
 
 /**
@@ -3971,7 +4508,8 @@ export async function signIn(provider: string, device = false, where: SignInWher
   }
   // One at a time: a dialog that is open makes way.
   dropSignIn();
-  const account = where.account ?? null;
+  const again = (where.again ?? null) !== null && can(state, "sign_in_again", machine) ? where.again! : null;
+  const account = again !== null ? null : (where.account ?? null);
   const flow: SignInFlow = {
     provider,
     name: info.name,
@@ -3984,6 +4522,7 @@ export async function signIn(provider: string, device = false, where: SignInWher
     machine,
     where: there?.name ?? standIn?.name ?? null,
     account,
+    again,
     note: null,
   };
   endedEarly.clear();
@@ -3998,7 +4537,7 @@ export async function signIn(provider: string, device = false, where: SignInWher
           provider,
           label: null,
           device: flow.device,
-          ...(account !== null ? { account } : {}),
+          ...(again !== null ? { again } : account !== null ? { account } : {}),
           ...(codeFree ? { code_free: true } : {}),
         },
       },
@@ -4106,6 +4645,7 @@ export async function signInScreen(provider: string): Promise<void> {
     machine: null,
     where: null,
     account: null,
+    again: null,
     note: null,
     screen: { terminal: null, ended: null },
   };
@@ -4721,7 +5261,7 @@ function folderList(from: State, machine: string | null): string[] {
   const folders: string[] = [];
   for (const thread of Object.values(from.threads)) {
     const meta = thread.meta;
-    if (meta.no_project === true || meta.parent !== null || (from.home[meta.id] ?? null) !== machine) continue;
+    if (meta.no_project === true || meta.parent !== null || (meta.side_of ?? null) !== null || (from.home[meta.id] ?? null) !== machine) continue;
     const key = folderKey(meta.project_dir);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -4766,7 +5306,7 @@ export function projectGone(from: State, dir: string, machine: string | null = n
 /** Whether a thread made just now works in a folder the engine did not list (it lists it now, without saying so). */
 function inNewFolder(list: readonly ProjectInfo[] | undefined, thread: ThreadSnapshot): boolean {
   const meta = thread.meta;
-  if (list === undefined || meta.parent !== null || meta.archived || meta.no_project === true) return false;
+  if (list === undefined || meta.parent !== null || (meta.side_of ?? null) !== null || meta.archived || meta.no_project === true) return false;
   return !list.some((project) => sameFolder(project.dir, meta.project_dir));
 }
 
@@ -4933,13 +5473,25 @@ function threadsGoingWith(dir: string, machine: string | null): string[] {
  * The archived threads are asked for first, so the count says them too.
  * Resolves with whether it was removed.
  */
+/**
+ * Whether a project's folder and files can be deleted with it: its engine
+ * would delete them (`files_removable`) and can (`project_files`). The one
+ * test for the tick box of its removal and for what its page says of that.
+ */
+export function filesCanGo(from: State, project: Project | undefined, machine: string | null): boolean {
+  return project !== undefined && project.files_removable === true && can(from, PROJECT_FILES, machine);
+}
+
 export async function askToRemoveProject(dir: string, machine: string | null = null): Promise<boolean> {
   await loadArchived(machine);
   const project = projectIn(projectsOn(state, machine), dir);
   const { live, archived } = projectThreads(state, dir, machine);
   const name = project !== undefined ? projectName(project) : nameIn(null, dir);
-  if (!(await confirmAsk(removeQuestion(name, live.length + archived.length, project?.exists !== false)))) return false;
-  return removeProject(dir, machine);
+  const files =
+    project !== undefined && filesCanGo(state, project, machine) ? { dir: project.dir, computer: computerName(state, machine) } : null;
+  const answer = await askQuestion(removeQuestion(name, live.length + archived.length, project?.exists !== false, files)).answer;
+  if (!answer.yes) return false;
+  return removeProject(dir, machine, files !== null && answer.checked);
 }
 
 /**
@@ -4948,8 +5500,11 @@ export async function askToRemoveProject(dir: string, machine: string | null = n
  * the threads behind that and tells every window. A folder its engine never
  * listed (only remembered in this window) only leaves the remembered ones.
  * When the engine refuses, everything comes back and a notice gives why.
+ * `files`: its folder and files are deleted too (capability `project_files`);
+ * when they could not be, the engine's list shows the project again, and its
+ * threads stay gone.
  */
-export async function removeProject(dir: string, machine: string | null = null): Promise<boolean> {
+export async function removeProject(dir: string, machine: string | null = null, files = false): Promise<boolean> {
   const project = projectIn(projectsOn(state, machine), dir);
   const gone = threadsGoingWith(dir, machine);
   const there = machine === null ? undefined : state.machines[machine];
@@ -5000,7 +5555,7 @@ export async function removeProject(dir: string, machine: string | null = null):
     return true;
   }
   try {
-    projectsAnswered(machine, await ask({ project_remove: { dir: project?.dir ?? dir } }, machine));
+    projectsAnswered(machine, await ask({ project_remove: { dir: project?.dir ?? dir, ...(files ? { files: true } : {}) } }, machine));
   } catch (err) {
     const back: Record<string, ThreadSnapshot> = {};
     for (const id of gone) {
@@ -6343,6 +6898,11 @@ async function machineUp(machine: string): Promise<void> {
       threads.threads.map((thread) => shownAsRead(thread, known)),
     );
     // (Not one being deleted right now: it is out of the list until its engine says how that went.)
+    for (const one of threads.threads) {
+      if (!deleting.has(one.meta.id) && one.draft !== undefined && one.draft !== null) {
+        applyRemoteDraft(one.meta.id, one.draft);
+      }
+    }
     const patch: Partial<State> = { ...forgotten(listed.gone), threads: without(listed.threads, [...deleting.keys()]), home: listed.home };
     const said = defaults !== null && has(defaults, "defaults") ? defaults.defaults : known.defaults;
     const kept = reconcileRememberedDraft(
@@ -7660,6 +8220,24 @@ export function canBrowse(from: State, thread: string): boolean {
   return can(from, "browser", from.home[thread] ?? null);
 }
 
+/** Whether a remote Connect machine supports loopback port forwarding (`port_forward`). */
+export function canPortForward(from: State, machine: string | null | undefined): boolean {
+  if (machine === null || machine === undefined || machine === "") return false;
+  return can(from, "port_forward", machine);
+}
+
+/** Start (or reuse) a local loopback forwarder to `port` on remote Connect machine `machine`. */
+export async function portForwardStart(machine: string, port: number): Promise<number> {
+  api ??= await backend();
+  return api.portForwardStart(machine, port);
+}
+
+/** Stop forwarding `port` on remote Connect machine `machine`. */
+export async function portForwardStop(machine: string, port: number): Promise<void> {
+  api ??= await backend();
+  await api.portForwardStop(machine, port).catch(() => undefined);
+}
+
 /** Ask a thread's engine for its tabs and the state of its browser (when the pane opens, and on every new connection). */
 export async function loadBrowser(thread: string): Promise<void> {
   if (!canBrowse(state, thread)) return;
@@ -8319,4 +8897,30 @@ export async function uninstallOctet(everything: boolean): Promise<boolean> {
 export async function shown(): Promise<void> {
   api ??= await backend();
   api.ready().catch(() => undefined);
+}
+
+/**
+ * Whether an incoming thread snapshot update should mark the thread unread in
+ * this window. An interrupted (stopped) turn never becomes unread / "Done".
+ */
+export function shouldMarkUnreadOnThreadUpdate(
+  before: ThreadSnapshot | undefined,
+  now: ThreadSnapshot,
+  looking: boolean,
+): boolean {
+  const wasBusy = before !== undefined && before.meta.status !== "idle" && before.meta.status !== "error";
+  const interrupted = now.meta.last_stop === "interrupted";
+  const finished = wasBusy && (now.meta.status === "idle" || now.meta.status === "error") && !interrupted;
+  const asks = now.meta.status === "waiting_approval" && before?.meta.status !== "waiting_approval";
+  return (finished || asks) && !looking && now.meta.parent === null && (now.meta.side_of ?? null) === null;
+}
+
+/**
+ * Whether an incoming thread snapshot update represents a top-level thread
+ * finishing normally (busy -> idle, not interrupted and not errored).
+ */
+export function shouldPlayFinishSound(before: ThreadSnapshot | undefined, now: ThreadSnapshot): boolean {
+  const wasBusy = before !== undefined && before.meta.status !== "idle" && before.meta.status !== "error";
+  const completed = wasBusy && now.meta.status === "idle" && now.meta.last_stop !== "interrupted";
+  return completed && now.meta.parent === null && (now.meta.side_of ?? null) === null;
 }

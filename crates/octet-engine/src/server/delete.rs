@@ -44,8 +44,9 @@
 //! copy is removed with git (`git worktree remove --force`), only when its
 //! folder is under `worktrees/`, and only when no other thread names it.
 
+use octet_core::event::{Event, EventKind};
 use octet_core::folder_link;
-use octet_core::model::Workspace;
+use octet_core::model::{QueuedMessage, Workspace};
 
 use super::*;
 
@@ -73,6 +74,10 @@ pub(super) struct Gone {
     /// for the thread (`refs/octet/checkpoints/<thread>/…`) go too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs_in: Option<PathBuf>,
+    /// Attachment files inside `<home>/attachments/` referenced by this thread,
+    /// removed when no remaining thread references them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PathBuf>,
 }
 
 /// A deletion that waits for the threads' workers to leave.
@@ -148,6 +153,131 @@ fn with_tries(mut remove: impl FnMut() -> std::io::Result<()>) -> std::io::Resul
     }
 }
 
+#[derive(Deserialize, Default)]
+struct StoredQueue {
+    #[serde(default)]
+    items: Vec<QueuedMessage>,
+}
+
+/// If `path` is a regular file strictly inside `attachments_dir` (and neither
+/// `path` nor any ancestor up to `attachments_dir` is a symlink/junction),
+/// return its canonical path.
+fn inside_attachments_dir(attachments_dir: &Path, path: &Path) -> Option<PathBuf> {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let base = std::fs::canonicalize(attachments_dir).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || folder_link::is_link(path) {
+        return None;
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if folder_link::is_link(dir) {
+            return None;
+        }
+        if same_folder(dir, attachments_dir) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if canon.starts_with(&base) && canon != base {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/// Canonical paths of all attachments inside `<home>/attachments/` referenced by
+/// a thread's `events.jsonl` or `queue.json`.
+fn thread_attachments(paths: &Paths, thread_dir: &Path) -> Vec<PathBuf> {
+    use std::io::BufRead;
+    let attachments_dir = paths.attachments_dir();
+    if !attachments_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut found = HashSet::new();
+    let events_path = thread_dir.join("events.jsonl");
+    if let Ok(file) = std::fs::File::open(&events_path) {
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(Event { kind: EventKind::UserMessage { attachments, .. }, .. }) =
+                serde_json::from_str::<Event>(trimmed)
+            {
+                for attachment in attachments {
+                    if let Some(canon) = inside_attachments_dir(&attachments_dir, &attachment.path) {
+                        found.insert(canon);
+                    }
+                }
+            }
+        }
+    }
+    let queue_path = thread_dir.join("queue.json");
+    if let Ok(bytes) = std::fs::read(&queue_path) {
+        if let Ok(queue) = serde_json::from_slice::<StoredQueue>(&bytes) {
+            for item in queue.items {
+                for attachment in item.attachments {
+                    if let Some(canon) = inside_attachments_dir(&attachments_dir, &attachment.path) {
+                        found.insert(canon);
+                    }
+                }
+            }
+        }
+    }
+    let mut list: Vec<PathBuf> = found.into_iter().collect();
+    list.sort();
+    list
+}
+
+/// Remove unreferenced attachment files strictly inside `<home>/attachments/`
+/// and prune any month directories that become empty.
+fn remove_unused_attachments(paths: &Paths, deleted_thread: &str, candidates: &[PathBuf]) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let attachments_dir = paths.attachments_dir();
+    let Ok(base) = std::fs::canonicalize(&attachments_dir) else {
+        return Ok(());
+    };
+    let mut still_used = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(paths.threads_dir()) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_str() == Some(deleted_thread) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() && !folder_link::is_link(&path) {
+                for used in thread_attachments(paths, &path) {
+                    still_used.insert(used);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        let Some(canon) = inside_attachments_dir(&attachments_dir, candidate) else {
+            continue;
+        };
+        if !seen.insert(canon.clone()) || still_used.contains(&canon) {
+            continue;
+        }
+        with_tries(|| match std::fs::remove_file(&canon) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        })?;
+        if let Some(parent) = canon.parent() {
+            if parent.starts_with(&base) && parent != base {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove what is left of a deleted thread on disk. Every step can be done
 /// again; a step that cannot be done now is an error, and the whole is
 /// tried again later.
@@ -157,6 +287,8 @@ fn remove_files(paths: &Paths, gone: &Gone) -> Result<()> {
         // Never made into a path; nothing of it can be removed.
         return Ok(());
     }
+    let mut attachment_candidates = gone.attachments.clone();
+    attachment_candidates.extend(thread_attachments(paths, &paths.thread_dir(thread)));
     let mut failed = Vec::new();
     let mut tree = |dir: PathBuf, what: &str| {
         if let Err(err) = with_tries(|| folder_link::remove_tree(&dir)) {
@@ -168,6 +300,9 @@ fn remove_files(paths: &Paths, gone: &Gone) -> Result<()> {
     tree(paths.root().join("browser").join("shots").join(thread), "its browser's pictures");
     if gone.own_folder {
         tree(paths.chat_dir(thread), "its own folder");
+    }
+    if let Err(err) = remove_unused_attachments(paths, thread, &attachment_candidates) {
+        failed.push(format!("its attachments ({err})"));
     }
     let log = paths.logs_dir().join(format!("runner-{thread}.log"));
     let removed = with_tries(|| match std::fs::remove_file(&log) {
@@ -270,7 +405,7 @@ impl Engine {
         Ok(())
     }
 
-    /// The thread and every thread it started, those first.
+    /// The thread and every thread it started (sub-agents and side questions), those first.
     fn descendants(&self, thread: &str) -> Vec<String> {
         let mut all = Vec::new();
         let mut next = vec![thread.to_string()];
@@ -278,6 +413,16 @@ impl Engine {
             for child in self.children(&id) {
                 if child != thread && !all.contains(&child) && !next.contains(&child) {
                     next.push(child);
+                }
+            }
+            for side in self
+                .threads
+                .values()
+                .filter(|t| t.meta.side_of.as_deref() == Some(id.as_str()))
+                .map(|t| t.meta.id.clone())
+            {
+                if side != thread && !all.contains(&side) && !next.contains(&side) {
+                    next.push(side);
                 }
             }
             all.push(id);
@@ -310,6 +455,7 @@ impl Engine {
     /// `chats/<id>` under the Octet home.
     fn own_folder(&self, meta: &ThreadMeta) -> bool {
         meta.no_project
+            && meta.side_of.is_none()
             && plain_id(&meta.id)
             && same_folder(&meta.project_dir, &self.paths.chat_dir(&meta.id))
     }
@@ -323,7 +469,7 @@ impl Engine {
         let copy = meta
             .workspace
             .as_ref()
-            .filter(|workspace| self.copy_alone(&family, &workspace.root))
+            .filter(|workspace| meta.side_of.is_none() && self.copy_alone(&family, &workspace.root))
             .map(|workspace| workspace.root.clone());
         self.later(
             reply,
@@ -443,18 +589,30 @@ impl Engine {
             let copy = meta.workspace.clone().filter(|workspace| {
                 worktree
                     && *id == thread
+                    && meta.side_of.is_none()
                     && workspace.root.starts_with(self.paths.worktrees_dir())
                     && self.copy_alone(&family, &workspace.root)
             });
             // Checkpoints are kept in the project's repository (a copy's
             // repository is the project's); a thread without a project has
             // its checkpoints, if any, in its own folder, which goes whole.
-            let refs_in = match &meta.workspace {
-                Some(workspace) => Some(workspace.repo.clone()),
-                None if !meta.no_project => Some(meta.project_dir.clone()),
-                None => None,
+            let refs_in = if meta.side_of.is_some() {
+                None
+            } else {
+                match &meta.workspace {
+                    Some(workspace) => Some(workspace.repo.clone()),
+                    None if !meta.no_project => Some(meta.project_dir.clone()),
+                    None => None,
+                }
             };
-            gone.push(Gone { thread: id.clone(), own_folder: self.own_folder(&meta), copy, refs_in });
+            let attachments = thread_attachments(&self.paths, &self.paths.thread_dir(id));
+            gone.push(Gone {
+                thread: id.clone(),
+                own_folder: self.own_folder(&meta),
+                copy,
+                refs_in,
+                attachments,
+            });
         }
         // Written down before anything goes.
         let mut files = self.deletions.files.clone();
@@ -497,6 +655,8 @@ impl Engine {
         self.keep_copy(id);
         self.copy_lines.remove(id);
         self.turn_started.remove(id);
+        self.helper_watch_forget(id);
+        self.force_stopping.remove(id);
         self.out_of_usage.remove(id);
         self.carry_forget(id);
         self.journal_forget(id);
@@ -625,7 +785,13 @@ mod tests {
         std::fs::create_dir_all(paths.thread_dir("t2")).unwrap();
         std::fs::create_dir_all(paths.chat_dir("t2")).unwrap();
 
-        let gone = Gone { thread: thread.into(), own_folder: true, copy: None, refs_in: None };
+        let gone = Gone {
+            thread: thread.into(),
+            own_folder: true,
+            copy: None,
+            refs_in: None,
+            attachments: Vec::new(),
+        };
         remove_files(&paths, &gone).unwrap();
         assert!(!paths.thread_dir(thread).exists());
         assert!(!own.exists());
@@ -637,11 +803,26 @@ mod tests {
 
         // Without `own_folder` the folder stays.
         std::fs::create_dir_all(paths.chat_dir("t3")).unwrap();
-        remove_files(&paths, &Gone { thread: "t3".into(), own_folder: false, copy: None, refs_in: None })
-            .unwrap();
+        remove_files(
+            &paths,
+            &Gone {
+                thread: "t3".into(),
+                own_folder: false,
+                copy: None,
+                refs_in: None,
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
         assert!(paths.chat_dir("t3").is_dir());
         // A name that is not plain is never made into a path.
-        let sneaky = Gone { thread: "../project".into(), own_folder: true, copy: None, refs_in: None };
+        let sneaky = Gone {
+            thread: "../project".into(),
+            own_folder: true,
+            copy: None,
+            refs_in: None,
+            attachments: Vec::new(),
+        };
         remove_files(&paths, &sneaky).unwrap();
         assert!(project.join("keep.txt").is_file());
         let _ = folder_link::remove_tree(&root);
@@ -676,10 +857,92 @@ mod tests {
 
     #[test]
     fn what_is_left_to_remove_is_kept_as_written() {
-        let gone = Gone { thread: "t1".into(), own_folder: true, copy: None, refs_in: None };
+        let gone = Gone {
+            thread: "t1".into(),
+            own_folder: true,
+            copy: None,
+            refs_in: None,
+            attachments: Vec::new(),
+        };
         let written = serde_json::to_value(&gone).unwrap();
         assert_eq!(written, serde_json::json!({ "thread": "t1", "own_folder": true }));
         let read: Gone = serde_json::from_value(serde_json::json!({ "thread": "t2" })).unwrap();
-        assert_eq!(read, Gone { thread: "t2".into(), own_folder: false, copy: None, refs_in: None });
+        assert_eq!(
+            read,
+            Gone {
+                thread: "t2".into(),
+                own_folder: false,
+                copy: None,
+                refs_in: None,
+                attachments: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn remove_files_cleans_unreferenced_attachments_and_respects_queue_refs() {
+        let root = scratch("attachments-gc");
+        let paths = Paths::at(root.join("home"));
+        paths.ensure().unwrap();
+        let month = paths.attachments_dir().join("2026-12");
+        std::fs::create_dir_all(&month).unwrap();
+        let exclusive = month.join("exclusive.png");
+        let shared_in_queue = month.join("queued.png");
+        std::fs::write(&exclusive, b"a").unwrap();
+        std::fs::write(&shared_in_queue, b"b").unwrap();
+
+        // Thread 1 references both in events.jsonl.
+        std::fs::create_dir_all(paths.thread_dir("t1")).unwrap();
+        let ev1 = Event::ephemeral(EventKind::UserMessage {
+            text: "hi".into(),
+            steer: false,
+            attachments: vec![
+                octet_core::model::Attachment::of(&exclusive),
+                octet_core::model::Attachment::of(&shared_in_queue),
+            ],
+            by_octet: false,
+        });
+        std::fs::write(paths.events_file("t1"), format!("{}\n", serde_json::to_string(&ev1).unwrap()))
+            .unwrap();
+
+        // Thread 2 references shared_in_queue only in queue.json.
+        std::fs::create_dir_all(paths.thread_dir("t2")).unwrap();
+        let q2 = serde_json::json!({
+            "next_id": 1,
+            "items": [{
+                "id": 1,
+                "text": "queued",
+                "attachments": [octet_core::model::Attachment::of(&shared_in_queue)]
+            }]
+        });
+        std::fs::write(paths.queue_file("t2"), serde_json::to_vec(&q2).unwrap()).unwrap();
+
+        let gone1 = Gone {
+            thread: "t1".into(),
+            own_folder: false,
+            copy: None,
+            refs_in: None,
+            attachments: thread_attachments(&paths, &paths.thread_dir("t1")),
+        };
+        remove_files(&paths, &gone1).unwrap();
+        assert!(!exclusive.exists());
+        assert!(shared_in_queue.exists());
+        assert!(month.is_dir());
+        // Idempotent retry after thread_dir is already gone.
+        remove_files(&paths, &gone1).unwrap();
+        assert!(shared_in_queue.exists());
+
+        let gone2 = Gone {
+            thread: "t2".into(),
+            own_folder: false,
+            copy: None,
+            refs_in: None,
+            attachments: thread_attachments(&paths, &paths.thread_dir("t2")),
+        };
+        remove_files(&paths, &gone2).unwrap();
+        assert!(!shared_in_queue.exists());
+        assert!(!month.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

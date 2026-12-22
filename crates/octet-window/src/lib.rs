@@ -431,6 +431,9 @@ pub type Later<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 
 /// This computer's own engine, as it is handed in.
 pub trait Local: Send + Sync + 'static {
     fn request(&self, request: Request) -> Later<'_, Response>;
+    fn request_with_id(&self, request: Request, _request_id: Option<String>) -> Later<'_, Response> {
+        self.request(request)
+    }
     fn capabilities(&self) -> Later<'_, Vec<String>>;
 }
 
@@ -574,6 +577,8 @@ pub struct Connect {
     ended: watch::Receiver<Option<String>>,
     /// What kind of device it speaks for.
     this: ThisDevice,
+    /// On-demand loopback TCP forwarders to remote machines' dev servers.
+    forwarder: Arc<forward::PortForwarder>,
 }
 
 impl Connect {
@@ -590,6 +595,7 @@ impl Connect {
         let (looked_once, looked) = watch::channel(false);
         let (stopped, ended) = watch::channel(None);
         let (pieces, arriving) = mpsc::unbounded_channel();
+        let forwarder = Arc::new(forward::PortForwarder::new());
         let this = options.this;
         let owner = Owner {
             membership: membership.clone(),
@@ -610,8 +616,9 @@ impl Connect {
             link: None,
             joined_code: None,
             refused: None,
+            forwarder: forwarder.clone(),
         };
-        (Connect { membership, local, tell, view, orders, looked, ended, this }, owner.run())
+        (Connect { membership, local, tell, view, orders, looked, ended, this, forwarder }, owner.run())
     }
 
     /// Once `joined.json` has been looked at for the first time.
@@ -641,7 +648,60 @@ impl Connect {
     /// Ask an engine: this computer's own (no machine, or this computer's
     /// own id), or the one of another computer in the Connect.
     pub async fn request(&self, request: Request, machine: Option<String>) -> Result<Response, String> {
-        let Some(machine) = named(machine) else { return self.local.request(request).await };
+        self.request_with_id(request, machine, None).await
+    }
+
+    /// Start (or reuse) a local `127.0.0.1:<local_port>` loopback forwarder to
+    /// `port` on remote Connect machine `machine`.
+    pub async fn port_forward_start(&self, machine: &str, port: u16) -> Result<u16, String> {
+        if port == 0 {
+            return Err("Port 0 cannot be forwarded.".to_string());
+        }
+        self.started().await;
+        let (remote, name) = {
+            let view = self.view.lock().unwrap();
+            let Some(joined) = &view.info.joined else {
+                return Err(self.this.not_joined().to_string());
+            };
+            if joined.device == machine {
+                return Err("That port is already on this computer.".to_string());
+            }
+            if view.info.state == Phase::Stopped {
+                return Err(why_stopped(&view.info));
+            }
+            let Some(known) = view.info.machines.iter().find(|known| known.id == machine) else {
+                return Err(NOT_PART.to_string());
+            };
+            if !known.online {
+                return Err(not_connected_now(&known.name));
+            }
+            let Some(reached) = view.remotes.get(machine) else {
+                return Err(NOT_PART.to_string());
+            };
+            (reached.remote.clone(), known.name.clone())
+        };
+        if let Some(welcome) = remote.welcome().filter(|welcome| welcome.protocol != octet_core::PROTOCOL) {
+            return Err(octet_connect::too_far_apart(&name, &welcome.version));
+        }
+        self.forwarder.start(machine, remote, port).await
+    }
+
+    /// Stop forwarding `port` on remote Connect machine `machine`.
+    pub fn port_forward_stop(&self, machine: &str, port: u16) {
+        self.forwarder.stop(machine, port);
+    }
+
+    /// Ask an engine with an optional caller-chosen `request_id` so retries
+    /// deduplicate against the engine's journal.
+    pub async fn request_with_id(
+        &self,
+        request: Request,
+        machine: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<Response, String> {
+        let Some(machine) = named(machine) else {
+            return self.local.request_with_id(request, request_id).await;
+        };
         self.started().await;
         let reached = {
             let view = self.view.lock().unwrap();
@@ -668,7 +728,9 @@ impl Connect {
                 }
             }
         };
-        let Some((mut reached, name)) = reached else { return self.local.request(request).await };
+        let Some((mut reached, name)) = reached else {
+            return self.local.request_with_id(request, request_id).await;
+        };
         // An engine that speaks another protocol number is not asked.
         if let Some(welcome) =
             reached.remote.welcome().filter(|welcome| welcome.protocol != octet_core::PROTOCOL)
@@ -676,7 +738,7 @@ impl Connect {
             return Err(octet_connect::too_far_apart(&name, &welcome.version));
         }
         tokio::select! {
-            answer = reached.remote.request(request) => answer,
+            answer = reached.remote.request_with_id(request, request_id) => answer,
             // The machine left the list (or this computer its Connect)
             // while the request waited.
             _ = reached.gone.changed() => Err(NOT_PART.to_string()),
@@ -1074,6 +1136,7 @@ struct Owner {
     /// Connect did not let this device in: its sentence, until it joins
     /// again.
     refused: Option<String>,
+    forwarder: Arc<forward::PortForwarder>,
 }
 
 /// What the session said.
@@ -1339,6 +1402,7 @@ impl Owner {
     /// the machines that were connected; the rest is in the next
     /// [`ConnectInfo`].
     fn let_go(&mut self) {
+        self.forwarder.stop_all();
         let Some(mut member) = self.member.take() else { return };
         for (machine, entry) in member.remotes.drain() {
             if entry.said == Said::Connected {
@@ -1451,6 +1515,7 @@ impl Owner {
             .cloned()
             .collect();
         for machine in left {
+            self.forwarder.stop_machine(&machine);
             if let Some(entry) = member.remotes.remove(&machine) {
                 if entry.said == Said::Connected {
                     tell.push(RemoteTold::Disconnected { machine, why: NOT_PART.to_string() });
@@ -1466,6 +1531,7 @@ impl Owner {
                     // (A line that reads the copy stays: the copy is there
                     // for exactly this.)
                     if !machine.online && entry.said == Said::Connected && !entry.copy {
+                        self.forwarder.stop_machine(&machine.id);
                         let why = not_connected_now(&machine.name);
                         entry.said = Said::Disconnected;
                         entry.why = Some(why.clone());
@@ -1534,6 +1600,7 @@ impl Owner {
                 self.publish();
             }
             Piece::Down(why) => {
+                self.forwarder.stop_machine(&machine);
                 let off = member.machines.iter().any(|known| known.id == machine && !known.online);
                 // A machine that went off in the list was said to be
                 // disconnected then: once is enough.
@@ -1551,8 +1618,14 @@ impl Owner {
             // that it is gone is dropped: the page asks each thread again
             // from the last event it holds once the machine is back.)
             Piece::Notify(batch) => {
-                if entry.said == Said::Connected {
-                    self.tell_remote(RemoteTold::Notify { machine, batch });
+                let mut rest = Vec::with_capacity(batch.len());
+                for note in batch {
+                    if !self.forwarder.handle_notification(&machine, &note) {
+                        rest.push(note);
+                    }
+                }
+                if entry.said == Said::Connected && !rest.is_empty() {
+                    self.tell_remote(RemoteTold::Notify { machine, batch: rest });
                 }
             }
         }
@@ -1738,6 +1811,7 @@ async fn forward(
 
 pub mod app;
 pub mod elsewhere;
+pub mod forward;
 pub mod listen;
 
 #[cfg(any(test, feature = "testing"))]

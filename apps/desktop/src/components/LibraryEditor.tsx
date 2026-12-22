@@ -6,6 +6,7 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
 
 import { modelChoiceName } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import {
   agentEfforts,
   BACK_TO_OCTET,
@@ -223,7 +224,7 @@ export function LibraryEditor({
   };
   // Escape cancels when nothing would be lost; either way it does not close Settings.
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Escape") return;
+    if (isImeEvent(event) || event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
     if (!unsaved) onDone();

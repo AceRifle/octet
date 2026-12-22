@@ -168,7 +168,12 @@ impl Engine {
                 self.out_of_usage.insert(thread.to_string(), None);
                 if let (WaitReason::Limit, Some(until)) = (reason, until) {
                     let at = until.with_timezone(&Local).format("%H:%M");
-                    self.alert(Some(thread), &format!("Waiting until {at}: {}", meta.title), &line);
+                    self.alert_kind(
+                        Some(thread),
+                        octet_core::proto::AlertKind::OutOfUsage,
+                        &format!("Waiting until {at}: {}", meta.title),
+                        &line,
+                    );
                 }
             }
             Outcome::No(why) => {
@@ -177,20 +182,92 @@ impl Engine {
                 }
                 if let Some(text) = usage_alert {
                     self.out_of_usage.insert(thread.to_string(), None);
-                    self.alert(Some(thread), &format!("Out of usage: {}", meta.title), &text);
+                    self.alert_kind(
+                        Some(thread),
+                        octet_core::proto::AlertKind::OutOfUsage,
+                        &format!("Out of usage: {}", meta.title),
+                        &text,
+                    );
                 }
             }
             Outcome::GaveUp(why) => {
                 self.say(thread, why.clone());
                 self.out_of_usage.insert(thread.to_string(), None);
                 self.hook(hooks::THREAD_FAILED, thread, "The thread stopped with a problem.");
-                self.alert(Some(thread), &format!("Gave up carrying on: {}", meta.title), &why);
+                self.alert_kind(
+                    Some(thread),
+                    octet_core::proto::AlertKind::Failed,
+                    &format!("Gave up carrying on: {}", meta.title),
+                    &why,
+                );
             }
         }
     }
 
+    /// The `Waiting` card for a thread whose subscription account is signed out
+    /// (only for providers that support guided sign-in).
+    pub(super) fn signed_out_waiting(&self, meta: &ThreadMeta) -> Option<Waiting> {
+        let account = meta
+            .account
+            .as_deref()
+            .and_then(|id| self.accounts.iter().find(|account| account.id == id))
+            .or_else(|| {
+                self.accounts.iter().find(|account| {
+                    account.provider == meta.target.provider && account.kind == AccountKind::Subscription
+                })
+            })?;
+        if account.kind != AccountKind::Subscription {
+            return None;
+        }
+        let spec = octet_backend::provider::resolve_provider(&account.provider)?;
+        if !spec.guided_sign_in {
+            return None;
+        }
+        Some(Waiting {
+            reason: WaitReason::SignedOut,
+            until: None,
+            since: Utc::now(),
+            attempt: 0,
+            message: format!("Signed out of {} ({}). Sign in again to carry on.", spec.name, account.label),
+        })
+    }
+
+    /// Whether this thread is currently waiting on a signed-out account, or its
+    /// subscription account is marked signed out from a usage check.
+    pub(super) fn thread_is_signed_out(&self, meta: &ThreadMeta) -> Option<Waiting> {
+        if meta.waiting.as_ref().is_some_and(|w| w.reason == WaitReason::SignedOut) {
+            return meta.waiting.clone();
+        }
+        let account_id = meta.account.as_deref().or_else(|| {
+            self.accounts
+                .iter()
+                .find(|account| {
+                    account.provider == meta.target.provider && account.kind == AccountKind::Subscription
+                })
+                .map(|account| account.id.as_str())
+        })?;
+        if self.usage_checks.signed_out.contains(account_id) {
+            return self.signed_out_waiting(meta);
+        }
+        None
+    }
+
+    /// Whether the next `Send` on this thread is Octet's own carry-on message.
+    pub(super) fn is_carry_sending(&self, thread: &str) -> bool {
+        self.carry.sending.contains(thread)
+    }
+
     /// Whether, and how long, to wait after this failure.
     fn wait_for(&self, thread: &str, meta: &ThreadMeta, failure: &Failure) -> Outcome {
+        if failure.kind == ErrorKind::Auth {
+            if meta.archived {
+                return Outcome::No(None);
+            }
+            return match self.signed_out_waiting(meta) {
+                Some(waiting) => Outcome::Wait(waiting),
+                None => Outcome::No(None),
+            };
+        }
         let reason = match failure.kind {
             ErrorKind::Limit if failure.lasting => {
                 let why = "This limit does not reset by itself, so Octet does not wait for it.";
@@ -263,6 +340,7 @@ impl Engine {
                     format!("Octet cannot reach {service}. It will try again in {}.", spoken(seconds)),
                 )
             }
+            WaitReason::SignedOut => return Outcome::No(None),
         };
         Outcome::Wait(Waiting { reason, until, since: now, attempt, message })
     }
@@ -336,6 +414,9 @@ impl Engine {
         waiting.sort_by_key(|(_, waiting, _)| waiting.until.unwrap_or(DateTime::<Utc>::MAX_UTC));
         let mut carried = false;
         for (thread, waiting, busy) in waiting {
+            if waiting.reason == WaitReason::SignedOut {
+                continue;
+            }
             match waiting.until {
                 Some(until) => {
                     if until <= now && !carried && !busy {
@@ -464,11 +545,60 @@ impl Engine {
         }
     }
 
+    /// Send Octet's own carry-on message on a thread without requiring an active
+    /// `meta.waiting` entry (used when resuming after sign-in).
+    pub(super) fn carry_on_send(&mut self, thread: &str) -> Result<()> {
+        self.carry.checks.remove(thread);
+        self.carry.sending.insert(thread.to_string());
+        let send =
+            Request::Send { thread: thread.to_string(), text: CARRY_ON.into(), attachments: Vec::new() };
+        match self.message(NOBODY, thread.to_string(), send) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.carry.sending.remove(thread);
+                Err(err)
+            }
+        }
+    }
+
+    /// After an account signs in again, resume every non-archived thread waiting
+    /// on that account with `WaitReason::SignedOut`: run any messages queued
+    /// while signed out, or send `CARRY_ON` if none were queued.
+    pub(super) fn resume_after_sign_in(&mut self, account_id: &str, provider: &str) {
+        let waiting_threads: Vec<(String, bool)> = self
+            .threads
+            .values()
+            .filter(|snapshot| {
+                !snapshot.meta.archived
+                    && snapshot.meta.waiting.as_ref().is_some_and(|w| w.reason == WaitReason::SignedOut)
+                    && (snapshot.meta.account.as_deref() == Some(account_id)
+                        || (snapshot.meta.account.is_none() && snapshot.meta.target.provider == provider))
+            })
+            .map(|snapshot| (snapshot.meta.id.clone(), !snapshot.queue.is_empty()))
+            .collect();
+        for (thread, has_queued) in waiting_threads {
+            self.carry.checks.remove(&thread);
+            if let Some(snapshot) = self.threads.get_mut(&thread) {
+                snapshot.meta.waiting = None;
+            }
+            self.saved(&thread);
+            if has_queued {
+                let _ = self.route(&thread);
+                let _ = self.command_runner(&thread, RunnerCommand::ResumeQueue, true);
+            } else {
+                let _ = self.carry_on_send(&thread);
+            }
+        }
+    }
+
     /// `ContinueNow`.
     pub(super) fn continue_now(&mut self, thread: &str) -> Result<Response> {
         let meta = &self.thread(thread)?.meta;
-        if meta.waiting.is_none() {
+        let Some(waiting) = meta.waiting.as_ref() else {
             bail!("This thread is not waiting to carry on.");
+        };
+        if waiting.reason == WaitReason::SignedOut {
+            bail!("Sign in again first, then Octet will carry on.");
         }
         if meta.status.is_busy() || self.preparing.contains_key(thread) {
             bail!("The thread is working already.");
@@ -518,8 +648,12 @@ impl Engine {
         if !before.wait_for_reset || self.settings.wait_for_reset {
             return;
         }
-        let on: Vec<String> =
-            self.threads.values().filter(|t| t.meta.waiting.is_some()).map(|t| t.meta.id.clone()).collect();
+        let on: Vec<String> = self
+            .threads
+            .values()
+            .filter(|t| t.meta.waiting.as_ref().is_some_and(|w| w.reason != WaitReason::SignedOut))
+            .map(|t| t.meta.id.clone())
+            .collect();
         for thread in on {
             self.cancel_wait(
                 &thread,
@@ -552,12 +686,19 @@ impl Engine {
             self.service_name(&meta)
         );
         self.cancel_wait(thread, Some(&why));
-        self.alert(Some(thread), &format!("Gave up waiting: {}", meta.title), &why);
+        self.alert_kind(
+            Some(thread),
+            octet_core::proto::AlertKind::Failed,
+            &format!("Gave up waiting: {}", meta.title),
+            &why,
+        );
     }
 
     /// Whether any thread waits to carry on (a reason for the engine to stay).
     pub(super) fn any_waiting(&self) -> bool {
-        self.threads.values().any(|snapshot| snapshot.meta.waiting.is_some())
+        self.threads
+            .values()
+            .any(|snapshot| snapshot.meta.waiting.as_ref().is_some_and(|w| w.reason != WaitReason::SignedOut))
     }
 
     /// One line of Octet's own in the thread. Its worker writes it when it

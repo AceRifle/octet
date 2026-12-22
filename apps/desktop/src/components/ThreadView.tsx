@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { threadNeedsSignIn } from "../lib/carryon";
 import { CLEAR_BUTTON, CLEAR_TEXT, CLEAR_TITLE } from "../lib/commands";
 import {
   detailsOpen,
@@ -15,6 +16,7 @@ import {
 } from "../lib/details";
 import { reviewFiles } from "../lib/diff";
 import { pathShown } from "../lib/format";
+import { isImeEvent } from "../lib/ime";
 import { NO_PROJECT, NO_PROJECT_DETAIL } from "../lib/noproject";
 import { FOLDER_NOT_FOUND } from "../lib/projectpages";
 import { findEntry } from "../lib/menu";
@@ -33,9 +35,11 @@ import {
   type Offered,
 } from "../lib/machines";
 import {
+  accountsOf,
   askToClear,
   can,
   canIn,
+  cancelWait,
   changesProjects,
   CLEAR,
   clearConversation,
@@ -49,12 +53,15 @@ import {
   renameThread,
   saveMemory,
   selectThread,
+  signIn,
   browserOf,
   canBrowse,
+  canSideQuestion,
   connectionOf,
   loadBrowser,
   setReviewing,
   showBrowser,
+  showSideQuestion,
   showTerminals,
   showsProjects,
   unarchiveThread,
@@ -66,7 +73,8 @@ import { ANSWER_ELSEWHERE } from "../lib/questions";
 import { threadNotes } from "../lib/transcript";
 import type { ThreadSnapshot } from "../lib/types";
 import { dragRegion, useWindowFrame } from "../lib/windowframe";
-import { browserButton, isBrowserShortcut } from "../lib/browser";
+import { browserButton } from "../lib/browser";
+import { matchesShortcut } from "../lib/shortcuts";
 import { BackButton } from "./Back";
 import { MissingMark, ProjectBadge, ShowListButton } from "./Sidebar";
 import { BrowserPane, browserHint } from "./BrowserPane";
@@ -75,6 +83,7 @@ import { ContinueDialog, useDestinations } from "./ContinueDialog";
 import { QuestionPanel } from "./QuestionPanel";
 import { DetailsCard } from "./DetailsCard";
 import { ReviewPane, useReview } from "./ReviewPane";
+import { SideQuestionPane } from "./SideQuestionPane";
 import { focusTerminalSoon, TerminalPane } from "./TerminalPane";
 import { Transcript } from "./Transcript";
 import { WaitCard } from "./WaitCard";
@@ -315,6 +324,9 @@ function Header({
   browserTabs,
   hasBrowser,
   onBrowser,
+  sideQuestionShown,
+  hasSideQuestion,
+  onSideQuestion,
   machine,
   offered,
   onContinue,
@@ -334,6 +346,9 @@ function Header({
   /** The thread's engine has a browser (or the thread already has tabs); else there is no button for one. */
   hasBrowser: boolean;
   onBrowser: () => void;
+  sideQuestionShown: boolean;
+  hasSideQuestion: boolean;
+  onSideQuestion: () => void;
   /** Continue the conversation on another computer; `null` when it cannot go anywhere from here. */
   onContinue: (() => void) | null;
   /** The other computer the thread is on; `undefined` for a thread of this one. */
@@ -458,6 +473,7 @@ function Header({
             aria-label="Thread title"
             onBlur={() => finish(true)}
             onKeyDown={(event) => {
+              if (isImeEvent(event)) return;
               if (event.key === "Enter") finish(true);
               if (event.key === "Escape") finish(false);
             }}
@@ -508,6 +524,15 @@ function Header({
             countLabel={`${terminals} open`}
             title={`Toggle terminal drawer${hints ? " (Ctrl+`)" : ""}`}
             onClick={onTerminal}
+          />
+        )}
+        {hasSideQuestion && (
+          <HeadButton
+            id="side-question-button"
+            icon="chat"
+            pressed={sideQuestionShown}
+            title="Side question"
+            onClick={onSideQuestion}
           />
         )}
         {/* A device that may only look sees the button too: it watches the AI's page. */}
@@ -620,6 +645,18 @@ function Thread({
 
   /** The other computer the thread is on, and what can be done with it from here. */
   const machine = useStore((state) => machineOf(state, meta.id));
+  const machineAccounts = useStore((state) => accountsOf(state, machine?.id ?? null));
+  const machineCaps = useStore((state) => (machine === undefined ? state.capabilities : (machine.capabilities ?? null)));
+  const providerName = useStore(
+    (state) =>
+      state.info?.providers.find((entry) => entry.id === meta.target.provider)?.name ??
+      state.catalog.find((entry) => entry.provider === meta.target.provider)?.name ??
+      meta.target.provider,
+  );
+  const signedOut = useMemo(
+    () => threadNeedsSignIn(meta, machineAccounts, machineCaps),
+    [meta, machineAccounts, machineCaps],
+  );
   const rights = useStore((state) => state.connect?.rights ?? null);
   const offered = offeredFor(machine, rights);
   /** Connect's copy of its computer is read: the conversation can be read, and continued elsewhere. */
@@ -691,12 +728,12 @@ function Thread({
   useEffect(() => {
     if (archived) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "`") {
+      if (matchesShortcut(event, "toggle_terminal")) {
         event.preventDefault();
         onShortcut.current();
       }
-      // Ctrl+' shows and hides the browser (also from inside its page).
-      if (isBrowserShortcut({ key: event.key, code: event.code, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, shiftKey: event.shiftKey })) {
+      // Shows and hides the browser (also from inside its page).
+      if (matchesShortcut(event, "toggle_browser")) {
         event.preventDefault();
         onBrowserShortcut.current();
       }
@@ -705,6 +742,22 @@ function Thread({
     return () => window.removeEventListener("keydown", onKey);
   }, [archived]);
 
+  const sideQuestionShown = useStore((state) => state.sideQuestionOpen) && !archived;
+  const hasSideQuestion = useStore((state) => canSideQuestion(state, thread)) && offered.change;
+  const toggleSideQuestion = () => {
+    if (!hasSideQuestion) return;
+    if (sideQuestionShown) {
+      showSideQuestion(false);
+      document.getElementById("side-question-button")?.focus();
+    } else {
+      if (narrow && terminalShown) showTerminals(meta.id, false);
+      showSideQuestion(true);
+    }
+  };
+  const closeSideQuestion = () => {
+    showSideQuestion(false);
+    document.getElementById("side-question-button")?.focus();
+  };
   const close = () => {
     setReviewing(false);
     document.getElementById("changes-button")?.focus();
@@ -713,7 +766,14 @@ function Thread({
     showBrowser(false);
     document.getElementById("browser-button")?.focus();
   };
-  const sidePane = browsing ? "browser" : reviewing && !copyRead ? "review" : null;
+  const sidePane =
+    sideQuestionShown && hasSideQuestion
+      ? "side-question"
+      : browsing
+        ? "browser"
+        : reviewing && !copyRead
+          ? "review"
+          : null;
 
   return (
     <div className="thread-view">
@@ -734,6 +794,9 @@ function Thread({
         browserTabs={browserTabs}
         hasBrowser={hasBrowser}
         onBrowser={toggleBrowser}
+        sideQuestionShown={sideQuestionShown}
+        hasSideQuestion={hasSideQuestion}
+        onSideQuestion={toggleSideQuestion}
         machine={machine}
         offered={offered}
         onContinue={canContinue ? () => setContinuing(true) : null}
@@ -742,7 +805,7 @@ function Thread({
         onDetails={toggleCard}
       />
       <div
-        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""}`}
+        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""}`}
       >
         <div className={`thread-chat ${beside && cardOpen ? "thread-chat-beside" : ""}`} ref={chat}>
           {copyNote !== null && (
@@ -765,7 +828,53 @@ function Thread({
           />
           <div className="thread-foot">
             {/* Waiting to carry on by itself: at the end of the conversation, over the message box. */}
-            <WaitCard thread={meta.id} change={offered.change} reached={offered.send} />
+            {signedOut !== null ? (
+              <section className="wait-card" aria-label="Signed out">
+                <div className="wait-card-box">
+                  <div className="wait-card-head">
+                    <Icon name="user" size={15} />
+                    <span className="wait-card-title">Signed out</span>
+                  </div>
+                  <p className="wait-card-text">
+                    {signedOut.waiting?.message.trim() ||
+                      `${providerName} (${signedOut.label}) is signed out. Sign in again to carry on.`}
+                  </p>
+                  <p className="wait-card-when">
+                    Messages you send meanwhile will wait and go through once you sign in.
+                  </p>
+                  {offered.change && (
+                    <div className="wait-card-actions">
+                      <Button
+                        kind="primary"
+                        size="small"
+                        disabled={!offered.send}
+                        onClick={() =>
+                          void signIn(signedOut.provider, false, {
+                            machine: machine?.id ?? null,
+                            again: signedOut.accountId,
+                          })
+                        }
+                      >
+                        Sign in again
+                      </Button>
+                      {signedOut.waiting !== null && (
+                        <Button
+                          kind="quiet"
+                          size="small"
+                          title="Dismiss this signed-out wait"
+                          disabled={!offered.send}
+                          onClick={() => void cancelWait(meta.id)}
+                        >
+                          Cancel
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            ) : (
+              <WaitCard thread={meta.id} change={offered.change} reached={offered.send} />
+            )}
             {offered.change || (copyRead && rights !== "look") ? (
               <Composer thread={thread} />
             ) : (
@@ -798,6 +907,7 @@ function Thread({
         {sidePane === "review" && <ReviewPane thread={thread} review={review} offered={offered} onClose={close} />}
         {/* (A pane of its own per thread: what was typed in the address of one is not shown in another's.) */}
         {sidePane === "browser" && <BrowserPane key={meta.id} thread={thread} onClose={closeBrowser} />}
+        {sidePane === "side-question" && <SideQuestionPane key={meta.id} thread={thread} onClose={closeSideQuestion} />}
       </div>
       {terminalShown && offered.change && <TerminalPane thread={meta.id} />}
       {continuing && <ContinueDialog thread={meta.id} onClose={() => setContinuing(false)} />}
@@ -814,6 +924,7 @@ export function ThreadView() {
     () => () => {
       setReviewing(false);
       showBrowser(false);
+      showSideQuestion(false);
     },
     [],
   );

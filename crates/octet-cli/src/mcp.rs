@@ -57,8 +57,17 @@ const STILL_WORKING: Duration = Duration::from_secs(20);
 const ENGINE_AWAY: Duration = Duration::from_secs(90);
 
 pub(crate) type Out = mpsc::UnboundedSender<Value>;
+
+/// A sub-agent or waited-on thread (local or on a remote Connect machine)
+/// tracked by the MCP request ID that is waiting on it.
+#[derive(Clone, Debug)]
+pub(crate) struct RunningTarget {
+    pub thread: String,
+    pub machine: Option<String>,
+}
+
 /// The sub-agents (or waited-on threads) at work, by the request that started each.
-pub(crate) type Running = Arc<Mutex<HashMap<String, String>>>;
+pub(crate) type Running = Arc<Mutex<HashMap<String, RunningTarget>>>;
 
 /// `delegate` says whether the tool for starting sub-agents is offered.
 pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> {
@@ -126,12 +135,12 @@ pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> 
     }
 
     // The AI's program has gone, so nobody is waiting for these any more.
-    let left: Vec<String> = lock(&running).drain().map(|(_, child)| child).collect();
+    let left: Vec<RunningTarget> = lock(&running).drain().map(|(_, target)| target).collect();
     stop(paths, left).await;
     Ok(())
 }
 
-pub(crate) fn lock(running: &Running) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+pub(crate) fn lock(running: &Running) -> std::sync::MutexGuard<'_, HashMap<String, RunningTarget>> {
     running.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -151,13 +160,28 @@ async fn thread_is_read_only(paths: &Paths, thread: &str) -> bool {
     found.await.unwrap_or(false)
 }
 
-async fn stop(paths: &Paths, children: Vec<String>) {
+async fn stop(paths: &Paths, children: Vec<RunningTarget>) {
     if children.is_empty() {
         return;
     }
-    if let Ok(Some((client, _))) = octet_engine::client::connect_existing(paths).await {
-        for child in children {
-            let _ = client.interrupt(&child).await;
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    for target in children {
+        match target.machine {
+            None => local.push(target.thread),
+            Some(machine) => remote.push((machine, target.thread)),
+        }
+    }
+    if !local.is_empty() {
+        if let Ok(Some((client, _))) = octet_engine::client::connect_existing(paths).await {
+            for child in local {
+                let _ = client.interrupt(&child).await;
+            }
+        }
+    }
+    for (machine, child) in remote {
+        if let Ok(Some(conn)) = crate::reach::connect_machine(paths, &machine, false).await {
+            let _ = conn.client.interrupt(&child).await;
         }
     }
 }
@@ -728,7 +752,7 @@ async fn call(
         let child =
             client.delegate(thread, text("agent"), text("model"), text("effort"), &prompt).await?.meta.id;
         let key = id.to_string();
-        lock(running).insert(key.clone(), child.clone());
+        lock(running).insert(key.clone(), RunningTarget { thread: child.clone(), machine: None });
         let progress = params["_meta"]["progressToken"].clone();
         let report = watch(paths, client, &mut notifications, &child, &progress, out).await;
         lock(running).remove(&key);
@@ -741,16 +765,63 @@ async fn call(
     json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
 }
 
-/// What a sub-agent has to show for itself so far.
-#[derive(Default)]
+/// Options for watching a local or remote thread until its turn completes.
+pub(crate) struct WatchOptions<'a> {
+    pub start_seq: u64,
+    /// Label used in status/error messages (`"sub-agent"` or `"thread"`).
+    pub subject: &'a str,
+    /// When `Some`, the thread lives on this remote Connect machine (do not
+    /// reconnect to the local engine if the stream closes).
+    pub machine: Option<&'a str>,
+    /// When `Some(text)`, ignore events from an earlier in-flight turn until a
+    /// non-steer `UserMessage` matching `text` starts our queued turn.
+    pub awaiting_user_message: Option<&'a str>,
+}
+
+/// What a sub-agent or watched thread has to show for itself so far.
 struct Report {
+    subject: String,
+    awaiting: Option<String>,
     answer: Option<String>,
     problem: Option<String>,
 }
 
+impl Default for Report {
+    fn default() -> Self {
+        Self::new("sub-agent", None)
+    }
+}
+
 impl Report {
-    /// Takes one event in; returns the result once the sub-agent is done.
+    fn new(subject: &str, awaiting_user_message: Option<&str>) -> Self {
+        Self {
+            subject: subject.to_string(),
+            awaiting: awaiting_user_message.map(|s| s.trim().to_string()),
+            answer: None,
+            problem: None,
+        }
+    }
+
+    /// Takes one event in; returns the result once the watched turn is done.
     fn note(&mut self, kind: &EventKind) -> Option<(String, bool)> {
+        if let Some(expected) = &self.awaiting {
+            match kind {
+                EventKind::UserMessage { text, steer: false, .. } if text.trim() == expected.as_str() => {
+                    self.awaiting = None;
+                }
+                EventKind::TurnCompleted { stop: StopReason::Failed | StopReason::Interrupted, .. } => {
+                    return Some((
+                        format!(
+                            "The {}'s earlier turn stopped before the queued message could run.",
+                            self.subject
+                        ),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+            return None;
+        }
         match kind {
             EventKind::AssistantMessage { text } => self.answer = Some(text.clone()),
             EventKind::Error { message, .. } => self.problem = Some(message.clone()),
@@ -759,19 +830,20 @@ impl Report {
                     Some(answer) => format!("{lead}\n\nBefore that it said:\n\n{answer}"),
                     None => lead,
                 };
+                let subject = &self.subject;
                 return Some(match stop {
                     StopReason::Completed => (
                         self.answer
                             .clone()
-                            .unwrap_or_else(|| "The sub-agent finished without a report.".into()),
+                            .unwrap_or_else(|| format!("The {subject} finished without a report.")),
                         false,
                     ),
                     StopReason::Failed => {
                         let why = self.problem.as_deref().unwrap_or("no reason was given");
-                        (said(format!("The sub-agent stopped with a problem: {why}")), true)
+                        (said(format!("The {subject} stopped with a problem: {why}")), true)
                     }
                     StopReason::Interrupted => {
-                        (said("The sub-agent was stopped before it finished.".into()), true)
+                        (said(format!("The {subject} was stopped before it finished.")), true)
                     }
                 });
             }
@@ -781,7 +853,7 @@ impl Report {
     }
 }
 
-/// Follow a thread until its turn ends (from sequence 0).
+/// Follow a sub-agent thread until its turn ends (from sequence 0).
 async fn watch(
     paths: &Paths,
     client: Client,
@@ -790,22 +862,37 @@ async fn watch(
     progress: &Value,
     out: &Out,
 ) -> Result<(String, bool)> {
-    watch_from(paths, client, notifications, child, 0, progress, out).await
+    watch_from(
+        paths,
+        client,
+        notifications,
+        child,
+        WatchOptions { start_seq: 0, subject: "sub-agent", machine: None, awaiting_user_message: None },
+        progress,
+        out,
+    )
+    .await
 }
 
-/// Follow a thread from `start_seq` until its turn ends.
+/// Follow a thread from `options.start_seq` until its turn ends.
 pub(crate) async fn watch_from(
     paths: &Paths,
     mut client: Client,
     notifications: &mut Notifications,
     child: &str,
-    start_seq: u64,
+    options: WatchOptions<'_>,
     progress: &Value,
     out: &Out,
 ) -> Result<(String, bool)> {
-    let mut report = Report::default();
-    let mut next_seq = start_seq;
+    let mut report = Report::new(options.subject, options.awaiting_user_message);
+    let mut next_seq = options.start_seq;
     let mut ticks = 0u64;
+    let deleted_msg = if options.subject == "sub-agent" {
+        "The sub-agent's thread was deleted before it finished.".to_string()
+    } else {
+        format!("The {} was deleted before it finished.", options.subject)
+    };
+    let working_msg = format!("The {} is still working.", options.subject);
     loop {
         let (_, stored) = client.subscribe(child, next_seq).await?;
         for event in &stored {
@@ -829,18 +916,50 @@ pub(crate) async fn watch_from(
                 }
                 // Deleted while it worked: there is no answer to wait for.
                 Ok(Some(Notification::ThreadDeleted { thread })) if thread == child => {
-                    return Ok(("The sub-agent's thread was deleted before it finished.".to_string(), true));
+                    return Ok((deleted_msg, true));
+                }
+                // Silent helper watchdog fired once: forward a clear progress notice.
+                Ok(Some(Notification::HelperSilent {
+                    child: silent_child,
+                    title,
+                    silent_secs,
+                    started,
+                    ..
+                })) if silent_child == child => {
+                    ticks += 1;
+                    if !progress.is_null() {
+                        let message = if started {
+                            format!("Sub-agent `{title}` has been silent for {silent_secs}s.")
+                        } else {
+                            format!("Sub-agent `{title}` has not started after {silent_secs}s.")
+                        };
+                        let _ = out.send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": progress,
+                                "progress": ticks,
+                                "message": message
+                            }
+                        }));
+                    }
                 }
                 Ok(Some(_)) => {}
-                // The engine went away, most likely to be replaced by a newer
-                // version. The sub-agent works on; pick it up again.
-                Ok(None) => break,
+                // The engine or Connect stream went away.
+                Ok(None) => {
+                    if let Some(machine_name) = options.machine {
+                        bail!(
+                            "The connection to {machine_name} was lost while waiting for thread `{child}`."
+                        );
+                    }
+                    break;
+                }
                 Err(_) => {
                     ticks += 1;
                     if !progress.is_null() {
                         let _ = out.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress",
                             "params": { "progressToken": progress, "progress": ticks,
-                                        "message": "The sub-agent is still working." } }));
+                                        "message": working_msg } }));
                     }
                 }
             }
@@ -855,7 +974,10 @@ pub(crate) async fn watch_from(
                     break;
                 }
                 Err(err) if tokio::time::Instant::now() >= give_up => {
-                    return Err(err.context("Octet's engine stopped while the sub-agent was working"));
+                    return Err(err.context(format!(
+                        "Octet's engine stopped while the {} was working",
+                        options.subject
+                    )));
                 }
                 Err(_) => {}
             }
@@ -1003,5 +1125,32 @@ mod tests {
         let (text, failed) =
             report.note(&EventKind::TurnCompleted { stop: StopReason::Failed, usage: None }).unwrap();
         assert!(failed && text.contains("out of usage") && text.contains("half done"));
+    }
+
+    #[test]
+    fn report_waits_for_queued_user_message_before_completing() {
+        let mut report = Report::new("thread", Some("queued task"));
+        // Earlier in-flight turn's output and completion are ignored.
+        assert!(report.note(&EventKind::AssistantMessage { text: "old reply".into() }).is_none());
+        assert!(report
+            .note(&EventKind::TurnCompleted { stop: StopReason::Completed, usage: None })
+            .is_none());
+        // Now our queued message starts its turn.
+        assert!(report.note(&EventKind::said("queued task", false, Vec::new())).is_none());
+        assert!(report.note(&EventKind::AssistantMessage { text: "new reply".into() }).is_none());
+        let done = report.note(&EventKind::TurnCompleted { stop: StopReason::Completed, usage: None });
+        assert_eq!(done, Some(("new reply".into(), false)));
+
+        // If the earlier turn is interrupted before our queued message starts, fail cleanly.
+        let mut held = Report::new("thread", Some("queued task"));
+        let (msg, failed) =
+            held.note(&EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None }).unwrap();
+        assert!(failed && msg.contains("earlier turn stopped"), "{msg}");
+
+        // Subject label is respected when no message was produced.
+        let mut empty = Report::new("thread", None);
+        let (msg, failed) =
+            empty.note(&EventKind::TurnCompleted { stop: StopReason::Completed, usage: None }).unwrap();
+        assert!(!failed && msg == "The thread finished without a report.", "{msg}");
     }
 }

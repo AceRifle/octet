@@ -38,6 +38,9 @@ pub(super) struct SignIn {
     /// The id of another machine's account this sign-in is for: the new
     /// account gets it, when it is signed in as the same name.
     wanted: Option<String>,
+    /// The id of an existing account on this computer being signed in again,
+    /// in its own folder.
+    again: Option<String>,
     /// To the vendor's program: a code, or "give up".
     input: mpsc::UnboundedSender<Input>,
     /// The window that asked, when it can follow a sign-in that changes
@@ -57,6 +60,7 @@ impl Engine {
         self.sign_ins.values().any(|sign_in| sign_in.provider == provider)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sign_in_start(
         &mut self,
         reply: Reply,
@@ -65,6 +69,7 @@ impl Engine {
         device: bool,
         wanted: Option<String>,
         code_free: bool,
+        again: Option<String>,
     ) -> Result<Option<Response>> {
         let Some(spec) = resolve_provider(provider) else {
             bail!("Octet does not know a subscription called `{provider}`.");
@@ -85,23 +90,45 @@ impl Engine {
         let shared_login = !spec.has_profiles();
         // Signing in here to an account of another machine's: under its id.
         let wanted = wanted.map(|id| id.trim().to_string());
-        if let Some(id) = &wanted {
-            let plain = !id.is_empty()
-                && id.len() <= 128
-                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-            if !plain {
-                bail!("`{id}` is not an account id Octet can use.");
-            }
-            if let Some(here) = self.accounts.iter().find(|account| account.id == *id) {
-                bail!("This computer already has that account (“{}”).", here.label);
-            }
-            if let Some(other) = self.elsewhere_as(id) {
-                if other.provider != spec.id {
-                    let theirs = provider_name(&other.provider).unwrap_or(&other.provider);
-                    bail!("That account is a {theirs} account, not a {} one.", spec.name);
+        let again = again.map(|id| id.trim().to_string());
+        let again_target = match again {
+            Some(id) => {
+                if wanted.is_some() {
+                    bail!(
+                        "Give either the account to sign in again or another computer's account, not both."
+                    );
                 }
+                let existing = self.account_here(&id)?;
+                if existing.kind == AccountKind::ApiKey {
+                    bail!("“{}” is an API key: there is no sign-in to do again.", existing.label);
+                }
+                if existing.provider != spec.id {
+                    let theirs = provider_name(&existing.provider).unwrap_or(&existing.provider);
+                    bail!("“{}” is a {theirs} account, not a {} one.", existing.label, spec.name);
+                }
+                Some((existing.id.clone(), existing.profile_dir.clone()))
             }
-        }
+            None => {
+                if let Some(id) = &wanted {
+                    let plain = !id.is_empty()
+                        && id.len() <= 128
+                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    if !plain {
+                        bail!("`{id}` is not an account id Octet can use.");
+                    }
+                    if let Some(here) = self.accounts.iter().find(|account| account.id == *id) {
+                        bail!("This computer already has that account (“{}”).", here.label);
+                    }
+                    if let Some(other) = self.elsewhere_as(id) {
+                        if other.provider != spec.id {
+                            let theirs = provider_name(&other.provider).unwrap_or(&other.provider);
+                            bail!("That account is a {theirs} account, not a {} one.", spec.name);
+                        }
+                    }
+                }
+                None
+            }
+        };
         // One at a time per program: a second one would fight the first
         // (Codex listens on one fixed port). The older one makes way.
         let older: Vec<String> = self
@@ -120,10 +147,19 @@ impl Engine {
         }
 
         let id = octet_core::new_id();
-        let account = octet_core::new_id();
-        // (The login's folder is never named after an id from elsewhere.) A
-        // program with one sign-in for the computer keeps it where it keeps it.
-        let profile_dir = (!shared_login).then(|| self.paths.profile_dir(&account));
+        let (account, profile_dir, again) = match again_target {
+            Some((existing_id, existing_profile)) => {
+                let profile_dir = (!shared_login).then_some(existing_profile).flatten();
+                (existing_id.clone(), profile_dir, Some(existing_id))
+            }
+            None => {
+                let account = octet_core::new_id();
+                // (The login's folder is never named after an id from elsewhere.) A
+                // program with one sign-in for the computer keeps it where it keeps it.
+                let profile_dir = (!shared_login).then(|| self.paths.profile_dir(&account));
+                (account, profile_dir, None)
+            }
+        };
         let scratch = self.paths.root().join("sign-in").join(&id);
         let helper = proc::current_binary(&self.paths);
         let temp_root = self.paths.program_temp_dir();
@@ -176,9 +212,13 @@ impl Engine {
         };
         // Should the engine end without tidying up (a crash, the power),
         // the next one finds here which folder belonged to a sign-in.
-        let noted = std::fs::create_dir_all(&scratch).and_then(|()| match &profile_dir {
-            Some(folder) => std::fs::write(scratch.join(FOLDER_NOTE), folder.to_string_lossy().as_bytes()),
-            None => Ok(()),
+        // Never written for a sign-in of an existing account (`again`): its
+        // folder is never swept.
+        let noted = std::fs::create_dir_all(&scratch).and_then(|()| match (&again, &profile_dir) {
+            (None, Some(folder)) => {
+                std::fs::write(scratch.join(FOLDER_NOTE), folder.to_string_lossy().as_bytes())
+            }
+            _ => Ok(()),
         });
         if let Err(err) = noted {
             eprintln!("[{}] could not make a folder for a sign-in: {err}", Utc::now());
@@ -190,8 +230,13 @@ impl Engine {
                 account,
                 profile_dir,
                 scratch,
-                label: label.map(|label| label.trim().to_string()).filter(|label| !label.is_empty()),
+                label: if again.is_some() {
+                    None
+                } else {
+                    label.map(|label| label.trim().to_string()).filter(|label| !label.is_empty())
+                },
                 wanted,
+                again,
                 input,
                 follows: code_free.then_some(reply.conn),
                 reply: Some(reply),
@@ -251,9 +296,18 @@ impl Engine {
             Err(why) => Err(why),
         };
         if let (Err(_), Some(folder)) = (&added, &sign_in.profile_dir) {
-            // Nobody signed in: the folder made for the login goes again
-            // (as a link, should anything in it be one).
-            let _ = octet_core::folder_link::remove_tree(folder);
+            let remove = match &sign_in.again {
+                None => true,
+                Some(account_id) => {
+                    !self.accounts.iter().any(|account| account.id == *account_id)
+                        && folder.starts_with(self.paths.profiles_dir())
+                }
+            };
+            if remove {
+                // Nobody signed in (or the account was removed meanwhile):
+                // the folder goes (as a link, should anything in it be one).
+                let _ = octet_core::folder_link::remove_tree(folder);
+            }
         }
         if sign_in.cancelled {
             // Whoever gave it up was told then.
@@ -275,6 +329,7 @@ impl Engine {
                     Ok((account, note)) => (Some(account), None, note),
                     Err(why) => (None, Some(why), None),
                 };
+                let resumed = account.as_ref().map(|account| (account.id.clone(), account.provider.clone()));
                 self.broadcast(&Notification::SignInDone {
                     id: id.to_string(),
                     provider: sign_in.provider,
@@ -282,6 +337,9 @@ impl Engine {
                     error,
                     note,
                 });
+                if let Some((account_id, provider)) = resumed {
+                    self.resume_after_sign_in(&account_id, &provider);
+                }
             }
         }
     }
@@ -290,6 +348,42 @@ impl Engine {
     /// not become the other machine's account it was meant to be.
     fn sign_in_account(&mut self, sign_in: &SignIn, identity: String) -> Result<(Account, Option<String>)> {
         let spec = resolve_provider(&sign_in.provider).ok_or_else(|| anyhow!("unknown provider"))?;
+        if let Some(again_id) = &sign_in.again {
+            let Some(mut account) = self.accounts.iter().find(|account| account.id == *again_id).cloned()
+            else {
+                bail!("The account was removed while it was being signed in again, so nothing was changed.");
+            };
+            let old = account.identity.clone();
+            let note = match old.as_deref() {
+                Some(old) => match (signed_in_name(old), signed_in_name(&identity)) {
+                    (Some(old_name), Some(new_name)) if !same_sign_in(old, &identity) => {
+                        account.usage.clear();
+                        account.exhausted_until = None;
+                        account.limit_resets_at = None;
+                        account.usage_checked_at = None;
+                        account.plan = None;
+                        let old_who = old.split(" (").next().unwrap_or(old).trim();
+                        let new_who = identity.split(" (").next().unwrap_or(&identity).trim();
+                        if account.label == old_who
+                            && !new_who.is_empty()
+                            && !self
+                                .accounts
+                                .iter()
+                                .any(|other| other.id != account.id && other.label == new_who)
+                        {
+                            account.label = new_who.to_string();
+                        }
+                        Some(format!("It is now signed in as {new_name}, not as {old_name}."))
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            account.identity = Some(identity);
+            let shown = self.add_account(account)?;
+            self.usage_ask_now(&shown.id);
+            return Ok((shown, note));
+        }
         // One sign-in for the whole computer, whose account is here already
         // (or was connected meanwhile, from a terminal say): signed in
         // again, it is that account still.
@@ -357,6 +451,7 @@ impl Engine {
             plan: None,
             spend: None,
             signed_out: false,
+            usage_check_failed: false,
         })?;
         Ok((account, note))
     }
@@ -377,6 +472,19 @@ impl Engine {
     pub(super) fn sign_in_cancel(&mut self, id: &str) -> Response {
         self.sign_in_give_up(id, None);
         Response::Ok
+    }
+
+    /// Give up every sign-in that is signing `account` in again.
+    pub(super) fn sign_ins_of_account_stop(&mut self, account: &str) {
+        let ids: Vec<String> = self
+            .sign_ins
+            .iter()
+            .filter(|(_, sign_in)| sign_in.again.as_deref() == Some(account) && !sign_in.cancelled)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.sign_in_give_up(&id, Some("The account was removed."));
+        }
     }
 
     /// Stop a sign-in. Its folder goes once the vendor's program has
@@ -416,8 +524,10 @@ impl Engine {
         for sign_in in left {
             let _ = tokio::time::timeout(STOP_LIMIT, sign_in.task).await;
             let _ = std::fs::remove_dir_all(&sign_in.scratch);
-            if let Some(folder) = &sign_in.profile_dir {
-                let _ = octet_core::folder_link::remove_tree(folder);
+            if sign_in.again.is_none() {
+                if let Some(folder) = &sign_in.profile_dir {
+                    let _ = octet_core::folder_link::remove_tree(folder);
+                }
             }
         }
     }

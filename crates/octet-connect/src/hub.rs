@@ -307,6 +307,7 @@ fn log(line: std::fmt::Arguments<'_>) {
 
 /// The longest title and text of an alert the hub passes on (characters);
 /// more is cut.
+const ALERT_ID: usize = 64;
 const ALERT_TITLE: usize = 300;
 const ALERT_TEXT: usize = 2000;
 
@@ -964,16 +965,41 @@ impl State {
         }
     }
 
-    /// A machine's engine said `alert`: every window that asked hears it,
-    /// except the machine's own. Nothing of it is kept.
-    fn pass_alert(&self, machine: &str, thread: Option<String>, title: String, text: String) {
-        let message =
-            Down::Alert { machine: machine.to_string(), name: self.name_of(machine), thread, title, text };
+    /// A machine's engine said `alert`: every window device that asked hears it
+    /// once (on its newest listening connection), except the machine's own.
+    /// Nothing of it is kept.
+    fn pass_alert(
+        &self,
+        machine: &str,
+        id: Option<String>,
+        thread: Option<String>,
+        title: String,
+        text: String,
+    ) {
+        let message = Down::Alert {
+            id,
+            machine: machine.to_string(),
+            name: self.name_of(machine),
+            thread,
+            title,
+            text,
+        };
         let Ok(text) = serde_json::to_string(&message) else { return };
-        for conn in self.conns.values() {
+        let mut newest: HashMap<&str, (u64, &Conn)> = HashMap::new();
+        for (&conn_id, conn) in &self.conns {
             if conn.kind == Kind::Window && conn.alerts && conn.device != machine {
-                conn.out.send_text(text.clone());
+                newest
+                    .entry(conn.device.as_str())
+                    .and_modify(|best| {
+                        if conn_id > best.0 {
+                            *best = (conn_id, conn);
+                        }
+                    })
+                    .or_insert((conn_id, conn));
             }
+        }
+        for (_, conn) in newest.into_values() {
+            conn.out.send_text(text.clone());
         }
     }
 
@@ -1748,13 +1774,14 @@ impl State {
             }
             // An alert of a machine's engine: from its own machine
             // connection only. The machine is the connection's.
-            Up::Alert { thread, title, text } => {
+            Up::Alert { id: alert_id, thread, title, text } => {
                 let device = conn.device.clone();
                 if conn.kind != Kind::Machine || self.machines.get(&device) != Some(&id) {
                     return;
                 }
+                let alert_id = alert_id.map(|value| cut(value, ALERT_ID)).filter(|value| !value.is_empty());
                 let thread = thread.filter(|thread| wire::plain_id(thread));
-                self.pass_alert(&device, thread, cut(title, ALERT_TITLE), cut(text, ALERT_TEXT));
+                self.pass_alert(&device, alert_id, thread, cut(title, ALERT_TITLE), cut(text, ALERT_TEXT));
             }
             // The greeting is over; these mean nothing here.
             Up::Hello { .. } | Up::Knock { .. } | Up::Proof { .. } | Up::Join { .. } => {}

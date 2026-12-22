@@ -493,6 +493,7 @@ mod tests {
             plan: None,
             spend: None,
             signed_out: false,
+            usage_check_failed: false,
         };
         let total = |provider: &str, account: Option<&str>, cost_usd| UsageTotal {
             provider: provider.into(),

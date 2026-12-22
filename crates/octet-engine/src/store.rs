@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use octet_core::model::Account;
+use octet_core::model::{Account, ThreadDraft};
 use octet_core::proto::ThreadSnapshot;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -57,7 +57,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS usage_by_time   ON usage (ts);
              CREATE TABLE IF NOT EXISTS requests (
                  id INTEGER PRIMARY KEY, scope TEXT NOT NULL, request_id TEXT NOT NULL,
-                 fingerprint TEXT NOT NULL, answer TEXT NULL, UNIQUE (scope, request_id));",
+                 fingerprint TEXT NOT NULL, answer TEXT NULL, UNIQUE (scope, request_id));
+             CREATE TABLE IF NOT EXISTS thread_drafts (
+                 thread_id TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at TEXT NOT NULL);",
         )?;
         Ok(Self { db })
     }
@@ -230,15 +232,62 @@ impl Store {
         self.put("threads", &thread.meta.id, thread)
     }
 
-    /// Forget a thread for good: its row, and the named requests remembered
-    /// with it, together. The turns it used stay in `usage`: they were
-    /// spent, and the history of what was spent stays true.
+    /// Forget a thread for good: its row, its unsent draft, and the named
+    /// requests remembered with it, together. The turns it used stay in
+    /// `usage`: they were spent, and the history of what was spent stays true.
     pub fn delete_thread(&self, id: &str) -> Result<()> {
         let all = self.db.unchecked_transaction()?;
         all.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
         all.execute("DELETE FROM requests WHERE scope = ?1", params![id])?;
+        all.execute("DELETE FROM thread_drafts WHERE thread_id = ?1", params![id])?;
         all.commit()?;
         Ok(())
+    }
+
+    // ───────────────────────── synced thread drafts ─────────────────────────
+
+    /// Read a thread's stored draft row (including an empty tombstone).
+    pub fn thread_draft(&self, thread_id: &str) -> Result<Option<(String, DateTime<Utc>)>> {
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT text, updated_at FROM thread_drafts WHERE thread_id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((text, ts)) = row else { return Ok(None) };
+        let Ok(parsed) = DateTime::parse_from_rfc3339(&ts) else { return Ok(None) };
+        Ok(Some((text, parsed.with_timezone(&Utc))))
+    }
+
+    /// Persist a thread's unsent draft (or empty tombstone) with its timestamp.
+    pub fn put_thread_draft(&self, thread_id: &str, text: &str, updated_at: DateTime<Utc>) -> Result<()> {
+        let ts = updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        self.db.execute(
+            "INSERT INTO thread_drafts (thread_id, text, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET text = ?2, updated_at = ?3",
+            params![thread_id, text, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Load all non-empty synced drafts for hydrating thread snapshots on startup.
+    pub fn thread_drafts(&self) -> Result<HashMap<String, ThreadDraft>> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT thread_id, text, updated_at FROM thread_drafts WHERE text != ''")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (thread_id, text, ts) = row?;
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(&ts) {
+                out.insert(thread_id, ThreadDraft { text, updated_at: parsed.with_timezone(&Utc) });
+            }
+        }
+        Ok(out)
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
@@ -312,11 +361,17 @@ mod tests {
                 title_auto: false,
                 no_project: false,
                 asks_question: false,
+                last_stop: None,
+                extra_dirs: Vec::new(),
+                side_of: None,
+                side_history_seq: None,
+                muted: false,
             },
             queue: Vec::new(),
             usage: None,
             // A held queue is still held when Octet starts again.
             queue_held: true,
+            draft: None,
         };
         let account = Account {
             id: "a1".into(),
@@ -337,6 +392,7 @@ mod tests {
             plan: None,
             spend: None,
             signed_out: false,
+            usage_check_failed: false,
         };
         {
             let store = Store::open(&path).unwrap();
@@ -480,5 +536,30 @@ mod tests {
         assert_eq!(costs.get("a1"), Some(&1.0));
         assert_eq!(costs.get("a2"), Some(&2.5));
         assert!(!costs.contains_key("a3"));
+    }
+
+    #[test]
+    fn remembers_thread_drafts_tombstones_and_cleans_up_on_delete() {
+        let dir = std::env::temp_dir().join(format!("octet-store-drafts-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("octet.db")).unwrap();
+
+        let t1 = Utc::now();
+        store.put_thread_draft("th-1", "hello draft", t1).unwrap();
+        assert_eq!(store.thread_draft("th-1").unwrap(), Some(("hello draft".into(), t1)));
+        assert_eq!(
+            store.thread_drafts().unwrap().get("th-1"),
+            Some(&ThreadDraft { text: "hello draft".into(), updated_at: t1 })
+        );
+
+        // Empty text acts as a tombstone: kept by `thread_draft`, omitted by `thread_drafts`.
+        let t2 = t1 + chrono::Duration::seconds(5);
+        store.put_thread_draft("th-1", "", t2).unwrap();
+        assert_eq!(store.thread_draft("th-1").unwrap(), Some((String::new(), t2)));
+        assert!(!store.thread_drafts().unwrap().contains_key("th-1"));
+
+        // Deleting a thread cleans up its draft row.
+        store.delete_thread("th-1").unwrap();
+        assert_eq!(store.thread_draft("th-1").unwrap(), None);
     }
 }

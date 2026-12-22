@@ -8,6 +8,7 @@ import type { ITheme, Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
 import { pathShown } from "../lib/format";
+import { matchesShortcut } from "../lib/shortcuts";
 import { useNarrow } from "../lib/narrow";
 import { dragRegion, useWindowFrame } from "../lib/windowframe";
 import {
@@ -180,8 +181,8 @@ export async function makeTerminal(keys?: (event: KeyboardEvent) => boolean): Pr
     const key = event.key.toLowerCase();
     const command = event.ctrlKey && !event.altKey && !event.metaKey;
     const macCommand = event.metaKey && !event.ctrlKey && !event.altKey;
-    // Ctrl+`: hide the terminals (handled by the thread).
-    if (command && key === "`") return false;
+    // Toggle terminal shortcut: hide the terminals (handled by the thread).
+    if (matchesShortcut(event, "toggle_terminal")) return false;
     // Ctrl+C (with selection/Shift) or Cmd+C (macOS) copies; bare Ctrl+C sends SIGINT.
     if ((command && key === "c" && (event.shiftKey || term.hasSelection())) || (macCommand && key === "c" && term.hasSelection())) {
       const selected = term.getSelection();

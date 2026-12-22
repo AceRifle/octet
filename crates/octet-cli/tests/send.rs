@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::connect::*;
 use common::*;
 use octet_core::event::{EventKind, StopReason};
-use octet_core::model::{PermissionMode, ThreadStatus};
+use octet_core::model::{PermissionMode, ThreadStatus, WaitReason};
 
 /// What one run of `octet` gave: its exit code, standard output, standard error.
 struct Said {
@@ -152,10 +152,23 @@ async fn a_failure_a_wait_and_mistakes_have_their_own_endings() {
     let account = h.account("claude", "main").await;
     let thread = h.thread().await;
 
-    let said = send(&h, &[&thread, "[auth] try it", "--wait"]).await;
+    h.set_failing(&account, Some("billing"));
+    let said = send(&h, &[&thread, "try it", "--wait"]).await;
     assert_eq!(said.code, Some(1), "{said:?}");
-    assert!(said.err.contains("Not logged in"), "{said:?}");
+    assert!(h.snapshot(&thread).await.meta.waiting.is_none());
+    h.set_failing(&account, None);
     h.wait_for(&thread, |snapshot| !snapshot.meta.status.is_busy()).await;
+
+    let said = send(&h, &[&thread, "[auth] try it", "--wait"]).await;
+    assert_eq!(said.code, Some(3), "{said:?}");
+    assert!(said.err.contains("Not logged in"), "{said:?}");
+    assert!(said.err.contains("Octet is waiting for you to sign in again"), "{said:?}");
+    assert!(!said.err.contains("/continue"), "{said:?}");
+    assert_eq!(
+        h.snapshot(&thread).await.meta.waiting.as_ref().map(|w| w.reason),
+        Some(WaitReason::SignedOut)
+    );
+    h.client.cancel_wait(&thread).await.unwrap();
 
     h.set_failing(&account, Some("overloaded"));
     let said = send(&h, &[&thread, "hello again", "--wait"]).await;

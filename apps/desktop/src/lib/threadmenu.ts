@@ -11,9 +11,11 @@ import type { MenuEntry } from "./menu";
 export type ThreadAction =
   | "open"
   | "pin"
+  | "mute"
   | "rename"
   | "unread"
   | "fork"
+  | "move-project"
   | "continue"
   | "copy-path"
   | "copy-branch"
@@ -39,6 +41,10 @@ export interface ThreadFacts {
   /** A thread of its own (not a sub-agent's, which stays with the thread that started it). */
   topLevel: boolean;
   pinned: boolean;
+  /** Alerts for this thread are muted. */
+  muted?: boolean;
+  /** Its engine supports muting a single thread (capability `alert_controls`). */
+  alertControls?: boolean;
   /** The AI is at work (or waits for an OK). */
   busy: boolean;
   /** It can be changed from here (`Offered.change`). */
@@ -65,6 +71,8 @@ export interface ThreadFacts {
   deletes: boolean;
   /** Its engine keeps projects (capability `project_pages`): its project's page is offered. */
   projectPages?: boolean;
+  /** The thread can be moved to another project (capability `project_relocate`, idle, no worktree). */
+  canMove?: boolean;
 }
 
 /** What needs the thread's page: from its card, the thread is opened first. */
@@ -87,12 +95,16 @@ export function threadMenu(facts: ThreadFacts): Entry[] {
   const top: Entry[] = [];
   if (facts.topLevel && !facts.archived && change) {
     top.push({ id: "pin", label: facts.pinned ? "Unpin thread" : "Pin thread" });
+    if (facts.alertControls === true) {
+      top.push({ id: "mute", label: facts.muted === true ? "Unmute alerts" : "Mute alerts" });
+    }
   }
 
   const work: Entry[] = [];
   if (change) work.push({ id: "rename", label: "Rename thread" });
   if (facts.topLevel && !facts.archived && !copyRead) work.push({ id: "unread", label: "Mark unread" });
   if (change) work.push({ id: "fork", label: waits("Fork thread"), disabled: busy });
+  if (facts.canMove === true) work.push({ id: "move-project", label: "Move to project…" });
   if (facts.canContinue) work.push({ id: "continue", label: "Continue on…" });
 
   const copy: Entry[] = [

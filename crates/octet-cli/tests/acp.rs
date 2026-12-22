@@ -11,9 +11,10 @@ use octet_core::event::{ApprovalDecision, ErrorKind, Event, EventKind, StopReaso
 use octet_core::model::{PermissionMode, Profile, Target};
 use serde_json::Value;
 
-/// One program for each way of being started: `acp`, `--acp --stdio` and
-/// `agent stdio`.
-const STARTED_EACH_WAY: [&str; 4] = ["cursor", "opencode", "copilot", "grok"];
+/// One program for each way of being started: `acp`, `--acp`, `--acp --stdio`,
+/// `agent stdio`, `exec --output-format acp`, and a separate ACP binary with
+/// empty args (`vibe-acp`).
+const STARTED_EACH_WAY: [&str; 7] = ["cursor", "opencode", "copilot", "grok", "cline", "droid", "vibe"];
 
 /// A new thread on `target`, already being followed.
 async fn thread_on(h: &Harness, target: Target, permission: Option<PermissionMode>) -> String {
@@ -776,5 +777,427 @@ async fn a_program_that_speaks_a_newer_protocol_is_not_guessed_at() {
         "{said:?}"
     );
     assert!(sent(&h, "session/new").is_empty(), "nothing more is asked of it");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kiro_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Kiro's sign-in hint.
+    let mut h = Harness::start("acp-kiro-signed-out").await;
+    h.signed_out_account("kiro", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Kiro first, in Settings → Accounts, or in a terminal with: `octet account add kiro`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add kiro` runs `kiro-cli login`, surfaces `untried: true`,
+    // keeps one computer-wide login, and then drives `kiro-cli acp` end-to-end.
+    let mut h = Harness::start("acp-kiro").await;
+    let (ok, said) = octet(&h, &["account", "add", "kiro"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Octet has not been tried with the real Kiro program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Kiro account \"Kiro\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "kiro");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("kiro") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "kiro-cli"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Kiro is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "kiro");
+    let events = h.ask(&thread, "hello kiro").await;
+    assert_eq!(answer(&events), "You said: hello kiro");
+    assert_eq!(streamed(&events), "You said: hello kiro");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cline_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Cline's sign-in hint.
+    let mut h = Harness::start("acp-cline-signed-out").await;
+    h.signed_out_account("cline", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Cline first, in Settings → Accounts, or in a terminal with: `octet account add cline`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add cline` runs `cline auth`, surfaces `untried: true`,
+    // keeps one computer-wide login, and then drives `cline --acp` end-to-end.
+    let mut h = Harness::start("acp-cline").await;
+    let (ok, said) = octet(&h, &["account", "add", "cline"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Octet has not been tried with the real Cline program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Cline account \"Cline\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "cline");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("cline") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "cline-cli"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Cline is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "cline");
+    let events = h.ask(&thread, "hello cline").await;
+    assert_eq!(answer(&events), "You said: hello cline");
+    assert_eq!(streamed(&events), "You said: hello cline");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kilo_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Kilo Code's sign-in hint.
+    let mut h = Harness::start("acp-kilo-signed-out").await;
+    h.signed_out_account("kilo", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Kilo Code first, in Settings → Accounts, or in a terminal with: `octet account add kilo`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add kilo` runs `kilo auth login`, surfaces `untried: true`,
+    // keeps one computer-wide login, and then drives `kilo acp` end-to-end.
+    let mut h = Harness::start("acp-kilo").await;
+    let (ok, said) = octet(&h, &["account", "add", "kilo"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Octet has not been tried with the real Kilo Code program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Kilo Code account \"Kilo Code\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "kilo");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("kilo") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "kilocode"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Kilo Code is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "kilo");
+    let events = h.ask(&thread, "hello kilo").await;
+    assert_eq!(answer(&events), "You said: hello kilo");
+    assert_eq!(streamed(&events), "You said: hello kilo");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hermes_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Hermes's sign-in hint.
+    let mut h = Harness::start("acp-hermes-signed-out").await;
+    h.signed_out_account("hermes", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Hermes first, in Settings → Accounts, or in a terminal with: `octet account add hermes`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add hermes` runs `hermes setup`, surfaces `untried: true`,
+    // keeps one computer-wide login, and then drives `hermes acp` end-to-end.
+    let mut h = Harness::start("acp-hermes").await;
+    let (ok, said) = octet(&h, &["account", "add", "hermes"]);
+    assert!(ok, "{said}");
+    assert!(said.contains("Octet has not been tried with the real Hermes program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Hermes account \"Hermes\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "hermes");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("hermes") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "hermes-agent"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Hermes is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "hermes");
+    let events = h.ask(&thread, "hello hermes").await;
+    assert_eq!(answer(&events), "You said: hello hermes");
+    assert_eq!(streamed(&events), "You said: hello hermes");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn droid_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Factory Droid's sign-in hint.
+    let mut h = Harness::start("acp-droid-signed-out").await;
+    h.signed_out_account("droid", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Factory Droid first, in Settings → Accounts, or in a terminal with: `octet account add droid`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add droid` starts `droid` with empty `sign_in_args`,
+    // surfaces `untried: true`, keeps one computer-wide login, and then drives
+    // `droid exec --output-format acp` end-to-end.
+    let mut h = Harness::start("acp-droid").await;
+    let output = Command::new(octet_binary())
+        .args(["account", "add", "droid"])
+        .current_dir(&h.project)
+        .env("OCTET_HOME", h.paths.root())
+        .env("OCTET_FAKE_ACP_HOME", h.acp_home())
+        .stdin(Stdio::null())
+        .output()
+        .expect("could not run octet");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("Octet has not been tried with the real Factory Droid program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Factory Droid account \"Factory Droid\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "droid");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("droid") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "factory"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Factory Droid is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "droid");
+    let events = h.ask(&thread, "hello droid").await;
+    assert_eq!(answer(&events), "You said: hello droid");
+    assert_eq!(streamed(&events), "You said: hello droid");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vibe_runs_over_acp_with_sign_in_hint_and_untried_notice() {
+    // Signed out: the thread surfaces Mistral Vibe's sign-in hint.
+    let mut h = Harness::start("acp-vibe-signed-out").await;
+    h.signed_out_account("vibe", "main").await;
+    let thread = h.thread().await;
+    let events = h.ask(&thread, "hello").await;
+    assert_eq!(stop_reason(&events), StopReason::Failed);
+    assert_eq!(
+        errors(&events),
+        [(
+            ErrorKind::Auth,
+            "Sign in to Mistral Vibe first, in Settings → Accounts, or in a terminal with: `octet account add vibe`"
+                .to_string(),
+        )]
+    );
+    h.finish().await;
+
+    // `octet account add vibe` starts `vibe` with empty `sign_in_args`,
+    // surfaces `untried: true`, keeps one computer-wide login, and then drives
+    // `vibe-acp` (separate ACP executable, empty `acp_args`) end-to-end.
+    let mut h = Harness::start("acp-vibe").await;
+    let output = Command::new(octet_binary())
+        .args(["account", "add", "vibe"])
+        .current_dir(&h.project)
+        .env("OCTET_HOME", h.paths.root())
+        .env("OCTET_FAKE_ACP_HOME", h.acp_home())
+        .stdin(Stdio::null())
+        .output()
+        .expect("could not run octet");
+    let said =
+        format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("Octet has not been tried with the real Mistral Vibe program yet"), "{said}");
+    assert!(said.contains("https://github.com/AceRifle/octet/issues"), "{said}");
+    assert!(said.contains("Signed in as fake@example.com"), "its own sign-in ran: {said}");
+    assert!(said.contains("Connected Mistral Vibe account \"Mistral Vibe\""), "{said}");
+    assert!(h.acp_home().join("fake-login.json").is_file());
+
+    let accounts = h.client.accounts().await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].provider, "vibe");
+    assert_eq!(accounts[0].profile_dir, None, "one sign-in for the whole computer");
+    let (ok, listed) = octet(&h, &["account", "list"]);
+    assert!(
+        ok && listed.contains("vibe") && listed.contains("not yet tried with the real program"),
+        "{listed}"
+    );
+
+    let (ok, second) = octet(&h, &["account", "add", "mistral"]);
+    assert!(!ok, "{second}");
+    assert!(
+        second.contains("Mistral Vibe is connected already")
+            && second.contains("keeps one sign-in for the whole computer"),
+        "{second}"
+    );
+
+    let thread = h.thread().await;
+    assert_eq!(h.snapshot(&thread).await.meta.target.provider, "vibe");
+    let events = h.ask(&thread, "hello vibe").await;
+    assert_eq!(answer(&events), "You said: hello vibe");
+    assert_eq!(streamed(&events), "You said: hello vibe");
+    assert_eq!(stop_reason(&events), StopReason::Completed);
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+
+    let snapshot = h.wait_idle(&thread).await;
+    assert!(snapshot.meta.backend_session().is_some(), "session id not kept");
+    let usage = snapshot.usage.expect("the turn reports its usage");
+    assert_eq!((usage.context_used, usage.context_window), (Some(930), Some(100_000)));
+    assert_eq!(usage.cost_usd, Some(0.002));
+
+    assert!(!sent(&h, "initialize").is_empty());
+    assert_eq!(sessions(&h, "session/new").len(), 1);
+    assert_eq!(sent(&h, "session/prompt").len(), 1);
     h.finish().await;
 }

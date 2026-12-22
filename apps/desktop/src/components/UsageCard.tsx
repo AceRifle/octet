@@ -15,12 +15,16 @@ import {
   CARD_TITLE,
   CHECK_NOW,
   cardPrograms,
+  checkFailed,
   headerAge,
+  isStale,
+  noAnswerWords,
   oldestAge,
   SIGN_IN_AGAIN,
   SIGNED_OUT,
   USAGE_CHECK,
 } from "../lib/usagecard";
+import { paceInfo } from "../lib/usagepace";
 import { LimitMeters } from "./Limits";
 import { ProviderIcon } from "./ProviderIcon";
 import { Icon, IconButton, Popover } from "./ui";
@@ -78,12 +82,53 @@ export function SignedOutNotice({ account, onAction }: { account: Account; onAct
         className="link usage-signed-out-action"
         onClick={() => {
           onAction?.();
-          void signIn(account.provider);
+          void signIn(account.provider, false, { again: account.id });
         }}
       >
         {SIGN_IN_AGAIN}
       </button>
     </p>
+  );
+}
+
+/** Notice shown when the last usage check got no reading from the account's program. */
+export function CheckFailedNotice({ account, program, onAction }: { account: Account; program: string; onAction?: () => void }) {
+  if (!checkFailed(account)) return null;
+  return (
+    <p className="usage-check-failed" role="status">
+      <span>{noAnswerWords(account, program)}</span>
+      {account.kind === "subscription" && (
+        <button
+          type="button"
+          className="link usage-signed-out-action"
+          onClick={() => {
+            onAction?.();
+            void signIn(account.provider, false, { again: account.id });
+          }}
+        >
+          {SIGN_IN_AGAIN}
+        </button>
+      )}
+    </p>
+  );
+}
+
+/** Compact pace lines for each non-stale rate-limit window on an account. */
+export function UsagePaceLines({ account, now = Date.now() }: { account: Account; now?: number }) {
+  const rows = account.usage
+    .filter((window) => !isStale(window, now))
+    .map((window) => ({ name: window.name, pace: paceInfo(window, now) }))
+    .filter((entry): entry is { name: string; pace: NonNullable<ReturnType<typeof paceInfo>> } => entry.pace !== null);
+  if (rows.length === 0) return null;
+  const showName = account.usage.length > 1;
+  return (
+    <div className="usage-pace-list">
+      {rows.map(({ name, pace }) => (
+        <p key={name} className={`usage-pace${pace.warns ? " usage-pace-warn" : ""}`}>
+          {showName ? `${name}: ${pace.text}` : pace.text}
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -119,9 +164,13 @@ export function UsageCardBody({ onAll }: { onAll: () => void }) {
                   </p>
                 )}
                 <SignedOutNotice account={account} />
+                <CheckFailedNotice account={account} program={program.name} />
                 {body === "limits" ? (
-                  <LimitMeters account={account} now={now} />
-                ) : account.signed_out !== true ? (
+                  <>
+                    <LimitMeters account={account} now={now} />
+                    <UsagePaceLines account={account} now={now} />
+                  </>
+                ) : account.signed_out !== true && !checkFailed(account) ? (
                   <p className="usage-none">{bodyWords(account, body)}</p>
                 ) : null}
               </div>

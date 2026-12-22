@@ -16,6 +16,8 @@ import {
   notWaiting,
   rowMark,
   rowWords,
+  THREAD_SIGN_IN,
+  threadNeedsSignIn,
   triesWords,
   waitCard,
   waitingOf,
@@ -24,7 +26,7 @@ import {
 } from "./carryon";
 import { itemWords } from "./shared";
 import { applyEvents, EMPTY } from "./transcript";
-import type { ThreadMeta, Waiting } from "./types";
+import type { Account, ThreadMeta, Waiting } from "./types";
 
 /** 24 November 2026, 13:53 in this computer's time. */
 const NOW = new Date(2026, 10, 24, 13, 53, 0).getTime();
@@ -195,5 +197,81 @@ describe("the two settings", () => {
       "the switch “Carry on by itself after a limit or a lost connection”",
     );
     expect(itemWords({ kind: "setting", name: "longest_wait" })).toBe("the setting “Longest wait”");
+  });
+});
+
+describe("signing in again from inside a thread", () => {
+  const claudeAccount = (more: Partial<Account> = {}): Account => ({
+    id: "acc-claude",
+    provider: "claude",
+    kind: "subscription",
+    label: "Work",
+    identity: "me@example.com (max)",
+    usage: [],
+    exhausted_until: null,
+    paused: false,
+    created_at: at(24, 10, 0),
+    base_url: null,
+    signed_out: false,
+    ...more,
+  });
+
+  const threadMeta = (more: Partial<ThreadMeta> = {}): Pick<ThreadMeta, "archived" | "waiting" | "account" | "target"> => ({
+    archived: false,
+    waiting: null,
+    account: "acc-claude",
+    target: { provider: "claude", model: "claude-opus-5-5" },
+    ...more,
+  });
+
+  it("formats signed_out wait cards and row words cleanly", () => {
+    const signedOutWait = wait({
+      reason: "signed_out",
+      until: null,
+      attempt: 0,
+      message: "Signed out of Claude Code (Work). Sign in again to carry on.",
+    });
+    expect(waitCard(signedOutWait, NOW)).toEqual({
+      title: "Signed out",
+      text: "Signed out of Claude Code (Work). Sign in again to carry on.",
+      when: "Waiting for sign-in",
+      tries: null,
+    });
+    expect(rowWords(signedOutWait, NOW)).toBe("signed out");
+  });
+
+  it("detects when a thread needs sign-in from waiting.signed_out or account.signed_out", () => {
+    const caps = [THREAD_SIGN_IN, "sign_in_again"];
+    const signedOutWait = wait({
+      reason: "signed_out",
+      until: null,
+      attempt: 0,
+      message: "Signed out of Claude Code (Work). Sign in again to carry on.",
+    });
+
+    // Waiting with signed_out
+    expect(threadNeedsSignIn(threadMeta({ waiting: signedOutWait }), [claudeAccount()], caps)).toEqual({
+      accountId: "acc-claude",
+      provider: "claude",
+      label: "Work",
+      waiting: signedOutWait,
+    });
+
+    // Account flagged signed_out from usage check (no waiting yet)
+    expect(threadNeedsSignIn(threadMeta(), [claudeAccount({ signed_out: true })], caps)).toEqual({
+      accountId: "acc-claude",
+      provider: "claude",
+      label: "Work",
+      waiting: null,
+    });
+
+    // Archived thread -> null
+    expect(threadNeedsSignIn(threadMeta({ archived: true, waiting: signedOutWait }), [claudeAccount({ signed_out: true })], caps)).toBeNull();
+
+    // Signed-in account and no signed_out wait -> null
+    expect(threadNeedsSignIn(threadMeta(), [claudeAccount()], caps)).toBeNull();
+
+    // Older engine without capability -> null
+    expect(threadNeedsSignIn(threadMeta({ waiting: signedOutWait }), [claudeAccount({ signed_out: true })], [])).toBeNull();
   });
 });

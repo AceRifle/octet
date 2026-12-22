@@ -735,6 +735,28 @@ impl Engine {
         }
     }
 
+    pub(super) fn has_servers_for_project(&self, project_key: &str) -> bool {
+        self.servers.kept.iter().any(|kept| key(&kept.project) == project_key)
+    }
+
+    /// A project's folder moved on disk: re-point its servers to the new folder.
+    pub(super) fn servers_project_relocated(&mut self, from: &Path, from_key: &str, to: &Path) {
+        let mut changed = false;
+        for kept in &mut self.servers.kept {
+            if key(&kept.project) == from_key {
+                kept.project = to.to_path_buf();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.store.set_setting(SETTING, &self.servers.kept) {
+                eprintln!("[{}] could not save relocated project servers: {err:#}", Utc::now());
+            }
+            self.servers_changed(from);
+            self.servers_changed(to);
+        }
+    }
+
     /// `Request::ServerLock`.
     pub(super) fn server_lock(&mut self, id: &str) -> Result<Response> {
         let kept = self.server_kept(id)?.clone();

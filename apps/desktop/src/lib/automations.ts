@@ -36,12 +36,18 @@ function count(value: number, one: string, many: string): string {
   return value === 1 ? one : `${value} ${many}`;
 }
 
-/** A schedule in words: `Every 30 minutes`, `Weekdays at 09:00`, `Mon, Wed at 18:30`. */
+/** A schedule in words: `Every 30 minutes`, `Weekdays at 09:00`, `Once · 16 Dec 09:00`. */
 export function scheduleWords(schedule: Schedule): string {
   if (schedule.kind === "every") {
     const minutes = schedule.minutes;
     if (minutes >= 60 && minutes % 60 === 0) return `Every ${count(minutes / 60, "hour", "hours")}`;
     return `Every ${count(minutes, "minute", "minutes")}`;
+  }
+  if (schedule.kind === "once") {
+    const time = Date.parse(schedule.at);
+    if (Number.isNaN(time)) return "Once";
+    const date = new Date(time);
+    return `Once · ${date.getDate()} ${MONTHS[date.getMonth()]} ${clock(date.getHours(), date.getMinutes())}`;
   }
   const at = clock(schedule.hour, schedule.minute);
   const days = tidyDays(schedule.days);
@@ -50,6 +56,38 @@ export function scheduleWords(schedule: Schedule): string {
   if (key === "12345") return `Weekdays at ${at}`;
   if (key === "67") return `Weekends at ${at}`;
   return `${days.map((day) => DAYS[day - 1]!.short).join(", ")} at ${at}`;
+}
+
+/** Convert a UTC ISO timestamp to a local `YYYY-MM-DDTHH:MM` string for `<input type="datetime-local">`. */
+export function toDateTimeLocal(iso: string): string {
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return "";
+  const date = new Date(time);
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+/** Convert a local `YYYY-MM-DDTHH:MM` string from `<input type="datetime-local">` to a UTC ISO string. */
+export function fromDateTimeLocal(local: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(local.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
+  const date = new Date(year, month - 1, day, hour, minute, 0, 0);
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day ||
+    date.getHours() !== hour ||
+    date.getMinutes() !== minute
+  ) {
+    return null;
+  }
+  return date.toISOString();
 }
 
 /** The days between two moments as the calendar of this computer counts them. */
@@ -88,9 +126,9 @@ export function runTitle(name: string, when: Date): string {
 
 // ───────────────────────── the schedule, as it is filled in ─────────────────────────
 
-/** A schedule the way the editor shows it: both kinds stay filled in while one is chosen. */
+/** A schedule the way the editor shows it: all kinds stay filled in while one is chosen. */
 export interface ScheduleForm {
-  kind: "every" | "daily";
+  kind: "every" | "daily" | "once";
   /** How many, as typed. */
   amount: string;
   unit: "minutes" | "hours";
@@ -98,9 +136,11 @@ export interface ScheduleForm {
   time: string;
   /** None selected: every day. */
   days: number[];
+  /** `YYYY-MM-DDTHH:MM` in local time, as a datetime-local field gives it. */
+  at: string;
 }
 
-export const NEW_SCHEDULE: ScheduleForm = { kind: "daily", amount: "30", unit: "minutes", time: "09:00", days: [] };
+export const NEW_SCHEDULE: ScheduleForm = { kind: "daily", amount: "30", unit: "minutes", time: "09:00", days: [], at: "" };
 
 /** A schedule as the editor shows it. Whole hours are shown as hours. */
 export function scheduleForm(schedule: Schedule): ScheduleForm {
@@ -113,6 +153,9 @@ export function scheduleForm(schedule: Schedule): ScheduleForm {
       unit: hours ? "hours" : "minutes",
     };
   }
+  if (schedule.kind === "once") {
+    return { ...NEW_SCHEDULE, kind: "once", at: toDateTimeLocal(schedule.at) };
+  }
   return { ...NEW_SCHEDULE, kind: "daily", time: clock(schedule.hour, schedule.minute), days: tidyDays(schedule.days) };
 }
 
@@ -122,6 +165,10 @@ export function scheduleProblem(form: ScheduleForm): string | null {
     if (!/^\d{1,6}$/.test(form.amount.trim())) return "Say how often it should run, as a whole number.";
     const minutes = Number(form.amount.trim()) * (form.unit === "hours" ? 60 : 1);
     if (minutes < MIN_MINUTES) return `It cannot run more often than every ${MIN_MINUTES} minutes.`;
+    return null;
+  }
+  if (form.kind === "once") {
+    if (fromDateTimeLocal(form.at) === null) return "Choose a date and time for the automation to run.";
     return null;
   }
   const found = /^(\d{1,2}):(\d{2})$/.exec(form.time.trim());
@@ -136,6 +183,9 @@ export function scheduleProblem(form: ScheduleForm): string | null {
 export function scheduleOf(form: ScheduleForm): Schedule {
   if (form.kind === "every") {
     return { kind: "every", minutes: Number(form.amount.trim()) * (form.unit === "hours" ? 60 : 1) };
+  }
+  if (form.kind === "once") {
+    return { kind: "once", at: fromDateTimeLocal(form.at) ?? "" };
   }
   const [hour, minute] = form.time.trim().split(":").map(Number);
   return { kind: "daily", hour: hour ?? 0, minute: minute ?? 0, days: tidyDays(form.days) };
@@ -159,6 +209,10 @@ export interface AutomationForm {
   permission: PermissionMode;
   isolation: Isolation;
   schedule: ScheduleForm;
+  /** Reuse the same thread on each run, starting fresh each time. */
+  reuseThread: boolean;
+  /** Reasoning effort override (`""` for default). */
+  effort: string;
 }
 
 /** The editor's starting point: an automation that exists, or a new one with what new threads start with. */
@@ -176,6 +230,8 @@ export function automationForm(
       permission: "ask",
       isolation: "auto",
       schedule: NEW_SCHEDULE,
+      reuseThread: false,
+      effort: "",
     };
   }
   const profile = original.profile ?? null;
@@ -188,6 +244,8 @@ export function automationForm(
     permission: original.permission ?? "ask",
     isolation: original.isolation ?? "auto",
     schedule: scheduleForm(original.schedule),
+    reuseThread: original.reuse_thread === true,
+    effort: original.effort ?? "",
   };
 }
 
@@ -208,6 +266,7 @@ export function automationProblem(form: AutomationForm): string | null {
  * whose id, switch and run times are kept; `null` for a new one.
  */
 export function automationOf(form: AutomationForm, original: Automation | null): Automation {
+  const effort = form.effort.trim();
   return {
     ...(original ?? { id: "", enabled: true }),
     name: form.name.trim(),
@@ -218,6 +277,9 @@ export function automationOf(form: AutomationForm, original: Automation | null):
     permission: form.permission,
     isolation: form.isolation,
     schedule: scheduleOf(form.schedule),
+    reuse_thread: form.reuseThread,
+    thread_id: form.reuseThread ? (original?.thread_id ?? null) : null,
+    effort: effort === "" ? null : effort,
   };
 }
 
@@ -231,6 +293,7 @@ function scheduleFrom(value: unknown): Schedule | null {
     const days = Array.isArray(given.days) ? given.days.filter((day): day is number => typeof day === "number") : [];
     return { kind: "daily", hour: given.hour, minute: given.minute, days: tidyDays(days) };
   }
+  if (given.kind === "once" && typeof given.at === "string") return { kind: "once", at: given.at };
   return null;
 }
 

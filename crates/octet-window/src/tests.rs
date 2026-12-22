@@ -209,7 +209,14 @@ fn the_events_as_the_page_sees_them() {
         json(&RemoteTold::Disconnected { machine: "d_1".into(), why: "Gone.".into() }),
         serde_json::json!({"kind": "disconnected", "machine": "d_1", "why": "Gone."})
     );
-    let alert = Notification::Alert { thread: None, title: "t".into(), text: "x".into() };
+    let alert = Notification::Alert {
+        id: None,
+        thread: None,
+        kind: None,
+        quiet_phone: false,
+        title: "t".into(),
+        text: "x".into(),
+    };
     assert_eq!(
         json(&RemoteTold::Notify { machine: "d_1".into(), batch: vec![alert] }),
         serde_json::json!({"kind": "notify", "machine": "d_1", "batch": [{"alert": {"thread": null, "title": "t", "text": "x"}}]})
@@ -412,7 +419,14 @@ async fn notifications_arrive_in_order_and_never_more_than_500_in_one() {
 #[tokio::test]
 async fn waiting_notifications_are_taken_in_one_go() {
     let alert = |n: usize| {
-        RemoteEvent::Notify(Notification::Alert { thread: None, title: n.to_string(), text: String::new() })
+        RemoteEvent::Notify(Notification::Alert {
+            id: None,
+            thread: None,
+            kind: None,
+            quiet_phone: false,
+            title: n.to_string(),
+            text: String::new(),
+        })
     };
     let (events, stream) = mpsc::unbounded_channel();
     let (out, mut pieces) = mpsc::unbounded_channel();

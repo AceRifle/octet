@@ -371,14 +371,36 @@ pub(crate) fn progress_of(line: &str) -> Option<&str> {
 /// Remove a folder that a clone made, also when git left files in it that
 /// may not be written to, and also when a program lets go of it late.
 pub(crate) fn remove_all(dir: &Path) {
-    for attempt in 0..40 {
-        if std::fs::symlink_metadata(dir).is_err() || std::fs::remove_dir_all(dir).is_ok() {
-            return;
+    let _ = remove_folder(dir);
+}
+
+/// Remove a folder and everything in it, as [`remove_all`] does: tried for
+/// about four seconds (`OCTET_REMOVE_TRIES` tries a tenth of a second
+/// apart, 40 unless the tests say fewer). `Ok` when the folder is gone (or
+/// was never there); otherwise the last error. A link is removed itself,
+/// never followed.
+pub fn remove_folder(dir: &Path) -> std::io::Result<()> {
+    let tries = std::env::var("OCTET_REMOVE_TRIES").ok().and_then(|tries| tries.parse::<u32>().ok());
+    let tries = tries.unwrap_or(40).max(1);
+    let mut last = None;
+    for attempt in 0..tries {
+        if std::fs::symlink_metadata(dir).is_err() {
+            return Ok(());
+        }
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = Some(err),
         }
         if attempt == 0 {
             allow_writing(dir);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if attempt + 1 < tries {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    match std::fs::symlink_metadata(dir) {
+        Err(_) => Ok(()),
+        Ok(_) => Err(last.unwrap_or_else(|| std::io::Error::other("the folder is still there"))),
     }
 }
 
@@ -578,6 +600,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_folder_is_removed_with_read_only_files_and_says_so() {
+        let dir = scratch("remove-folder");
+        std::fs::create_dir_all(dir.join(".git").join("objects")).unwrap();
+        let locked = dir.join(".git").join("objects").join("pack");
+        std::fs::write(&locked, "kept by git").unwrap();
+        let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&locked, permissions).unwrap();
+        assert!(remove_folder(&dir).is_ok());
+        assert!(std::fs::symlink_metadata(&dir).is_err(), "the folder is still there");
+        // A folder that is not there is gone already.
+        assert!(remove_folder(&dir).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_removed_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("OCTET_REMOVE_TRIES", "2");
+        let dir = scratch("remove-folder-held");
+        let shut = dir.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(shut.join("inside.txt"), "x").unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let held = remove_folder(&dir);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (Run as root, nothing is ever refused.)
+        if held.is_ok() {
+            return;
+        }
+        assert_eq!(held.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(dir.join("shut").join("inside.txt").exists());
+        assert!(remove_folder(&dir).is_ok());
     }
 
     #[test]

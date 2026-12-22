@@ -69,8 +69,25 @@ pub(super) fn shell(run: &str) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut command = Command::new("cmd");
-        // `/S /C "…"` hands the line over exactly as it was written.
-        command.raw_arg("/S").raw_arg("/C").raw_arg(format!("\"{run}\"")).creation_flags(CREATE_NO_WINDOW);
+        // `cmd` reads the code page once per command line, so a `chcp 65001`
+        // on the hook's own line would not change how that line prints. The
+        // outer `cmd` switches to UTF-8 and then starts an inner
+        // `cmd /S /C "…"` that runs the line exactly as it was written; every
+        // special character is caret-escaped so the outer `cmd` passes it on
+        // untouched. The inner `cmd`'s exit code (the hook's) is the outer's.
+        let escaped: String = run
+            .chars()
+            .flat_map(|c| {
+                let caret = matches!(c, '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"').then_some('^');
+                caret.into_iter().chain(std::iter::once(c))
+            })
+            .collect();
+        command
+            .raw_arg("/D")
+            .raw_arg("/S")
+            .raw_arg("/C")
+            .raw_arg(format!("\"chcp 65001 >nul & cmd /S /C ^\"{escaped}^\"\""))
+            .creation_flags(CREATE_NO_WINDOW);
         command
     }
     #[cfg(not(windows))]
@@ -159,5 +176,38 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         assert!(commands_for(&file, APPROVAL_NEEDED).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hook_handles_non_ascii_project_dir_and_preserves_exit_code() {
+        let base = std::env::temp_dir().join(format!("octet-hook-utf8-{}", octet_core::new_id()));
+        let project = base.join("プロジェクト");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let out = shell("echo %OCTET_PROJECT_DIR% & exit /b 7")
+            .env("OCTET_PROJECT_DIR", &project)
+            .current_dir(&project)
+            .output()
+            .expect("hook cmd should run");
+        assert_eq!(out.status.code(), Some(7), "exit code must be preserved");
+        let stdout = String::from_utf8(out.stdout).expect("stdout should be valid UTF-8");
+        assert!(stdout.contains("プロジェクト"), "stdout={stdout:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hook_line_runs_exactly_as_written() {
+        let run = |line: &str| {
+            let out = shell(line).output().expect("hook cmd should run");
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        assert_eq!(run(r#"echo "a & b" | findstr b"#), (Some(0), "\"a & b\" \r\n".to_string()));
+        assert_eq!(run("(echo one) & (echo two)"), (Some(0), "one\r\ntwo\r\n".to_string()));
+        assert_eq!(run("echo caret^^x"), (Some(0), "caret^x\r\n".to_string()));
+        assert_eq!(run("if 1==1 (echo yes) else (echo no)"), (Some(0), "yes\r\n".to_string()));
+        assert_eq!(run("exit /b 3"), (Some(3), String::new()));
     }
 }

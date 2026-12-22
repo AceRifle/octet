@@ -44,8 +44,9 @@ export function pressBack(): void {
  */
 export function escapeGoesBack(event: KeyboardEvent): boolean {
   if (event.key !== "Escape" || event.defaultPrevented) return false;
-  // A text field's own Escape (the search, a name being changed) is that field's.
-  if (event.target instanceof HTMLInputElement) return false;
+  // A text field's own Escape (the search, a name being changed, the message box) is that field's.
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return false;
+  if (event.target instanceof HTMLElement && event.target.isContentEditable) return false;
   return !overlayOpen();
 }
 

@@ -959,6 +959,11 @@ mod tests {
             title_auto: false,
             no_project: false,
             asks_question: false,
+            last_stop: None,
+            extra_dirs: Vec::new(),
+            side_of: None,
+            side_history_seq: None,
+            muted: false,
         }
     }
 

@@ -47,11 +47,6 @@ const ATTACHED: &[(&str, &str, &str)] = &[
         "opens the installed app: a window program, with no console, that must show its own window",
     ),
     (
-        "crates/octet-cli/src/main.rs",
-        "tokio::process::Command::new(program).args(&args).spawn()",
-        "the stable launcher hands its own terminal to the installed version: it must share the console",
-    ),
-    (
         "crates/octet-backend/src/process.rs",
         "std::process::Command::new(&self.exe)",
         "`Program::std_command`: a vendor's sign-in that talks to the person in their own terminal",

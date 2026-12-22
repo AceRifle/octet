@@ -343,7 +343,12 @@ pub fn start(walls: &Walls, command: &[OsString]) -> Result<i32, String> {
         let mut process: PROCESS_INFORMATION = std::mem::zeroed();
         let mut line = command_line(command);
         // The command gets this helper's input and output, its folder, its
-        // environment and its (hidden) console.
+        // environment and its (hidden) console. The creation flags must stay
+        // 0: Octet starts `octet __confined` itself with `CREATE_NO_WINDOW`,
+        // so the console inherited here is already hidden and nothing
+        // flashes. Passing `CREATE_NO_WINDOW` here would make Windows set up
+        // a new console for a lowered-rights process, which can fail with
+        // 0xC0000142 (STATUS_DLL_INIT_FAILED) before the command runs.
         if CreateProcessAsUserW(
             lowered.0,
             null(),

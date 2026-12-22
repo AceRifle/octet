@@ -7,7 +7,7 @@ use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
-use super::policy::{is_read_only_command, locate, shown, Access, Place, Reach};
+use super::policy::{is_read_only_command, locate_with_extras, shown, Access, Place, Reach};
 use super::wire::ToolDef;
 
 pub const READ_FILE: &str = "read_file";
@@ -153,16 +153,23 @@ fn text<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
 
 /// What a call to one of Octet's own tools is about to do, and where. An
 /// `Err` is told to the model as it is (a missing path, say).
-pub fn access(cwd: &Path, name: &str, input: &Value, held: bool) -> Result<(Access, Option<Place>), String> {
+pub fn access(
+    cwd: &Path,
+    extra_dirs: &[PathBuf],
+    name: &str,
+    input: &Value,
+    held: bool,
+) -> Result<(Access, Option<Place>), String> {
     let place = |default: Option<&str>| -> Result<Place, String> {
         let given = text(input, "path").filter(|path| !path.trim().is_empty()).or(default);
-        locate(cwd, given.ok_or("This tool needs a `path`.")?)
+        locate_with_extras(cwd, extra_dirs, given.ok_or("This tool needs a `path`.")?)
     };
     match name {
-        READ_FILE => place(None).map(|place| (Access::Read { inside: place.inside }, Some(place))),
-        LIST_FILES | SEARCH => {
-            place(Some(".")).map(|place| (Access::Read { inside: place.inside }, Some(place)))
+        READ_FILE => {
+            place(None).map(|place| (Access::Read { inside: place.inside || place.in_extra }, Some(place)))
         }
+        LIST_FILES | SEARCH => place(Some("."))
+            .map(|place| (Access::Read { inside: place.inside || place.in_extra }, Some(place))),
         WRITE_FILE | EDIT_FILE => {
             place(None).map(|place| (Access::Write { inside: place.inside }, Some(place)))
         }

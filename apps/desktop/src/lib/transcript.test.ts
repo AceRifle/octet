@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyEvents,
+  clipOutput,
   EMPTY,
+  firstNonEmptyLine,
   isNoteText,
+  lastUserMessageKey,
   nextSeq,
   rewoundText,
   threadNotes,
@@ -610,5 +613,52 @@ describe("tool metadata and headlines", () => {
     expect(finished.items).not.toBe(base.items);
     expect(base.items).toHaveLength(1);
     expect(finished.items).toHaveLength(2);
+  });
+
+  it("clips long output without splitting UTF-16 surrogate pairs", () => {
+    const hasLoneSurrogate = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""));
+    // "🚀" is 2 UTF-16 code units; odd prefix puts a rocket straddling half=5 and tailStart=len-5.
+    const input = "a" + "🚀".repeat(12) + "b";
+    const out = clipOutput(input, 10);
+    expect(out).toContain("characters not shown");
+    expect(hasLoneSurrogate(out)).toBe(false);
+
+    // Also test the default 20_000 limit with rockets straddling both cut boundaries.
+    const big = "x" + "🚀".repeat(15_000) + "y";
+    const bigOut = clipOutput(big);
+    expect(bigOut).toContain("characters not shown");
+    expect(hasLoneSurrogate(bigOut)).toBe(false);
+  });
+
+  it("extracts the first non-empty line without scanning huge strings or splitting surrogates", () => {
+    expect(firstNonEmptyLine("")).toBe("");
+    expect(firstNonEmptyLine("   \n\t\r\n  ")).toBe("");
+    expect(firstNonEmptyLine("\n  \r\n  first real line  \nsecond line\n" + "x".repeat(100_000))).toBe("first real line");
+    const longLine = "a".repeat(300) + "\nsecond";
+    expect(firstNonEmptyLine(longLine, 50)).toBe("a".repeat(50) + "…");
+    // Surrogate pair at cut boundary is not split.
+    const rockets = "a" + "🚀".repeat(30);
+    const cut = firstNonEmptyLine(rockets, 10);
+    expect(/[\uD800-\uDFFF]/.test(cut.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(false);
+    expect(cut.endsWith("…")).toBe(true);
+  });
+
+  it("finds the key of the last user message (ignoring Octet auto messages)", () => {
+    expect(lastUserMessageKey([])).toBeNull();
+    const onlyAssistant = applyEvents(EMPTY, stored(1, { type: "assistant_message", text: "hi" }));
+    expect(lastUserMessageKey(onlyAssistant.items)).toBeNull();
+    const mixed = applyEvents(
+      EMPTY,
+      stored(
+        1,
+        { type: "user_message", text: "first" },
+        { type: "assistant_message", text: "reply" },
+        { type: "user_message", text: "second" },
+        { type: "user_message", text: "carry on", by_octet: true },
+        { type: "assistant_message", text: "final" },
+      ),
+    );
+    const secondUser = mixed.items.find((item) => item.type === "user" && item.text === "second")!;
+    expect(lastUserMessageKey(mixed.items)).toBe(secondUser.key);
   });
 });

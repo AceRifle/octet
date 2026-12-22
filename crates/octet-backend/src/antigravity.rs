@@ -97,6 +97,7 @@ impl ModelArgs {
 /// one that continues the same conversation.
 struct Process {
     child: Child,
+    job: Option<crate::process::ChildJob>,
     /// `None` once given up at the stop, which is what ends its input.
     stdin: Option<ChildStdin>,
     shared: Arc<Mutex<Shared>>,
@@ -339,6 +340,8 @@ fn start(
     out: &OutTx,
 ) -> Result<Process> {
     let mut cmd = command()?;
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(["--output-format", "stream-json", "--input-format", "stream-json"])
         .args(mode_args(config.permission, config.read_only))
         .current_dir(&config.cwd);
@@ -353,6 +356,7 @@ fn start(
     }
 
     let mut child = cmd.spawn().context("could not start Antigravity")?;
+    let job = crate::process::ChildJob::assign(&child);
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
     let stderr = collect_stderr(child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?);
@@ -405,32 +409,34 @@ fn start(
         let error = if !turn_open {
             None
         } else {
-            match classify(&detail) {
-                // The account cannot do this now: say so in its own terms
+            let (kind, lasting, message) = classify_error(&detail);
+            if matches!(kind, ErrorKind::Auth | ErrorKind::Limit | ErrorKind::Overloaded)
+                || antigravity_trouble(&detail).is_some()
+            {
+                // The account or service cannot do this now: say so in its own terms
                 // rather than as a crash.
-                kind @ (ErrorKind::Auth | ErrorKind::Limit) => {
-                    let message =
-                        if kind == ErrorKind::Auth { SIGN_IN_AGAIN.to_string() } else { detail.clone() };
-                    let _ = out.send(BackendOut::Event(EventKind::Error { message, kind, lasting: false }));
-                    let _ = out.send(BackendOut::Event(EventKind::TurnCompleted {
-                        stop: StopReason::Failed,
-                        usage: None,
-                    }));
-                    None
-                }
-                _ if !detail.is_empty() => Some(format!("Antigravity stopped: {detail}")),
-                _ if !heard => Some(
+                let _ = out.send(BackendOut::Event(EventKind::Error { message, kind, lasting }));
+                let _ = out.send(BackendOut::Event(EventKind::TurnCompleted {
+                    stop: StopReason::Failed,
+                    usage: None,
+                }));
+                None
+            } else if !detail.is_empty() {
+                Some(format!("Antigravity stopped: {detail}"))
+            } else if !heard {
+                Some(
                     "Antigravity printed nothing at all. Older versions lose their output when another \
                      program runs them: update the Antigravity CLI and try again."
                         .to_string(),
-                ),
-                _ => Some("Antigravity stopped unexpectedly".to_string()),
+                )
+            } else {
+                Some("Antigravity stopped unexpectedly".to_string())
             }
         };
         let _ = out.send(BackendOut::Exited { error });
     });
 
-    Ok(Process { child, stdin: Some(stdin), shared, stderr })
+    Ok(Process { child, job, stdin: Some(stdin), shared, stderr })
 }
 
 #[async_trait]
@@ -461,6 +467,9 @@ impl Backend for AntigravityBackend {
             self.process.shared.lock().unwrap().turn_open = false;
             tokio::time::sleep(Duration::from_millis(150)).await;
             let detail = stderr_text(&self.process.stderr);
+            if let Some((_, _, message)) = antigravity_trouble(&detail) {
+                bail!("{message}");
+            }
             match classify(&detail) {
                 ErrorKind::Auth => bail!(SIGN_IN_AGAIN),
                 _ if detail.is_empty() => bail!("Antigravity is no longer running"),
@@ -524,13 +533,23 @@ impl Backend for AntigravityBackend {
 
     async fn shutdown(&mut self) {
         let process = &mut self.process;
+        let pid = process.child.id();
         // Its input ends when the handle is given up (`shutdown` of it only
         // flushes on Windows, and the program would wait until killed).
         drop(process.stdin.take());
-        let exited = tokio::time::timeout(Duration::from_secs(3), process.child.wait()).await;
+        let exited = tokio::time::timeout(crate::process::end_grace(), process.child.wait()).await;
         if exited.is_err() {
-            let _ = process.child.kill().await;
+            crate::process::kill_tree(pid, &mut process.child).await;
         }
+        drop(process.job.take());
+    }
+
+    async fn force_kill(&mut self) {
+        let process = &mut self.process;
+        let pid = process.child.id();
+        drop(process.stdin.take());
+        crate::process::kill_tree(pid, &mut process.child).await;
+        drop(process.job.take());
     }
 }
 
@@ -553,15 +572,94 @@ fn says_signed_out(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Clean message when Google has no server capacity for an Antigravity model.
+pub(crate) const AGY_OUT_OF_CAPACITY: &str =
+    "Google is out of capacity for this model right now. Try again shortly or pick another model.";
+/// Clean message when Google paused, suspended, or restricted an Antigravity account.
+pub(crate) const AGY_ACCOUNT_PAUSED: &str =
+    "Google paused this Antigravity account. Check your Google account status before trying again.";
+/// Clean message when the Google account lacks an active Antigravity subscription.
+pub(crate) const AGY_SUBSCRIPTION_REQUIRED: &str =
+    "This Google account does not have an active Antigravity subscription.";
+
+/// Recognise Antigravity's own service and account troubles (server capacity
+/// exhaustion, paused/suspended account, or missing subscription). Returns
+/// `(kind, lasting, message)`.
+///
+/// Server capacity (`MODEL_CAPACITY_EXHAUSTED`, `no capacity available`, …) is
+/// `ErrorKind::Overloaded` with `lasting: false` — never personal quota!
+/// Account paused/suspended and subscription required are `ErrorKind::Other`
+/// with `lasting: true` so Octet never auto-retries or silently loops on them.
+pub(crate) fn antigravity_trouble(said: &str) -> Option<(ErrorKind, bool, &'static str)> {
+    let lower = said.to_lowercase();
+    const PAUSED: [&str; 11] = [
+        "account has been suspended",
+        "account suspended",
+        "account is suspended",
+        "account paused",
+        "account is paused",
+        "account restricted",
+        "account has been disabled",
+        "violation of terms",
+        "terms of service",
+        "abuse detected",
+        "permanently disabled",
+    ];
+    if PAUSED.iter().any(|needle| lower.contains(needle)) {
+        return Some((ErrorKind::Other, true, AGY_ACCOUNT_PAUSED));
+    }
+    const SUBSCRIPTION: [&str; 4] = [
+        "subscription_required",
+        "not eligible for antigravity",
+        "no active subscription",
+        "requires an active subscription",
+    ];
+    if SUBSCRIPTION.iter().any(|needle| lower.contains(needle)) {
+        return Some((ErrorKind::Other, true, AGY_SUBSCRIPTION_REQUIRED));
+    }
+    const PERSONAL_QUOTA: [&str; 6] = [
+        "individual quota reached",
+        "exceeded your current quota",
+        "quota exceeded",
+        "usage limit",
+        "limit reached",
+        "hit your limit",
+    ];
+    const CAPACITY: [&str; 8] = [
+        "model_capacity_exhausted",
+        "no capacity available",
+        "out of capacity",
+        "at capacity",
+        "insufficient capacity",
+        "server is overloaded",
+        "high demand",
+        "temporarily unavailable",
+    ];
+    if !PERSONAL_QUOTA.iter().any(|needle| lower.contains(needle))
+        && CAPACITY.iter().any(|needle| lower.contains(needle))
+    {
+        return Some((ErrorKind::Overloaded, false, AGY_OUT_OF_CAPACITY));
+    }
+    None
+}
+
+/// Classify a message from the legacy Antigravity CLI into
+/// `(kind, lasting, display_message)`.
+fn classify_error(text: &str) -> (ErrorKind, bool, String) {
+    if let Some((kind, lasting, message)) = antigravity_trouble(text) {
+        (kind, lasting, message.to_string())
+    } else if says_signed_out(text) {
+        (ErrorKind::Auth, false, SIGN_IN_AGAIN.to_string())
+    } else if looks_like_limit(text) || text.to_lowercase().contains("individual quota reached") {
+        (ErrorKind::Limit, false, text.to_string())
+    } else {
+        (ErrorKind::Backend, false, text.to_string())
+    }
+}
+
 /// What kind of trouble a message from the CLI describes.
 fn classify(text: &str) -> ErrorKind {
-    if says_signed_out(text) {
-        ErrorKind::Auth
-    } else if looks_like_limit(text) {
-        ErrorKind::Limit
-    } else {
-        ErrorKind::Backend
-    }
+    classify_error(text).0
 }
 
 /// Turns the CLI's output lines into canonical events, remembering what is
@@ -687,9 +785,8 @@ impl Translator {
             let text = error
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Antigravity ended the turn with the status {status}"));
-            let kind = classify(&text);
-            let message = if kind == ErrorKind::Auth { SIGN_IN_AGAIN.to_string() } else { text };
-            events.push(EventKind::Error { message, kind, lasting: false });
+            let (kind, lasting, message) = classify_error(&text);
+            events.push(EventKind::Error { message, kind, lasting });
         }
         let usage = &body["usage"];
         events.push(EventKind::TurnCompleted {
@@ -739,7 +836,7 @@ enum ModelsSaid {
 /// started.
 async fn ask_models() -> Result<ModelsSaid> {
     let mut cmd = command()?;
-    cmd.arg("models").stdin(std::process::Stdio::null());
+    cmd.current_dir(std::env::temp_dir()).arg("models").stdin(std::process::Stdio::null());
     let output = cmd.output().await.context("could not start Antigravity")?;
     let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     // A list is a list, whatever else it printed (a word about a sign-in
@@ -1325,5 +1422,48 @@ mod tests {
         assert_eq!(mode_args(PermissionMode::AcceptEdits, false), ["--mode", "accept-edits"]);
         assert_eq!(mode_args(PermissionMode::FullAuto, false), ["--dangerously-skip-permissions"]);
         assert!(mode_args(PermissionMode::FullAuto, true).is_empty());
+    }
+
+    #[test]
+    fn legacy_translator_classifies_antigravity_troubles() {
+        let shared = Mutex::new(Shared::default());
+        let mut translator = Translator::default();
+
+        let events = translator.translate(
+            &json!({ "event": "result", "result": { "status": "ERROR", "error": "MODEL_CAPACITY_EXHAUSTED: no capacity available" } }),
+            &shared,
+        );
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Overloaded, lasting: false, message }
+            if message == AGY_OUT_OF_CAPACITY
+        ));
+
+        let events = translator.translate(
+            &json!({ "event": "result", "result": { "status": "ERROR", "error": "Account suspended due to violation of terms" } }),
+            &shared,
+        );
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Other, lasting: true, message }
+            if message == AGY_ACCOUNT_PAUSED
+        ));
+
+        let events = translator.translate(
+            &json!({ "event": "result", "result": { "status": "ERROR", "error": "SUBSCRIPTION_REQUIRED" } }),
+            &shared,
+        );
+        assert!(matches!(
+            &events[0],
+            EventKind::Error { kind: ErrorKind::Other, lasting: true, message }
+            if message == AGY_SUBSCRIPTION_REQUIRED
+        ));
+
+        // Personal quota still stays Limit.
+        let events = translator.translate(
+            &json!({ "event": "result", "result": { "status": "ERROR", "error": "Individual quota reached. Resets in 10m." } }),
+            &shared,
+        );
+        assert!(matches!(&events[0], EventKind::Error { kind: ErrorKind::Limit, lasting: false, .. }));
     }
 }

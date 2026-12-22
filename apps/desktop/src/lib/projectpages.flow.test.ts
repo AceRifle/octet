@@ -9,11 +9,22 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Asked } from "./confirm";
 import { groupThreads } from "./library";
-import { pickerOrder, pinKey, pinnedGroupsFirst, projectMenu, projectName } from "./projectpages";
+import {
+  FILES_CHECK,
+  FILES_KEPT,
+  pickerOrder,
+  pinKey,
+  pinnedGroupsFirst,
+  PROJECT_FILES,
+  projectIn,
+  projectMenu,
+  projectName,
+  removeAbout,
+} from "./projectpages";
 import type { Request } from "./types";
 
 type Store = typeof import("./store");
-type Switches = { without: (name: string | null) => void };
+type Switches = { without: (name: string | null) => void; filesKept: (on?: boolean) => void };
 
 const SHOP = "C:\\Users\\sam\\Projects\\shop-site";
 const API = "C:\\Users\\sam\\Projects\\billing-api";
@@ -38,8 +49,8 @@ let asked: Request[];
 let askedOf: (string | null)[];
 /** The questions as they stood when the person answered them. */
 let questions: Asked[];
-/** What the person answers, in order. */
-let answers: boolean[];
+/** What the person answers, in order (`"ticked"`: yes, with the question's tick box ticked). */
+let answers: (boolean | "ticked")[];
 /** Requests of these kinds are refused with the engine's sentence. */
 let refused: Map<string, string>;
 /** Requests held back until the test lets them go, by their key. */
@@ -77,9 +88,9 @@ async function open(without: string | null = null): Promise<Store> {
     const shown = store.getState().asking;
     if (shown === null || seen.has(shown.id) || answers.length === 0) return;
     seen.add(shown.id);
-    const yes = answers.shift()!;
+    const given = answers.shift()!;
     questions.push(shown);
-    queueMicrotask(() => store.answerQuestion(shown.id, { yes, checked: false }));
+    queueMicrotask(() => store.answerQuestion(shown.id, { yes: given !== false, checked: given === "ticked" }));
   });
   await store.start();
   await until(() => store.getState().phase === "ready" && "t1" in store.getState().threads, "the page never was ready");
@@ -161,7 +172,8 @@ describe("the projects", () => {
   });
 
   it("is removed after Octet's question: at once, with its threads, and the engine is asked behind that", async () => {
-    const store = await open();
+    // (An engine that cannot delete a project's files asks as before.)
+    const store = await open(PROJECT_FILES);
     await until(() => store.getState().projectLists[""] !== undefined, "no projects");
     const threads = shopThreads(store);
     expect(threads.length).toBeGreaterThan(0);
@@ -177,6 +189,80 @@ describe("the projects", () => {
     go();
     expect(await done).toBe(true);
     expect(listOf(store).some((entry) => entry.dir === SHOP)).toBe(false);
+    expect(store.getState().removingProjects).toEqual({});
+  });
+
+  it("is offered with its folder and files when its engine can delete them; ticked, the files go too", async () => {
+    const store = await open();
+    await until(() => store.getState().projectLists[""] !== undefined, "no projects");
+    expect(listOf(store).find((entry) => entry.dir === SHOP)?.files_removable).toBe(true);
+    // A folder that is gone: never.
+    expect(listOf(store).find((entry) => entry.dir === GONE)?.exists).toBe(false);
+    expect(listOf(store).find((entry) => entry.dir === GONE)?.files_removable).toBeUndefined();
+    answers = ["ticked"];
+    expect(await store.askToRemoveProject(SHOP, null)).toBe(true);
+    expect(questions[0]?.body).toMatch(/^Its \d+ threads are deleted from Octet\. The folder and its files stay unless you tick the box below\.$/);
+    expect(questions[0]?.check).toEqual({
+      label: FILES_CHECK,
+      note: `${SHOP} on this computer is deleted for good. This cannot be undone: anything in it that is not saved somewhere else is lost.`,
+    });
+    expect(kinds("project_remove")).toEqual([{ project_remove: { dir: SHOP, files: true } }]);
+    expect(listOf(store).some((entry) => entry.dir === SHOP)).toBe(false);
+  });
+
+  it("says on its page that the files may go only when the tick box is offered", async () => {
+    const store = await open();
+    await until(() => store.getState().projectLists[""] !== undefined, "no projects");
+    const about = (dir: string) => removeAbout(store.filesCanGo(store.getState(), projectIn(listOf(store), dir), null));
+    expect(about(SHOP)).toBe("Deletes the project entry and its threads. You are asked whether its folder and files are deleted too.");
+    expect(about(GONE)).toBe("Deletes the project entry and its threads. Files on disk are not touched.");
+    // The page and the question agree: the tick box is there too.
+    answers = [false];
+    expect(await store.askToRemoveProject(SHOP, null)).toBe(false);
+    expect(questions[0]?.check?.label).toBe(FILES_CHECK);
+  });
+
+  it("says the files are not touched when its engine cannot delete them", async () => {
+    const store = await open(PROJECT_FILES);
+    await until(() => store.getState().projectLists[""] !== undefined, "no projects");
+    const shop = projectIn(listOf(store), SHOP);
+    expect(store.filesCanGo(store.getState(), shop, null)).toBe(false);
+    expect(removeAbout(store.filesCanGo(store.getState(), shop, null))).toBe(
+      "Deletes the project entry and its threads. Files on disk are not touched.",
+    );
+    answers = [false];
+    expect(await store.askToRemoveProject(SHOP, null)).toBe(false);
+    expect(questions[0]?.check).toBeUndefined();
+  });
+
+  it("left unticked, sends no word of the files", async () => {
+    const store = await open();
+    await until(() => store.getState().projectLists[""] !== undefined, "no projects");
+    answers = [true];
+    expect(await store.askToRemoveProject(SHOP, null)).toBe(true);
+    expect(questions[0]?.check?.label).toBe(FILES_CHECK);
+    const sent = kinds("project_remove");
+    expect(sent).toEqual([{ project_remove: { dir: SHOP } }]);
+    expect("files" in (sent[0] as { project_remove: object }).project_remove).toBe(false);
+  });
+
+  it("whose folder could not be deleted is listed again with the engine's sentence, its threads staying gone", async () => {
+    const store = await open();
+    await until(() => store.getState().projectLists[""] !== undefined, "no projects");
+    const threads = shopThreads(store);
+    expect(threads.length).toBeGreaterThan(0);
+    pretend().filesKept(true);
+    expect(await store.removeProject(SHOP, null, true)).toBe(true);
+    expect(kinds("project_remove").at(-1)).toEqual({ project_remove: { dir: SHOP, files: true } });
+    await until(() => store.getState().toasts.some((toast) => toast.title === FILES_KEPT), "no notice of the kept folder");
+    const notice = store.getState().toasts.find((toast) => toast.title === FILES_KEPT)!;
+    expect(notice.kind).toBe("error");
+    expect(notice.text).toMatch(/^Octet could not delete all of .*shop-site: .* The project is still listed, so you can try again\.$/);
+    // The project is in the list again; its threads are not.
+    await until(() => listOf(store).some((entry) => entry.dir === SHOP), "the project was not listed again");
+    await tick(50);
+    for (const id of threads) expect(store.getState().threads[id]).toBeUndefined();
+    expect(shopThreads(store)).toEqual([]);
     expect(store.getState().removingProjects).toEqual({});
   });
 

@@ -73,7 +73,14 @@ pub struct Stamp(Vec<(PathBuf, Option<SystemTime>, Option<SystemTime>, u64)>);
 /// Find `spec`'s program and tell how it was installed. None when it is not
 /// installed.
 pub fn find(spec: &ProviderSpec) -> Option<Found> {
-    let path = process::locate(spec).ok()?;
+    let path = if spec.is_acp() && !spec.acp_bin.is_empty() {
+        process::locate_acp(spec).ok()?
+    } else {
+        process::locate(spec).ok()?
+    };
+    if process::is_macos_app_bundle_or_target(&path) {
+        return None;
+    }
     let program = process::resolve(path.clone());
     let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     let install = classify(spec, &path, &real, &|file| file.is_file());
@@ -381,6 +388,9 @@ pub async fn installed_version(spec: &ProviderSpec, program: &Program, limit: Du
 }
 
 async fn version_of(program: &Program, args: &[&str], limit: Duration) -> Option<String> {
+    if process::is_macos_app_bundle_or_target(&program.exe) {
+        return None;
+    }
     let mut cmd = program.command();
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -1151,5 +1161,17 @@ mod tests {
         assert_eq!(readable("10%\r50%\r100%\n").as_deref(), Some("100%"));
         assert_eq!(readable("   \r\n"), None);
         assert_eq!(readable(&"x".repeat(5000)).map(|line| line.len()), Some(LONGEST_LINE));
+    }
+
+    #[tokio::test]
+    async fn version_of_refuses_macos_app_bundle_binary() {
+        let dir = std::env::temp_dir().join(format!("octet-b7-{}", octet_core::new_id()));
+        let macos = dir.join("Codex.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let fake_bin = macos.join("Codex");
+        std::fs::write(&fake_bin, "not executed").unwrap();
+        let program = Program { exe: fake_bin, prefix_args: Vec::new() };
+        assert_eq!(version_of(&program, &["--version"], Duration::from_secs(2)).await, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -136,6 +136,8 @@ export interface ProjectFacts {
   change?: boolean;
   /** Its engine says the folder is gone: no new thread there, nor opening it. */
   missing?: boolean;
+  /** Its folder can be re-pointed locally (capability `project_relocate`). */
+  relocate?: boolean;
 }
 
 /** A picture: sent with a message, waiting in the message box, or shown large. */
@@ -161,7 +163,7 @@ export type MenuTarget =
   | { kind: "terminal"; selected: boolean }
   | { kind: "link"; href: string }
   | { kind: "picture"; picture: PictureFacts }
-  | { kind: "selection"; text: string }
+  | { kind: "selection"; text: string; inTranscript?: boolean }
   | { kind: "file"; file: FileFacts }
   | { kind: "thread"; thread: string }
   | { kind: "project"; project: ProjectFacts }
@@ -178,6 +180,8 @@ export interface Found {
   project?: ProjectFacts | null;
   /** The text selected on the page, when the click was on it. */
   selection?: string | null;
+  /** Whether the selection is inside a thread transcript (enables "Quote"). */
+  selectionInTranscript?: boolean;
 }
 
 /**
@@ -190,7 +194,13 @@ export function targetOf(found: Found): MenuTarget {
   if (found.terminal) return { kind: "terminal", selected: found.terminal.selected };
   if (found.link) return { kind: "link", href: found.link };
   if (found.picture) return { kind: "picture", picture: found.picture };
-  if (found.selection) return { kind: "selection", text: found.selection };
+  if (found.selection) {
+    return {
+      kind: "selection",
+      text: found.selection,
+      ...(found.selectionInTranscript === true ? { inTranscript: true } : {}),
+    };
+  }
   if (found.file) return { kind: "file", file: found.file };
   if (found.thread) return { kind: "thread", thread: found.thread };
   if (found.project) return { kind: "project", project: found.project };
@@ -220,8 +230,13 @@ export function linkItems(): MenuEntry[] {
   ];
 }
 
-export function selectionItems(): MenuEntry[] {
-  return [{ id: "copy", label: "Copy" }];
+export function selectionItems(inTranscript = false): MenuEntry[] {
+  return inTranscript
+    ? [
+        { id: "copy", label: "Copy" },
+        { id: "quote", label: "Quote" },
+      ]
+    : [{ id: "copy", label: "Copy" }];
 }
 
 /**
@@ -235,10 +250,13 @@ export function selectionItems(): MenuEntry[] {
 export function projectItems(project: ProjectFacts, atComputer: boolean): MenuEntry[] {
   const items: MenuEntry[] = [];
   const missing = project.missing === true;
+  const canRelocate = !project.noProject && project.relocate === true && project.machine === null && atComputer;
+  if (missing && canRelocate) items.push({ id: "relocate-project", label: "Point to moved folder…" });
   if (project.starts && !missing) items.push({ id: "new-thread", label: "New thread" });
   if (!project.noProject) {
     items.push({ id: "copy-path", label: "Copy path" });
     if (project.machine === null && atComputer && !missing) items.push({ id: "open-folder", label: "Open folder" });
+    if (!missing && canRelocate) items.push({ id: "relocate-project", label: "Point to moved folder…" });
     items.push(...headExtras(project.pages === true, project.change === true));
   }
   return items;

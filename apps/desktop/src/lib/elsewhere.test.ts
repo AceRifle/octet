@@ -12,6 +12,7 @@ import {
   maySignInThere,
   missingLead,
   setUpWanted,
+  signedInAgain,
   signedInWords,
   signInTitle,
   signsItself,
@@ -58,6 +59,11 @@ describe("the words", () => {
   it("offers Sign in only to a device that may do everything", () => {
     expect(maySignInThere("everything")).toBe(true);
     expect(maySignInThere("look")).toBe(false);
+  });
+
+  it("says when an account was signed in again, here or on another computer", () => {
+    expect(signedInAgain("Claude Code", "Personal", null)).toBe('Signed in again: Claude Code account "Personal".');
+    expect(signedInAgain("Claude Code", "Work", "Server")).toBe('Server is signed in to Claude Code again ("Work").');
   });
 });
 

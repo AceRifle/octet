@@ -14,10 +14,12 @@ import {
   canAsk,
   cardBody,
   cardPrograms,
+  checkFailed,
   headerAge,
   headerAgeAccounts,
   isStale,
   NO_READING,
+  noAnswerWords,
   oldestAge,
   oldestReading,
   opensAsking,
@@ -295,7 +297,24 @@ describe("what the card lists", () => {
     expect(bodyWords(account("c", "codex"), "no-reading")).toBe(NO_READING);
   });
 
-  it("renders a signed-out notice with a Sign in button only when signed_out is true", async () => {
+  it("has plain words for signed out and no answer, and checkFailed only when usage_check_failed is not superseded", () => {
+    expect(SIGNED_OUT).toBe("Signed out.");
+    expect(SIGN_IN_AGAIN).toBe("Sign in again");
+    expect(noAnswerWords(account("a", "claude"), "Claude Code")).toBe(
+      "No answer from Claude Code just now. If this keeps happening, sign in again.",
+    );
+    expect(noAnswerWords(account("k", "openrouter", { kind: "api_key" }), "OpenRouter")).toBe(
+      "No answer from the service just now.",
+    );
+
+    expect(checkFailed(account("a", "claude"))).toBe(false);
+    expect(checkFailed(account("a", "claude", { usage_check_failed: false }))).toBe(false);
+    expect(checkFailed(account("a", "claude", { usage_check_failed: true }))).toBe(true);
+    expect(checkFailed(account("a", "claude", { usage_check_failed: true, signed_out: true }))).toBe(false);
+    expect(checkFailed(account("a", "claude", { usage_check_failed: true, paused: true }))).toBe(false);
+  });
+
+  it("renders a signed-out notice with a Sign in again button only when signed_out is true", async () => {
     vi.stubGlobal("self", globalThis);
     const React = await import("react");
     const { renderToString } = await import("react-dom/server");
@@ -305,7 +324,45 @@ describe("what the card lists", () => {
     expect(ok).toBe("");
 
     const out = renderToString(React.createElement(SignedOutNotice, { account: account("a", "claude", { signed_out: true }) }));
-    expect(out).toContain(SIGNED_OUT);
-    expect(out).toContain(SIGN_IN_AGAIN);
+    expect(out).toContain("Signed out.");
+    expect(out).toContain("Sign in again");
+  });
+
+  it("renders a check-failed notice with a Sign in again button for a subscription, without a button for an API key, and never when signed out", async () => {
+    vi.stubGlobal("self", globalThis);
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
+    const { CheckFailedNotice } = await import("../components/UsageCard");
+
+    const healthy = renderToString(React.createElement(CheckFailedNotice, { account: account("a", "claude"), program: "Claude Code" }));
+    expect(healthy).toBe("");
+
+    const sub = renderToString(
+      React.createElement(CheckFailedNotice, {
+        account: account("a", "claude", { usage_check_failed: true }),
+        program: "Claude Code",
+      }),
+    );
+    expect(sub).toContain("No answer from Claude Code just now. If this keeps happening, sign in again.");
+    expect(sub).toContain("<button");
+    expect(sub).toContain("Sign in again");
+
+    const key = renderToString(
+      React.createElement(CheckFailedNotice, {
+        account: account("k", "openrouter", { kind: "api_key", usage_check_failed: true }),
+        program: "OpenRouter",
+      }),
+    );
+    expect(key).toContain("No answer from the service just now.");
+    expect(key).not.toContain("<button");
+    expect(key).not.toContain("Sign in again");
+
+    const signedOut = renderToString(
+      React.createElement(CheckFailedNotice, {
+        account: account("a", "claude", { usage_check_failed: true, signed_out: true }),
+        program: "Claude Code",
+      }),
+    );
+    expect(signedOut).toBe("");
   });
 });

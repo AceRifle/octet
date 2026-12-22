@@ -138,12 +138,19 @@ impl Kept {
     }
 
     fn text(&self) -> String {
-        let mut out = String::from_utf8_lossy(&self.head).into_owned();
-        if self.dropped > 0 {
-            out.push_str(&format!("\n… ({} bytes left out) …\n", self.dropped));
+        if self.dropped == 0 {
+            let mut all = Vec::with_capacity(self.head.len() + self.tail.len());
+            all.extend_from_slice(&self.head);
+            all.extend(self.tail.iter().copied());
+            return String::from_utf8_lossy(&all).into_owned();
         }
-        let tail: Vec<u8> = self.tail.iter().copied().collect();
-        out.push_str(&String::from_utf8_lossy(&tail));
+        let head = octet_core::text::trim_trailing_incomplete_utf8(&self.head);
+        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
+        let tail = octet_core::text::trim_leading_incomplete_utf8(&tail_bytes);
+        let dropped = self.dropped + (self.head.len() - head.len()) + (tail_bytes.len() - tail.len());
+        let mut out = String::from_utf8_lossy(head).into_owned();
+        out.push_str(&format!("\n… ({dropped} bytes left out) …\n"));
+        out.push_str(&String::from_utf8_lossy(tail));
         out
     }
 }
@@ -420,6 +427,23 @@ mod tests {
             (printed.head.as_slice(), printed.tail.as_slice(), printed.dropped),
             (&b"abcd"[..], &b"ghij"[..], 2)
         );
+    }
+
+    #[test]
+    fn kept_truncation_never_splits_multibyte_utf8() {
+        for sample in ["é", "你好", "🚀"] {
+            let repeated = sample.repeat(20);
+            for keep in 1..=10 {
+                let mut kept = Kept::new(keep);
+                kept.push(repeated.as_bytes());
+                let text = kept.text();
+                assert!(!text.contains('\u{FFFD}'), "sample={sample:?} keep={keep} text={text:?}");
+            }
+        }
+        // Also when head + tail hold the full text (dropped == 0) with a char straddling head/tail.
+        let mut kept = Kept::new(5);
+        kept.push("a你好b".as_bytes()); // 1 + 3 + 3 + 1 = 8 bytes, head=5 cuts middle of second char
+        assert_eq!(kept.text(), "a你好b");
     }
 
     #[tokio::test]

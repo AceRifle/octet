@@ -70,6 +70,15 @@ pub enum AccountAction {
     },
     /// Show your connected accounts and their usage.
     List,
+    /// Sign an account in again when its sign-in ran out. It stays the same
+    /// account: nothing is added.
+    SignIn {
+        account: String,
+        /// Sign in on another device (for a computer you are not sitting
+        /// at, or one without a browser): nothing is opened here.
+        #[arg(long)]
+        device: bool,
+    },
     /// Give an account a new name.
     Rename { account: String, label: String },
     /// Disconnect an account and delete its stored login.
@@ -165,6 +174,10 @@ pub async fn run(paths: &Paths, action: AccountAction) -> Result<()> {
             }
             print!("{}", versions_text(&versions, &crate::reach::there()));
             Ok(())
+        }
+        AccountAction::SignIn { account, device } => {
+            let mut typed = Typed::default();
+            sign_in_again(paths, &account, device, &mut typed).await
         }
         AccountAction::Rename { account, label } => {
             let (client, _) = crate::reach::connect(paths).await?;
@@ -550,6 +563,7 @@ fn explain(step: &SignInStep, name: &str) -> String {
 
 /// Sign in through the engine: it follows the provider's own sign-in
 /// program, this terminal shows where to go and passes a pasted code on.
+#[allow(clippy::too_many_arguments)]
 async fn add_guided(
     client: &Client,
     mut notifications: Notifications,
@@ -557,13 +571,16 @@ async fn add_guided(
     label: Option<String>,
     device: bool,
     account: Option<String>,
+    again: Option<String>,
     typed: &mut Typed,
 ) -> Result<()> {
     println!("Signing in to {} with its own sign-in.\n", spec.name);
-    let step = match account {
-        None => client.sign_in_start(spec.id, label, device).await?,
+    let is_again = again.is_some();
+    let step = match (again, account) {
+        (Some(again), _) => client.sign_in_again(spec.id, &again, device).await?,
+        (None, None) => client.sign_in_start(spec.id, label, device).await?,
         // Under the id the subscription has on another computer.
-        Some(account) => {
+        (None, Some(account)) => {
             let request = Request::SignInStart {
                 provider: spec.id.to_string(),
                 label,
@@ -571,6 +588,7 @@ async fn add_guided(
                 account: Some(account.trim().to_string()),
                 // A terminal follows the code way only.
                 code_free: false,
+                again: None,
             };
             match client.request(request).await? {
                 Response::SignIn(step) => step,
@@ -590,12 +608,21 @@ async fn add_guided(
                     let Some(account) = account else {
                         bail!("{}", error.unwrap_or_else(|| "The sign-in did not go through.".to_string()));
                     };
-                    println!(
-                        "Connected {} account \"{}\" ({}).",
-                        spec.name,
-                        account.label,
-                        account.identity.as_deref().unwrap_or("signed in")
-                    );
+                    if is_again {
+                        println!(
+                            "Signed in again: {} account \"{}\" ({}).",
+                            spec.name,
+                            account.label,
+                            account.identity.as_deref().unwrap_or("signed in")
+                        );
+                    } else {
+                        println!(
+                            "Connected {} account \"{}\" ({}).",
+                            spec.name,
+                            account.label,
+                            account.identity.as_deref().unwrap_or("signed in")
+                        );
+                    }
                     if let Some(note) = note {
                         println!("{note}");
                     }
@@ -616,10 +643,28 @@ async fn add_guided(
             }
             _ = tokio::signal::ctrl_c() => {
                 let _ = client.sign_in_cancel(&step.id).await;
+                if is_again {
+                    bail!("The sign-in was given up.");
+                }
                 bail!("The sign-in was given up, so no account was added.");
             }
         }
     }
+}
+
+async fn sign_in_again(paths: &Paths, account: &str, device: bool, typed: &mut Typed) -> Result<()> {
+    let (client, notifications) = octet_engine::connect(paths).await?;
+    if !client.can("sign_in_again") {
+        bail!("This Octet's engine is too old to sign an account in again. Restart Octet and try again.");
+    }
+    let found = find_account(&client.accounts().await?, account)?.clone();
+    if found.kind == AccountKind::ApiKey {
+        bail!("“{}” is an API key: there is no sign-in to do again.", found.label);
+    }
+    let Some(spec) = resolve_provider(&found.provider) else {
+        bail!("Octet does not know a subscription called `{}`.", found.provider);
+    };
+    add_guided(&client, notifications, spec, None, device, None, Some(found.id), typed).await
 }
 
 /// How long `account add` waits for the engine to say how a program that
@@ -772,7 +817,7 @@ async fn add(
         let signed_in_already =
             !spec.has_profiles() && matches!(octet_accounts::identity(spec, None).await, Ok(Some(_)));
         if !signed_in_already {
-            return add_guided(&client, notifications, spec, label, device, account, typed).await;
+            return add_guided(&client, notifications, spec, label, device, account, None, typed).await;
         }
     }
     if account.is_some() {

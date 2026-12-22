@@ -418,7 +418,10 @@ impl Pretend {
                         if matches!(frame.req, Request::ThreadList { include_archived: true }) {
                             for n in 0..FLOOD {
                                 let alert = Notification::Alert {
+                                    id: None,
                                     thread: None,
+                                    kind: None,
+                                    quiet_phone: false,
                                     title: n.to_string(),
                                     text: String::new(),
                                 };

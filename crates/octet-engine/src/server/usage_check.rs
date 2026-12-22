@@ -51,6 +51,10 @@ pub(super) struct UsageChecks {
     /// Accounts whose last usage check reported nobody signed in. Cleared as
     /// soon as a check, a thread, or a fresh sign-in succeeds (never stored).
     pub(super) signed_out: HashSet<String>,
+    /// Accounts whose last usage check a window asked for got no reading.
+    /// Cleared as soon as a check, a thread, a signed-out result, or a fresh
+    /// sign-in/removal supersedes it (never stored).
+    pub(super) failed: HashSet<String>,
 }
 
 impl Engine {
@@ -144,6 +148,25 @@ impl Engine {
         }
     }
 
+    /// Ask `account_id`'s limits at once, nobody waiting (e.g. right after
+    /// signing an account in again). Does nothing when the account is gone,
+    /// cannot be checked, is paused, its program is being updated, or a check
+    /// is already under way.
+    pub(super) fn usage_ask_now(&mut self, account_id: &str) {
+        let Some(account) = self.accounts.iter().find(|account| account.id == account_id).cloned() else {
+            return;
+        };
+        if !self.usage_checkable(&account)
+            || account.paused
+            || self.held_by_update(&account.provider)
+            || self.usage_checks.asking.contains(&account.id)
+        {
+            return;
+        }
+        self.usage_checks.asking.insert(account.id.clone());
+        self.usage_ask(&account);
+    }
+
     /// Ask one account's program (or spend endpoint for supported API keys),
     /// off the loop, and carry on with what it said in [`Engine::usage_checked`].
     fn usage_ask(&self, account: &Account) {
@@ -185,34 +208,76 @@ impl Engine {
         });
     }
 
+    /// A thread's turn failed with an auth error: when its account is a
+    /// subscription whose limits can be checked, mark it signed out.
+    pub(super) fn usage_auth_failed(&mut self, thread: &str) {
+        let Some(account_id) = self.threads.get(thread).and_then(|t| t.meta.account.clone()) else { return };
+        let Some(account) = self.accounts.iter().find(|account| account.id == account_id) else {
+            return;
+        };
+        if account.kind != AccountKind::Subscription
+            || !usage_check::can_check(&account.provider, account.kind)
+        {
+            return;
+        }
+        let changed = self.usage_checks.signed_out.insert(account_id.clone())
+            | self.usage_checks.failed.remove(&account_id);
+        if changed {
+            self.accounts_changed();
+        }
+    }
+
+    /// A turn of `thread` ended: when it completed (`StopReason::Completed`),
+    /// clear any `signed_out` mark on its account. Interrupted and failed turns
+    /// leave the mark in place.
+    pub(super) fn usage_turn_completed(&mut self, thread: &str, stop: StopReason) {
+        if stop != StopReason::Completed {
+            return;
+        }
+        let Some(account_id) = self.threads.get(thread).and_then(|t| t.meta.account.clone()) else { return };
+        if self.usage_checks.signed_out.remove(&account_id) {
+            self.accounts_changed();
+        }
+    }
+
     /// An account's ask is over: take in what its program said, if anything,
     /// and answer the requests that waited for nothing else.
     fn usage_checked(&mut self, id: &str, said: Option<usage_check::Reading>) {
         self.usage_checks.asking.remove(id);
+        let awaited = self.usage_checks.waiting.iter().any(|(_, ids)| ids.contains(id));
         match said {
             Some(usage_check::Reading::RateLimit { windows, limited }) => {
-                let was_out = self.usage_checks.signed_out.remove(id);
-                self.account_usage(id, &windows, Some(limited), true);
-                if was_out {
+                let cleared = self.usage_checks.signed_out.remove(id) | self.usage_checks.failed.remove(id);
+                let told = self.account_usage(id, &windows, Some(limited), true);
+                if cleared && !told {
                     self.accounts_changed();
                 }
             }
-            Some(usage_check::Reading::UsageWindows { windows }) => {
-                let was_out = self.usage_checks.signed_out.remove(id);
+            Some(usage_check::Reading::UsageWindows { windows }) if !windows.is_empty() => {
+                let cleared = self.usage_checks.signed_out.remove(id) | self.usage_checks.failed.remove(id);
                 self.drop_reached_limit_window(id, &windows);
-                self.account_usage(id, &windows, None, true);
-                if was_out {
+                let told = self.account_usage(id, &windows, None, true);
+                if cleared && !told {
                     self.accounts_changed();
                 }
             }
             Some(usage_check::Reading::Spend(spend)) => {
                 self.usage_checks.signed_out.remove(id);
+                self.usage_checks.failed.remove(id);
                 self.account_spend(id, spend);
             }
-            Some(usage_check::Reading::SignedOut) if self.usage_checks.signed_out.insert(id.to_string()) => {
-                self.accounts_changed();
+            Some(usage_check::Reading::SignedOut) => {
+                let changed =
+                    self.usage_checks.signed_out.insert(id.to_string()) | self.usage_checks.failed.remove(id);
+                if changed {
+                    self.accounts_changed();
+                }
             }
-            Some(usage_check::Reading::SignedOut) | None => {}
+            Some(usage_check::Reading::UsageWindows { .. }) | None => {
+                if awaited && self.usage_checks.failed.insert(id.to_string()) {
+                    self.accounts_changed();
+                }
+            }
         }
         let mut done = Vec::new();
         self.usage_checks.waiting.retain_mut(|(reply, awaited)| {
@@ -580,5 +645,138 @@ mod tests {
         assert!(!shown(&engine, "a1").signed_out);
         assert!(!stored(&engine).signed_out);
         assert!(told(&mut rx) >= 1);
+    }
+
+    #[tokio::test]
+    async fn awaited_no_reading_marks_failed_once_and_unawaited_does_not() {
+        let (mut engine, mut rx) = engine();
+        let shown = |engine: &Engine, id: &str| {
+            engine.shown_accounts().into_iter().find(|account| account.id == id).unwrap()
+        };
+        let wait_for = |engine: &mut Engine, id: &str| {
+            engine.usage_checks.asking.insert(id.into());
+            engine
+                .usage_checks
+                .waiting
+                .push((Reply { conn: 1, id: 1, token: 0 }, HashSet::from([id.into()])));
+        };
+
+        // An ask nobody waited for sets nothing.
+        engine.usage_checks.asking.insert("a1".into());
+        engine.usage_checked("a1", None);
+        assert!(!shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 0);
+
+        // An ask a request waited for that got no reading sets usage_check_failed
+        // on the shown account only, and tells windows once.
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", None);
+        assert!(shown(&engine, "a1").usage_check_failed);
+        assert!(!engine.accounts[0].usage_check_failed);
+        assert!(engine.store.accounts().unwrap().is_empty());
+        assert_eq!(told(&mut rx), 1);
+
+        // A second awaited no-reading tells nobody.
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", Some(usage_check::Reading::UsageWindows { windows: Vec::new() }));
+        assert!(shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 0);
+
+        // A later reading clears it and tells windows.
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", Some(usage_check::Reading::UsageWindows { windows: windows(20.0) }));
+        assert!(!shown(&engine, "a1").usage_check_failed);
+        assert!(!stored(&engine).usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
+
+        // SignedOut clears usage_check_failed and sets signed_out; a subsequent
+        // no-reading check leaves signed_out set.
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", None);
+        assert!(shown(&engine, "a1").usage_check_failed);
+        let _ = told(&mut rx);
+
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", Some(usage_check::Reading::SignedOut));
+        assert!(shown(&engine, "a1").signed_out);
+        assert!(!shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
+
+        wait_for(&mut engine, "a1");
+        engine.usage_checked("a1", None);
+        assert!(shown(&engine, "a1").signed_out);
+        assert!(shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn thread_auth_error_marks_checkable_account_and_completed_turn_clears_it() {
+        let (mut engine, mut rx) = engine();
+        let shown = |engine: &Engine, id: &str| {
+            engine.shown_accounts().into_iter().find(|account| account.id == id).unwrap()
+        };
+
+        // Also add a cursor subscription (cannot be checked) and a thread on it.
+        let cursor: Account = serde_json::from_value(json!({
+            "id": "cur1", "provider": "cursor", "kind": "subscription", "label": "cursor",
+            "created_at": "2026-12-01T09:00:00Z"
+        }))
+        .unwrap();
+        engine.accounts.push(cursor);
+        let cursor_thread: ThreadSnapshot = serde_json::from_value(json!({"meta": {
+            "id": "th-cur", "title": "th-cur", "project_dir": "/projects/x",
+            "target": {"provider": "cursor", "model": "m"}, "account": "cur1",
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }}))
+        .unwrap();
+        engine.threads.insert("th-cur".into(), cursor_thread);
+
+        // Auth error on checkable subscription sets signed_out, clears failed, tells windows.
+        engine.usage_checks.failed.insert("a1".into());
+        engine.usage_auth_failed("th");
+        assert!(shown(&engine, "a1").signed_out);
+        assert!(!shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
+
+        // Auth error on non-checkable account (cursor) does nothing.
+        engine.usage_auth_failed("th-cur");
+        assert!(!shown(&engine, "cur1").signed_out);
+        assert_eq!(told(&mut rx), 0);
+
+        // A failed turn does not clear signed_out.
+        engine.usage_turn_completed("th", StopReason::Failed);
+        assert!(shown(&engine, "a1").signed_out);
+        assert_eq!(told(&mut rx), 0);
+
+        // An interrupted turn does not clear signed_out.
+        engine.usage_turn_completed("th", StopReason::Interrupted);
+        assert!(shown(&engine, "a1").signed_out);
+        assert_eq!(told(&mut rx), 0);
+
+        // A completed turn clears signed_out and tells windows.
+        engine.usage_turn_completed("th", StopReason::Completed);
+        assert!(!shown(&engine, "a1").signed_out);
+        assert_eq!(told(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_thread_usage_reading_clears_neither_mark() {
+        let (mut engine, mut rx) = engine();
+        let shown = |engine: &Engine, id: &str| {
+            engine.shown_accounts().into_iter().find(|account| account.id == id).unwrap()
+        };
+        engine.usage_checks.signed_out.insert("a1".into());
+        engine.usage_checks.failed.insert("a1".into());
+
+        engine.show_usage("th", &[]);
+        assert!(shown(&engine, "a1").signed_out);
+        assert!(shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 0);
+
+        // A non-empty reading clears both marks and tells windows.
+        engine.show_usage("th", &windows(10.0));
+        assert!(!shown(&engine, "a1").signed_out);
+        assert!(!shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
     }
 }

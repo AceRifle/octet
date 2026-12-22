@@ -28,7 +28,7 @@ import {
   whenForgotten,
 } from "./store";
 import type { CloudSpeechModel, SpeechModel, Voice } from "./types";
-import { boxes, unsent } from "./unsent";
+import { boxes, deleteUnsent, setUnsent, unsent } from "./unsent";
 import {
   advance,
   appendWords,
@@ -54,7 +54,7 @@ import {
 export { boxes, unsent };
 // A deleted thread's text goes with it.
 whenForgotten((threads) => {
-  for (const thread of threads) unsent.delete(thread);
+  for (const thread of threads) deleteUnsent(thread);
 });
 
 /** The message box on screen, and how words are put in at its cursor. */
@@ -81,7 +81,7 @@ function writeDown(key: string, words: string): void {
   // Tried in Settings → Voice: shown there, and put into no message.
   if (key === TRY_KEY) return setVoiceState({ tried: words });
   if (onScreen?.key === key) return onScreen.write(words);
-  unsent.set(key, appendWords(unsent.get(key) ?? "", words));
+  setUnsent(key, appendWords(unsent.get(key) ?? "", words));
   for (const tell of boxes) tell(key);
   if (key !== boxOnScreen()) {
     toast("info", "What you dictated was added to the message you were writing in the other thread.");

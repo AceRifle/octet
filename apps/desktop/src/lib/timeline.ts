@@ -70,12 +70,19 @@ export interface TimelineFacts {
  * entry; everything else as it is.
  */
 export function timeline(items: readonly Item[], times: readonly TurnTime[], facts: TimelineFacts): Entry[] {
+  const orderedTimes = orderedByAt(times);
+  let timeIdx = 0;
   const entries: Entry[] = [];
   let start = 0;
   while (start < items.length) {
     // One turn: from where it starts up to (not including) where the next one starts.
     let end = start + 1;
     while (end < items.length && !startsTurn(items[end]!)) end++;
+    while (timeIdx < orderedTimes.length && orderedTimes[timeIdx]!.at < start) timeIdx++;
+    const timeStart = timeIdx;
+    while (timeIdx < orderedTimes.length && orderedTimes[timeIdx]!.at < end) timeIdx++;
+    const timeEnd = timeIdx;
+
     const opener = startsTurn(items[start]!) ? start : -1;
     if (opener !== -1) entries.push({ kind: "item", item: items[start]!, index: start });
     const from = opener === -1 ? start : start + 1;
@@ -92,14 +99,15 @@ export function timeline(items: readonly Item[], times: readonly TurnTime[], fac
       for (let at = from; at < first; at++) entries.push({ kind: "item", item: items[at]!, index: at });
       const inside = items.slice(first, last + 1).map((item, offset) => ({ item, index: first + offset }));
       const newest = end === items.length;
+      const live = newest && facts.busy;
       entries.push({
         kind: "work",
         key: items[first]!.key,
         items: inside,
         steps: inside.filter((entry) => WORK.has(entry.item.type)).length,
-        took: tookOf(times, start, end, newest && facts.busy),
-        startedAt: startedOf(times, start, end),
-        live: newest && facts.busy,
+        took: tookOfRange(orderedTimes, timeStart, timeEnd, live),
+        startedAt: timeStart < timeEnd ? orderedTimes[timeStart]!.started : null,
+        live,
         asks: items
           .slice(from, end)
           .some((item) => item.type === "approval" && item.decision === null && facts.pending.includes(item.id)),
@@ -114,23 +122,28 @@ export function timeline(items: readonly Item[], times: readonly TurnTime[], fac
   return entries;
 }
 
-/** How long the turns that began between `from` and `to` took together; `null` when that is not known. */
-function tookOf(times: readonly TurnTime[], from: number, to: number, live: boolean): number | null {
-  if (live) return null;
-  const turns = times.filter((time) => time.at >= from && time.at < to);
-  if (turns.length === 0) return null;
-  const started = Date.parse(turns[0]!.started);
-  const lastEnd = turns[turns.length - 1]!.ended;
-  if (lastEnd === null || turns.some((time) => time.ended === null)) return null;
+/** Return `times` ordered by `at` without copying when already monotonic. */
+function orderedByAt(times: readonly TurnTime[]): readonly TurnTime[] {
+  for (let i = 1; i < times.length; i++) {
+    if (times[i]!.at < times[i - 1]!.at) {
+      return [...times].sort((a, b) => a.at - b.at);
+    }
+  }
+  return times;
+}
+
+/** How long the turns in `times[from..to)` took together; `null` when that is not known. */
+function tookOfRange(times: readonly TurnTime[], from: number, to: number, live: boolean): number | null {
+  if (live || from >= to) return null;
+  const started = Date.parse(times[from]!.started);
+  const lastEnd = times[to - 1]!.ended;
+  if (lastEnd === null) return null;
+  for (let i = from; i < to; i++) {
+    if (times[i]!.ended === null) return null;
+  }
   const ended = Date.parse(lastEnd);
   if (Number.isNaN(started) || Number.isNaN(ended) || ended < started) return null;
   return ended - started;
-}
-
-/** The ISO timestamp when the first turn in `[from, to)` started, or `null` when unknown. */
-function startedOf(times: readonly TurnTime[], from: number, to: number): string | null {
-  const first = times.find((time) => time.at >= from && time.at < to);
-  return first ? first.started : null;
 }
 
 /** Whether a turn's work is shown open when it is first drawn: while it runs, and when it asks or failed. */
@@ -193,4 +206,37 @@ export function workSummary(entry: Pick<Extract<Entry, { kind: "work" }>, "items
   const joined = phrases.join(", ");
   const actions = joined[0]!.toUpperCase() + joined.slice(1);
   return hasDuration ? `${actions} · ${duration(entry.took!)}` : actions;
+}
+
+/**
+ * Reuse previous `"work"` Entry object references when a finished turn's work
+ * has not changed, so `React.memo(WorkEntry)` skips re-rendering older turns.
+ */
+export function stabilizeTimeline(prev: readonly Entry[], next: Entry[]): Entry[] {
+  if (prev.length === 0) return next;
+  const prevWork = new Map<number, Extract<Entry, { kind: "work" }>>();
+  for (const entry of prev) {
+    if (entry.kind === "work") prevWork.set(entry.key, entry);
+  }
+  if (prevWork.size === 0) return next;
+  for (let i = 0; i < next.length; i++) {
+    const entry = next[i]!;
+    if (entry.kind !== "work") continue;
+    const old = prevWork.get(entry.key);
+    if (
+      old !== undefined &&
+      old.took === entry.took &&
+      old.startedAt === entry.startedAt &&
+      old.live === entry.live &&
+      old.asks === entry.asks &&
+      old.failed === entry.failed &&
+      old.items.length === entry.items.length &&
+      old.items[0]?.item === entry.items[0]?.item &&
+      old.items[old.items.length - 1]?.item === entry.items[entry.items.length - 1]?.item &&
+      old.items.every((inside, idx) => inside.item === entry.items[idx]!.item && inside.index === entry.items[idx]!.index)
+    ) {
+      next[i] = old;
+    }
+  }
+  return next;
 }
