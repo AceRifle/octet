@@ -47,6 +47,13 @@ across models and accounts while you are away.
 | GitHub Copilot | subscription sign-in | tested against a stand-in, not yet tried with the real program |
 | Kimi Code | subscription sign-in | tested against a stand-in, not yet tried with the real program |
 | Grok | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Kiro | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Cline | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Kilo Code | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Hermes | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Factory Droid | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Mistral Vibe | subscription sign-in | tested against a stand-in, not yet tried with the real program |
+| Pi | subscription sign-in | tested against a stand-in, not yet tried with the real program |
 | Anthropic API | API key | tested against a stand-in, not yet tried with a real key |
 | OpenAI API | API key | tested against a stand-in, not yet tried with a real key |
 | Gemini API | API key | tested against a stand-in, not yet tried with a real key |
@@ -157,13 +164,15 @@ this, so that program must be on the computer:
 [Claude Code](https://claude.com/claude-code) for Claude,
 [Codex](https://developers.openai.com/codex/cli) for ChatGPT,
 [Antigravity](https://antigravity.google) for Gemini, and likewise the
-Cursor, OpenCode, GitHub Copilot, Kimi Code and Grok command-line programs.
+Cursor, OpenCode, GitHub Copilot, Kimi Code, Grok, Kiro, Cline, Kilo Code,
+Hermes, Factory Droid, Mistral Vibe and Pi command-line programs.
 When Claude Code, Codex or Antigravity is missing, Octet installs it with
 its maker's own installer after asking; for the others it names the maker's install
 page ([Installing the AI programs](#installing-the-ai-programs)). Then press *Sign in* in
 the app (*Settings → Accounts*; the less common programs are under *More
 programs*) or run `octet account add <name>` with one of `claude`, `codex`,
-`antigravity`, `cursor`, `opencode`, `copilot`, `kimi`, `grok`. Your
+`antigravity`, `cursor`, `opencode`, `copilot`, `kimi`, `grok`, `kiro`,
+`cline`, `kilo`, `hermes`, `droid`, `vibe`, `pi`. Your
 browser opens on the vendor's normal page; approve the sign-in there. It is
 always the vendor's sign-in: Octet never sees your password or the login
 token.
@@ -186,7 +195,7 @@ from another device, or on another computer of your Connect, is always
 the way with a code. The way without a code rests on how another app
 drives Antigravity and has not yet been tried with the real Antigravity
 ([What only you can try](#what-only-you-can-try)). For the other programs (Cursor, OpenCode, GitHub Copilot,
-Kimi Code, Grok) the vendor's own sign-in program runs in a terminal
+Kimi Code, Grok, Kiro, Cline, Kilo Code, Hermes, Factory Droid, Mistral Vibe, Pi) the vendor's own sign-in program runs in a terminal
 inside the dialog and talks to you there. When it has gone through, the
 dialog says *Signed in.* and closes by itself; when it ends without
 signing in, what it said stays above, with *Try again*, and closing the
@@ -196,7 +205,8 @@ Codex's or Antigravity's own sign-in screen in that terminal too, should
 the followed way not work for you; in a terminal, `octet account add
 <name> --terminal` does it there.
 
-Antigravity, Cursor, OpenCode, GitHub Copilot and Grok have one sign-in for
+Antigravity, Cursor, OpenCode, GitHub Copilot, Grok, Kiro, Cline,
+Kilo Code, Hermes, Factory Droid, Mistral Vibe and Pi have one sign-in for
 the whole computer. Once that has its account, *Settings → Accounts*
 offers *Sign in again* for it, which signs the computer in again and keeps
 the account (for when the program's sign-in has run out). For the
@@ -204,6 +214,27 @@ programs that sign in in the dialog's terminal, while the program is still
 signed in the terminal says it is connected already, the dialog's last
 line reads *It ended without signing in. What it said is above.*, and
 nothing changes.
+
+**When a sign-in has run out.** The account says *Signed out.* with *Sign
+in again* (on the usage card, in *Settings → Usage* and on the account in
+*Settings → Accounts*). *Sign in again* signs **that same account** in
+again: it keeps its name, its threads and its place in your settings, and
+no second account appears. When it is done Octet says *Signed in again*
+and reads the account's limits. If you signed in as somebody else, the
+account is theirs from then on, and the dialog stays to say so. In a
+terminal, `octet account sign-in <name>` does the same (with `--device`
+for a computer you are not at). *Sign in* and *Add another* still add an
+account; if its address is already the name of one, it is named with its
+plan, for example `me@example.com (max)`, not with a number.
+
+**Staying signed in.** Each AI program renews its own sign-in while it
+runs; Octet never holds or renews a login itself. What Octet does is stay
+out of the way: it never cuts a program off while it may be renewing.
+When a check, a model list or a thread's program is done, Octet closes the
+program's input and lets it end by itself (it gets 5 seconds; 20 when
+Octet had stopped waiting for its answer), and only then ends what is
+still there. A renewal cut off half-way can lose a sign-in, so this holds
+for every program: Claude Code, Codex, Antigravity and the others.
 
 **Signing in on another device** (`octet account add claude --device`, or
 *Sign in on another device instead* in the app): nothing is opened on this
@@ -225,7 +256,8 @@ the Windows Credential Manager, or on Linux a file only you can read inside
 **Several accounts.** *Add another* (or `octet account add` again, with
 `--label work`) connects a second account. This works for Claude, Codex,
 Kimi Code and every API-key service. Antigravity, Cursor, OpenCode, GitHub
-Copilot and Grok keep one sign-in for the whole computer, so Octet can
+Copilot, Grok, Kiro, Cline, Kilo Code, Hermes, Factory Droid, Mistral Vibe
+and Pi keep one sign-in for the whole computer, so Octet can
 connect only one account of each. (Antigravity keeps its sign-in in the
 system's own key store, under its own name; Octet does not move it into a
 folder of its own, which would mean pretending to Antigravity that it runs
@@ -251,7 +283,8 @@ the missing ones can be signed in there with one press. See
 Octet installs **Claude Code, Codex and Antigravity** itself when they
 are missing, with **their makers' own installers**, and only after you
 said yes to a question that shows the command. It installs no other
-program: for Cursor, OpenCode, GitHub Copilot, Kimi Code and Grok it says
+program: for Cursor, OpenCode, GitHub Copilot, Kimi Code, Grok, Kiro,
+Cline, Kilo Code, Hermes, Factory Droid, Mistral Vibe and Pi it says
 *Not installed* and links to the maker's page (*How to install*), and
 `octet account list` prints that page.
 
@@ -497,16 +530,24 @@ names and where to delete them
   (commands, file changes, what it thought) is folded under one line,
   *Worked for 2m 14s* (or the number of steps when the time is not known);
   it stays open while the AI works, when it asks something, and when
-  something in it failed. Click the line to open or close it. When the AI
+  something in it failed. Click the line to open or close it. Selecting
+  text in a message offers *Quote* (to paste it as a quote into the message
+  box) and *Ask side question* (to open a side question beside the thread on
+  its own model, reading the thread's history without changing the thread;
+  `/btw` opens one too). When the AI
   needs your permission, the question stays in sight, with *Allow*, *Allow
-  for this thread* and *Deny*.
+  for this thread* and *Deny*. When an account is signed out, a *Sign in
+  again* card appears right in the thread while messages sent meanwhile
+  wait, and the thread carries on once signed in.
 - **Details:** a card beside the conversation (over it, when the window is
   narrow) with the rest of what there is to know about the thread: the
   computer and the folder it works in (a click opens the folder), where it
   works (*Its own copy*, *The project folder*), the automation that started
   it, its branch, *Commit…* (with a small menu for *Push*, *Pull request…*
   and *Merge…*, each of which opens *Changes* at that step), its pull
-  request, its changes, its sub-agents, and *About this thread*: standing
+  request, its changes, its sub-agents, the AI's own task list (Claude's
+  todos or Codex's plan when the AI uses one), extra context folders, and
+  *About this thread*: standing
   notes about how the thread runs on this computer, such as Antigravity's
   "runs the old way here", folded until you open them (a dot on the
   details icon says there are notes you have not read). At its foot,
@@ -566,6 +607,12 @@ names and where to delete them
   conversation here…*, pin, fork, archive, the pages of Settings), then
   the arrows and Enter; Escape closes it. A device that may only look is
   offered nothing that changes a thread.
+- **Keyboard shortcuts and sound:** `Ctrl+Tab` cycles through recently used
+  threads, a shortcut jumps back to your last message, and *Send and go to
+  next thread* moves straight on after sending. Every shortcut can be
+  changed or unassigned in *Settings → General → Keyboard shortcuts*. A
+  soft sound plays when a thread finishes and can be turned off in
+  *Settings → General*.
 - **Terminal** (or Ctrl+`): your own terminal in the folder the thread
   works in, below the conversation — PowerShell on Windows — for running
   things yourself. A thread can have several, one tab each. Like threads,
@@ -898,8 +945,8 @@ as far as Octet can see.
   *Check now* on the [usage card](#finding-and-keeping) (or opening it
   with an old reading) for a Claude Code subscription: Claude Code is
   started for nothing else, given 8 seconds to say its limits, and ended;
-  no message goes to a model. Whether a Claude Code that has just started
-  answers before any thread has **not been tried with the real program**.
+  no message goes to a model. The real Claude Code (tried with 2.1.339)
+  answers within a second, and says at once when nobody is signed in.
   If it does, the account shows its limits and *checked just now*; if it
   does not, the account keeps its old reading and its old age (or *No
   reading yet*), and nothing is said.
@@ -1008,7 +1055,9 @@ has a pull request on GitHub, the pull request: `#123` in its state's
 colour (open, draft, merged or closed) on the thread's card in the list,
 and with its state in words in the *Details* card. A click opens it in your
 browser; the thread's menu (a click on its title, or a right-click on its
-card) has *Open* ▸ *Pull request* and *Copy* ▸ *Pull request link*.
+card) has *Open* ▸ *Pull request* and *Copy* ▸ *Pull request link*. The
+pull request panel also lists its checks (with *Re-run* for failing checks)
+and lets you bring review comments straight into the chat.
 
 Octet asks GitHub's own program, the [GitHub CLI](https://cli.github.com)
 (`gh`), as you have it installed and signed in: `gh pr view` in the
@@ -1373,7 +1422,9 @@ What has and has not been tried is under
 - **Free up memory** (`/compact`): in a very long conversation the AI
   starts afresh and is told the recent part of it. On an API-key account
   Octet also does this by itself, by summarising the older part, when the
-  conversation nearly fills the model's memory.
+  conversation nearly fills the model's memory; you can also set an
+  auto-compact fullness threshold per subscription program in Settings so
+  subscription threads compact automatically too.
 - **A new conversation** (`/clear`): the AI starts again in the same thread
   and is told nothing of what was said before (unlike `/compact`). The
   earlier messages stay on screen above a divider, *New conversation from
@@ -1411,7 +1462,8 @@ file `hooks.json` in the `.octet` folder in your home folder:
 ## Finding and keeping
 
 - **Search** looks for words in the titles and messages of all your threads:
-  the search box in the app, `/search <words>`, `octet search <words>`
+  the search box in the app (supporting `"exact phrases"` in quotes and a
+  list of recent searches), `/search <words>`, `octet search <words>`
   (`--all` includes archived threads). With [Octet Connect](#octet-connect)
   the app's search box looks on all your computers, and so does
   `octet search <words> --everywhere`; see
@@ -1450,8 +1502,9 @@ file `hooks.json` in the `.octet` folder in your home folder:
   under *Show* above the app's thread list, `/import`, `octet import` (the
   list) and `octet import <id>`.
 - **Usage.** *Settings → Usage* (or `/usage`, `octet usage --days 30`) shows
-  what was used per day, model and account, and where each account's limits
-  stand now. Cost is shown only where the service reported one; Octet does
+  what was used per day, model and account, where each account's limits
+  stand now (with pace, such as when a limit will run out at the current
+  rate, and a 7-day timeline of resets). Cost is shown only where the service reported one; Octet does
   not guess prices. The short runs that [write thread names and
   suggestions](#names-and-suggestions-written-by-a-small-model) are not in
   these totals.
@@ -1462,7 +1515,11 @@ file `hooks.json` in the `.octet` folder in your home folder:
   time). At the top, how long ago the readings were taken (*checked 5m
   ago*) and *Check now*; at the foot *All usage*, which opens *Settings →
   Usage*. An account with nothing read yet says *No reading yet*; an API
-  key *Paid per use*. A limit whose reset time has passed shows *—* and an
+  key *Paid per use*. An account whose sign-in has run out says *Signed
+  out.* with *Sign in again*, as soon as it has been asked; one whose
+  program gave no reading says *No answer from ‹program› just now. If this
+  keeps happening, sign in again.* Its last limits stay under either line,
+  and a check never ends with nothing said. A limit whose reset time has passed shows *—* and an
   empty bar instead of an old percent, here and wherever limits are shown.
   Opening the card asks afresh when a reading that can be renewed is more
   than five minutes old; nothing asks in the background. *Settings →
@@ -1477,13 +1534,15 @@ file `hooks.json` in the `.octet` folder in your home folder:
   turn runs and nothing is spent. Each account's ask takes about 20
   seconds at most, the program's start included, and all accounts are
   asked at the same time. Codex answers with its limits. Claude Code is
-  given 8 seconds to answer; whether it answers before any thread has
-  not been tried with the real program. If it does, its account shows its
-  limits and *checked just now*; if it does not, it keeps its old reading
-  and its old age (or *No reading yet*), quietly, and so does the age at
-  the top of the card. An account that is set aside is not asked, and an
-  account whose program is being updated waits for the next check. A
-  signed-out account is asked like any other and simply gives no reading.
+  given 8 seconds to answer (the real one answers within a second). An
+  account that answers shows its limits and *checked just now*; one that
+  does not keeps its old reading and its old age, and says *No answer
+  from ‹program› just now…* under its name. An account that is set aside
+  is not asked, and an account whose program is being updated waits for
+  the next check. A signed-out account is asked like any other and says
+  *Signed out.* as soon as its program has answered (Claude Code says so
+  when it starts). When a thread fails because its account is not signed
+  in, the account says *Signed out.* from then on too.
   **Antigravity** is asked through its own status line: Octet starts
   Antigravity out of sight in an empty folder of its own, with a setting
   for that start only (Antigravity never saves it) that makes it hand its
@@ -1682,7 +1741,9 @@ agents are markdown files in `.octet/agents` or `.claude/agents`; in the
 app, *Settings → Agents* changes, removes and adds them, Octet's own
 included ([above](#-commands-skills-working-rules-memory)). A sub-agent
 shows up in the thread list under the thread that started it, and works
-where that thread works. `/settings sub-agents off` removes the ability
+where that thread works. If a helper never starts or stays silent for 10
+minutes, the parent thread is told once, and a silent turn can be
+force-stopped. `/settings sub-agents off` removes the ability
 altogether. (Before 1.4.0 the AI started one only when asked.)
 
 ## Tool servers (MCP)
@@ -1783,8 +1844,11 @@ write a summary".
   ```
 
 - **Schedules:** every so often (`--every 30m`, `2h`, `1d`; at least five
-  minutes), or at a time of day by this computer's clock (`--at 09:00`),
-  on the days you name or every day.
+  minutes), at a time of day by this computer's clock (`--at 09:00`),
+  on the days you name or every day, or **once** at a chosen date and time
+  (`--once`). An automation can start a new thread each time or reuse the
+  same thread with a fresh conversation each run, and can set its own
+  reasoning effort.
 - **Where a run works:** by default in its own copy of the project when the
   project is a git repository, so your folder is untouched until you merge.
 - **What it may do:** *Ask every time* unless you choose otherwise — a run
@@ -1814,10 +1878,29 @@ with the projects of your other computers under each computer's name.
 - **Add project** records a folder before any thread has worked in it.
 - **Folder not found:** when a project's folder has been deleted or moved,
   it says so in orange. No new thread can start there; its threads can
-  still be opened.
+  still be opened. If the folder was moved, *Point at folder…* (relocate)
+  links the project back to its new location.
+- **Move thread** (in the thread's menu) moves a thread to another project.
+- **Extra context folders:** you can link additional folders to a project or
+  thread (or drop a folder onto the window) so the AI can read them
+  alongside the main project folder.
 - **Remove project** (on its page, in its menu, or in the picker for a
   folder that is gone) asks first, then deletes the project and its threads
-  from Octet. The folder and its files are not touched.
+  from Octet. The folder and its files are not touched, unless you tick
+  *Also delete the folder and its files* in the question.
+- **Also delete the folder and its files** is offered only for a project
+  whose folder sits directly in that computer's projects folder (where
+  Octet puts clones and copies: `projects` in the home folder, unless you
+  chose another). It is never offered for a folder anywhere else, and never
+  for a link to another folder. Ticked, the computer the project is on
+  deletes the folder for good once the threads are gone: there is no
+  recycle bin and no undo, so anything in it that is not saved somewhere
+  else is lost. This works for a project on another computer too, from the
+  desktop app on this one; you do not have to sign in to that computer. If
+  a file is still in use and the folder cannot be deleted whole, the
+  project stays in the list and a notice says why, so you can try again.
+  The computer the project is on needs Octet 1.9.1 or newer;
+  with an older one the box is not there.
 
 A project's page also lists its threads (archived ones folded away). The
 page is on the computer itself, in a wide enough window; a phone shows the
@@ -2865,6 +2948,14 @@ packing, sending or unpacking and leaves no half-made folder behind.
 **The projects folder** is `projects` in your home folder on that
 computer, unless you choose another: `octet settings projects-dir <folder>`
 on that computer (`default` goes back). It is per computer, never shared.
+
+**Taking a copy or a clone away again.** *Remove project* with *Also
+delete the folder and its files* ticked deletes it on that computer
+([above](#projects)). A project you already removed without the tick: add
+its folder as a project there again (*Add project*, it is still in the
+projects folder), then remove it with the tick. A folder that was copied
+*beside* a project (such as `project-notes`) is not removed with the
+project: add it as a project on that computer and remove it the same way.
 
 **GitHub.** The server needs its own access to GitHub for private
 projects: run `gh auth login` there once (`octet connect setup` says
@@ -3916,7 +4007,10 @@ a sub-agent's turn ending never alerts.
   and the notification goes away. An alert without a thread just opens
   Octet.
 - **Nothing is shown while Octet is on the phone's screen**: the page
-  shows its own message there.
+  shows its own message there. In *Settings → General* you can also skip
+  phone alerts while you are active at the desktop, choose which alert
+  kinds are sent, and mute alerts for a single thread. Unsent message
+  drafts also sync across your devices over Connect (the newest edit wins).
 - **It goes on** after Octet is swiped away from the recent apps, after
   the phone restarts (without Octet being opened), and after Octet is
   updated. The connection runs in a process of its own,
@@ -4431,7 +4525,10 @@ can.
 **The servers the thread runs.** *Local servers* (in ⋮, and in the pane
 while no page or a new tab is open) lists the servers the thread's own
 programs are listening on (the program, then `localhost:5173`), from what
-the AI started and from the thread's terminals. A click opens one.
+the AI started and from the thread's terminals. A click opens one. When a
+thread runs on another computer over [Octet Connect](#octet-connect), a dev
+server started on that computer can also be opened in this computer's
+browser pane, carried through Connect.
 
 ### What is asked, and when
 
@@ -4861,6 +4958,7 @@ octet account add codex --device     sign in on another device, for a computer y
 octet account add claude --terminal  let the vendor's sign-in program talk in this terminal
 octet account add claude --account <id>   sign in here to a subscription another computer has
 octet account list              accounts and their usage, and what your other computers have
+octet account sign-in <account> sign an account in again; it stays the same account (--device)
 octet account rename <account> <name>
 octet account remove <account>  disconnect an account and delete its stored login or key
 octet account pause <account>   set an account aside (resume brings it back)
@@ -5045,7 +5143,10 @@ should see; if you see something else, please say so at
 - **The screenshot's notice:** open a thread's browser, take it over, open a page, and press the camera (*Capture screenshot*, beside the hand). A notice *Screenshot saved* with the file's name should appear, and the file should be in your Pictures folder under `Octet` (the same picture as the pane). Press *Copy image*, then paste into Paint or a chat program: the same picture should appear, and the button say *Copied!* for a moment. *Copy path* and a paste into Notepad: the file's whole path. *Show in folder*: File Explorer should open `Pictures\Octet` with the file selected. A second picture in the same second should be named with ` (2)`, never over the first.
 - **Ctrl+F does not open the window's own find bar:** in *Settings*, press Ctrl+F: the caret should go into Settings' own search at the top left, and no other find bar should appear at the window's top right. In a thread's browser, taken over, click the page and press Ctrl+F: the pane's own find bar should open over the page, and again no other one. The same for Ctrl+Shift+R (a hard reload of the pane's page, not of the whole window) and Ctrl+plus, Ctrl+minus and Ctrl+0 (the page's zoom, not the window's).
 - **Stop on a slow page:** take the browser over and open a page that takes long to load (a large site on a slow connection, or a server of yours that answers late): while it loads, the bar's *Refresh* should be *Stop* with a turning arrow and the thin bar under it should run. *Stop* should end the loading, leave the page as far as it got, and give *Refresh* back, with no error.
-- **Check now with the real Claude Code and Codex:** with a Codex subscription and a Claude Code subscription signed in, and no thread working, press the chart button at the foot of the list. The card should show both programs with their accounts. Press *Check now* (the arrow at the top right turns while it asks; it should stop within about 20 seconds). **Codex** should then show its *5 hour* and *weekly* limits with the time to their reset, and its account in *Settings → Accounts* should say *checked just now*. **Claude Code** has never been asked by the real program before any thread: if it answers, its account shows its limits and *checked just now* too; if it does not, its account keeps its old reading and its old age (or *No reading yet*), quietly, and the age at the top of the card keeps that old age. Please say which you see. Task Manager should afterwards show no `claude`, `codex` or `node` left from the check. Set an account aside: it should have no *Check now* of its own, and a check should leave it as it was. API keys should show what their threads reported, *Paid per use*, have no *Check now*, and are never asked (Antigravity: see the next point).
+- **Check now with the real Claude Code and Codex:** with a Codex subscription and a Claude Code subscription signed in, and no thread working, press the chart button at the foot of the list. The card should show both programs with their accounts. Press *Check now* (the arrow at the top right turns while it asks; it should stop within about 20 seconds). **Codex** should then show its *5 hour* and *weekly* limits with the time to their reset, and its account in *Settings → Accounts* should say *checked just now*. **Claude Code** should show its limits and *checked just now* too (the real 2.1.339 answered within a second when this was built). If it gives no reading, its account keeps its old reading and says *No answer from Claude Code just now. If this keeps happening, sign in again.* under its name; please say if you see that on an account that is signed in. Task Manager should afterwards show no `claude`, `codex` or `node` left from the check. Set an account aside: it should have no *Check now* of its own, and a check should leave it as it was. API keys should show what their threads reported, *Paid per use*, have no *Check now*, and are never asked (Antigravity: see the next point).
+- **A Claude Code sign-in that has run out, and signing in again:** when an account's sign-in has run out, press *Check now* on the usage card: within a second or two the account should say *Signed out.* with *Sign in again*, and its old limits should stay below. Press *Sign in again*: the dialog "Sign in to Claude Code" should open, with *Sign in on another device instead* at its foot and no link to Claude Code's own sign-in screen. Sign in as the same person: the dialog should close, a message say *Signed in again: Claude Code account "‹name›".*, the account lose *Signed out.* and show fresh limits within a few seconds, and *Settings → Accounts* list **the same accounts as before**, none added and none with a number behind its name; an old thread of that account should carry on. The stand-ins played all of this; with the real Claude Code only the check itself was tried (never signed in, a sign-in that ran out, one the service refuses) and the start of the sign-in in an account's folder, not a whole sign-in done again. The same for Codex has only been played by the stand-in. Please say what you see, above all if a second account appears.
+- **Removing a project with its files:** on a project that Octet cloned or copied (its folder is in the projects folder), *Remove project* should ask with a tick box *Also delete the folder and its files*, naming the whole folder and the computer; a project in any other folder should ask as before, with no box. Ticked, the folder should be gone on that computer afterwards. Tried in automated tests with the real engine on Windows (a git project with read-only files, a folder outside the projects folder, a project inside another, a Windows junction, a file held open, an engine stopped half way) and in the app's tests against the sample engine. Not yet tried: between a real PC and a real server over Connect, and on Linux and macOS (the tests for links and for a folder that cannot be deleted have their own code there, which was not run).
+- **Staying signed in:** nothing to press. Use Octet as usual for a week or two, with the computer going to sleep and waking, and note whether any account says *Signed out.* without you having signed out somewhere. Before this change Octet ended every short question to a program at once (a check, a model list), also when the program was in the middle of renewing its sign-in; now it lets the program finish. With the real Claude Code 2.1.339 and made-up sign-ins it was seen that a renewal is no longer cut off, that a refused renewal says *Signed out.* at the first *Check now* (1 to 2.5 seconds), and that four programs started together renew once. What could not be tried is the thing itself: a real sign-in staying good over weeks, and the real Codex, Antigravity and the other programs (only the stand-ins played them). If an account does sign out by itself, please say which program, and roughly when.
 - **Antigravity's limits, new in 1.6.0:** with Antigravity signed in, open the usage card and press *Check now*. Within about 20 seconds Antigravity's account should show four rows, *5 hour*, *weekly*, *5 hour (other models)* and *weekly (other models)*, with the time to their reset, and *checked just now*; no window should appear and nothing should come to the front. Task Manager should then show no `agy` left from the check (a thread's own `agy` stays while it runs). Then send a message in an Antigravity thread: afterwards the rows should be renewed once (not again for ten minutes). In Antigravity's own history (`agy`, then `/resume`) no new conversation should be listed for a folder under `.octet	mp`. This was tried once here with the real Antigravity 1.5.17 on Windows; never on Linux or macOS: on your Ubuntu server please try the same and say what you see.
 
 **The window without Windows' title bar** (tried through the app's debugging connection only: the three buttons were pressed by a script and the screens looked at as pictures, never with a real mouse)
@@ -5132,6 +5233,14 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **Automatic update on the server:** leave *Update Octet automatically* on (`octet settings auto-update on`) on the Ubuntu server. Within a few hours of a new signed release (or shortly after engine start), the server should update both its engine and Connect hub on its own without you logging into it.
 - **Desktop wait-to-restart:** when a new signed release arrives on your Windows PC while the desktop window is open and *Update Octet automatically* is on, the window should not close unexpectedly; instead it should offer *Restart now* / *Restart into ‹version›* and switch over immediately when clicked (or automatically after you close the app).
 
+**New in 1.9.1** (tried in automated tests and desktop flow tests against stand-ins; the real vendor programs, GitHub PR re-runs, live Connect server and physical Mac below have not been tried for real yet)
+
+- **New CLI providers (Kiro, Cline, Kilo Code, Hermes, Factory Droid, Mistral Vibe, Pi):** all seven are marked *Untried* and tested only against stand-ins. If you install one and sign in through *Settings → Accounts → More programs*, please report any mismatch in flags, sign-in flow or model listing.
+- **Antigravity `agy usage --json` (agy 1.5.22+):** *Check now* uses `agy usage --json` first and falls back to the status-line reader only for older `agy`; not yet tried against a live signed-in `agy 1.5.22+`.
+- **Remote dev server in this computer's browser pane:** start a local dev server in a thread running on your Connect server and open it from *Local servers* in the desktop browser pane.
+- **Pull request checks and review comments:** on a real GitHub PR with a failing check and review comments, verify *Re-run* and bringing review comments into the chat.
+- **macOS `.app` version-check guard:** the path guard rejecting `*.app/Contents/MacOS/` binaries is unit-tested, but has not been run on a real Mac.
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5139,7 +5248,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.9.0.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.9.1.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
@@ -5162,7 +5271,8 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 **Not yet tried for real**
 
 - Only Claude Code and Codex have been tried with the real programs.
-  Antigravity, Cursor, OpenCode, GitHub Copilot, Kimi Code and Grok are
+  Antigravity, Cursor, OpenCode, GitHub Copilot, Kimi Code, Grok, Kiro,
+  Cline, Kilo Code, Hermes, Factory Droid, Mistral Vibe and Pi are
   written from the vendors' documentation and tested against a stand-in. A
   program that differs from its documentation (how it is started, how it
   signs in, what it sends) will not work until Octet is corrected.
@@ -5583,12 +5693,13 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - Costs are shown only where a service reports them; for API keys Octet
   shows tokens, not money.
 - The [usage card](#finding-and-keeping) shows this computer's accounts
-  only, not those of your other computers. Only Codex and Claude Code
-  subscriptions can be asked by *Check now*, and Claude Code's answer
-  before any thread is untried: if the real Claude Code does not answer
-  then, *Check now* never renews its reading (each check still starts it
-  for up to about 8 seconds), and its old age stays at the top of the
-  card. The others show what their threads reported. An account set aside
+  only, not those of your other computers. Only Codex, Claude Code and
+  Antigravity subscriptions can be asked by *Check now*. A Claude Code
+  sign-in that the service refuses is told by the first check too: Claude
+  Code then gives its sign-in up itself, and the check looks once more
+  before it answers. Only while the service cannot be reached at all does
+  the account say *No answer from Claude Code just now…*. The others show
+  what their threads reported. An account set aside
   is not asked. A check started in another window does not turn the arrow
   here, though its readings arrive.
 - Codex accounts sharing their conversations has been tried against Octet's
