@@ -54,26 +54,30 @@ fn entry(name: &str, source: McpSource, value: &Value) -> Option<McpServer> {
         return None;
     }
     let kind = value["type"].as_str().unwrap_or_default();
-    let transport =
+    let (transport, eager) =
         if let Some(command) = value["command"].as_str().filter(|command| !command.trim().is_empty()) {
             if !matches!(kind, "" | "stdio") {
                 return None;
             }
             let args = value["args"].as_array().into_iter().flatten();
-            McpTransport::Stdio {
-                command: command.to_string(),
-                args: args.filter_map(|arg| arg.as_str().map(str::to_string)).collect(),
-                env: pairs(&value["env"]),
-            }
+            let eager = value["eager"].as_bool().unwrap_or(false);
+            (
+                McpTransport::Stdio {
+                    command: command.to_string(),
+                    args: args.filter_map(|arg| arg.as_str().map(str::to_string)).collect(),
+                    env: pairs(&value["env"]),
+                },
+                eager,
+            )
         } else {
             let url = value["url"].as_str().filter(|url| !url.trim().is_empty())?;
             // (The older `sse` kind is not passed on.)
             if !matches!(kind, "" | "http" | "streamable-http" | "streamable_http") {
                 return None;
             }
-            McpTransport::Http { url: url.to_string(), headers: pairs(&value["headers"]) }
+            (McpTransport::Http { url: url.to_string(), headers: pairs(&value["headers"]) }, false)
         };
-    Some(McpServer { name: name.to_string(), source, transport })
+    Some(McpServer { name: name.to_string(), source, transport, eager })
 }
 
 fn read(file: &Path, source: McpSource) -> Vec<McpServer> {
@@ -152,6 +156,7 @@ pub fn list(
             env_keys: server.keys(),
             enabled: !switched_off(disabled, &server.name),
             needs_trust: needs_trust(&server, trusted),
+            eager: server.eager,
             name: server.name,
         })
         .collect()
@@ -258,6 +263,9 @@ pub fn save_user_server(paths: &Paths, server: &McpServer) -> Result<()> {
             let mut entry = json!({ "command": command, "args": args });
             if !env.is_empty() {
                 entry["env"] = json!(env);
+            }
+            if server.eager {
+                entry["eager"] = json!(true);
             }
             entry
         }
@@ -423,6 +431,7 @@ mod tests {
                 args: vec!["--stdio".into()],
                 env: env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
             },
+            eager: false,
         }
     }
 
@@ -577,6 +586,7 @@ mod tests {
                 url: " https://example.com/mcp ".into(),
                 headers: [("Authorization".to_string(), "Bearer x".to_string())].into(),
             },
+            eager: false,
         };
         save_user_server(&paths, &web).unwrap();
         let read = || serde_json::from_slice::<Value>(&std::fs::read(paths.mcp_file()).unwrap()).unwrap();
@@ -616,6 +626,7 @@ mod tests {
             name: "web".into(),
             source: McpSource::User,
             transport: McpTransport::Http { url: url.into(), headers: BTreeMap::new() },
+            eager: false,
         };
         assert!(refused(web("ftp://example.com")).contains("https://"));
         assert!(refused(web("https://")).contains("https://"));
@@ -626,5 +637,31 @@ mod tests {
         assert!(told.contains("left alone"), "{told}");
         assert_eq!(std::fs::read_to_string(paths.mcp_file()).unwrap(), "{ not json");
         assert!(remove_user_server(&paths, "fine").is_err());
+    }
+
+    #[test]
+    fn eager_round_trips_and_omits_when_false() {
+        let (paths, _) = scratch("eager");
+        let mut eager_server = stdio("fast", "npx", &[]);
+        eager_server.eager = true;
+        save_user_server(&paths, &eager_server).unwrap();
+        save_user_server(&paths, &stdio("lazy", "npx", &[])).unwrap();
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(paths.mcp_file()).unwrap()).unwrap();
+        assert_eq!(raw["mcpServers"]["fast"]["eager"], json!(true));
+        assert!(raw["mcpServers"]["lazy"].get("eager").is_none(), "false is omitted: {raw}");
+
+        let loaded = load(&paths, None);
+        let fast = loaded.iter().find(|s| s.name == "fast").unwrap();
+        let lazy = loaded.iter().find(|s| s.name == "lazy").unwrap();
+        assert!(fast.eager);
+        assert!(!lazy.eager);
+
+        let listed = list(&paths, None, &BTreeSet::new(), false);
+        let listed_json = serde_json::to_value(&listed).unwrap();
+        let fast_info = listed_json.as_array().unwrap().iter().find(|v| v["name"] == "fast").unwrap();
+        let lazy_info = listed_json.as_array().unwrap().iter().find(|v| v["name"] == "lazy").unwrap();
+        assert_eq!(fast_info["eager"], json!(true));
+        assert!(lazy_info.get("eager").is_none());
     }
 }

@@ -59,23 +59,11 @@ impl Prepare {
     fn run(self) -> Result<Prepared> {
         match self {
             Prepare::Copy { project_dir, root, branch, required, ready } => {
-                let workspace = {
-                    let _turn = one_at_a_time();
-                    let (repo, below) = match can_copy(&project_dir) {
-                        Ok(found) => found,
-                        Err(err) if required => return Err(err),
-                        Err(_) => return Ok(Prepared::Folder),
-                    };
-                    let made = git::create_worktree(&repo, &root, &branch, None)?;
-                    let path = root.join(below);
-                    // A project folder that git does not know yet is not in the copy.
-                    std::fs::create_dir_all(&path)?;
-                    Workspace { path, root, branch: made.branch, base: made.base, repo }
-                };
-                // Bringing files and a set-up command can take minutes:
-                // other copies are not held up meanwhile.
-                let lines = ready.make(&workspace);
-                Ok(Prepared::Copy(workspace, lines))
+                match create_copy(&project_dir, &root, &branch, &ready) {
+                    Ok((workspace, lines)) => Ok(Prepared::Copy(workspace, lines)),
+                    Err(err) if required => Err(err),
+                    Err(_) => Ok(Prepared::Folder),
+                }
             }
             Prepare::Restore(workspace, ready) => {
                 let made = {
@@ -95,6 +83,29 @@ impl Prepare {
             }
         }
     }
+}
+
+/// Create a git worktree copy for a thread, returning the attached
+/// [`Workspace`] and any setup-command lines to note in the thread log.
+pub(super) fn create_copy(
+    project_dir: &Path,
+    root: &Path,
+    branch: &str,
+    ready: &Ready,
+) -> Result<(Workspace, Vec<EventKind>)> {
+    let workspace = {
+        let _turn = one_at_a_time();
+        let (repo, below) = can_copy(project_dir)?;
+        let made = git::create_worktree(&repo, root, branch, None)?;
+        let path = root.join(below);
+        // A project folder that git does not know yet is not in the copy.
+        std::fs::create_dir_all(&path)?;
+        Workspace { path, root: root.to_path_buf(), branch: made.branch, base: made.base, repo }
+    };
+    // Bringing files and a set-up command can take minutes:
+    // other copies are not held up meanwhile.
+    let lines = ready.make(&workspace);
+    Ok((workspace, lines))
 }
 
 /// Whether the project in `project_dir` can be copied: its repository's top
@@ -685,6 +696,69 @@ impl Engine {
         Ok(None)
     }
 
+    /// Move an idle folder-mode thread into its own git worktree copy even
+    /// after messages have been exchanged (`Request::ThreadPromoteWorktree`).
+    pub(super) fn promote_worktree(&mut self, reply: Reply, thread: String) -> Result<Option<Response>> {
+        if self.deleting(&thread) {
+            bail!(super::delete::BEING_DELETED);
+        }
+        let meta = self.thread(&thread)?.meta.clone();
+        if meta.archived {
+            bail!("This thread is archived. Unarchive it before moving it to its own copy.");
+        }
+        if meta.no_project {
+            bail!("A thread without a project folder always works in its own folder.");
+        }
+        if meta.parent.is_some() {
+            bail!("A sub-agent works where the thread that started it works.");
+        }
+        if meta.side_of.is_some() {
+            bail!("A side question thread cannot be moved to its own copy.");
+        }
+        if meta.workspace.is_some() {
+            bail!("This thread already has its own copy of the project.");
+        }
+        if !self.at_rest(&meta) || self.family_busy(&meta.id) || self.preparing.contains_key(&meta.id) {
+            bail!(BUSY);
+        }
+        self.refuse_while_merging(&meta.project_dir)?;
+        self.refuse_while_removing(&meta.project_dir)?;
+
+        // Stop any idle runner so the next turn starts cleanly inside the new worktree.
+        self.stop_idle_runner(&thread);
+
+        let project_dir = meta.project_dir.clone();
+        let root = self.paths.worktree_dir(&meta.id);
+        let short_id = &meta.id[meta.id.len().saturating_sub(8)..];
+        let branch = git::branch_name(&meta.title, short_id);
+        let ready = Ready::new(&self.settings.trusted_setup);
+
+        self.preparing.insert(thread.clone(), Vec::new());
+        self.later(
+            reply,
+            move || create_copy(&project_dir, &root, &branch, &ready),
+            move |engine, made| {
+                let held = engine.preparing.remove(&thread).unwrap_or_default();
+                let result = made.and_then(|(ws, lines)| {
+                    let snapshot = engine.thread_mut(&thread)?;
+                    snapshot.meta.workspace = Some(ws);
+                    snapshot.meta.isolation = Isolation::Copy;
+                    snapshot.meta.backend_sessions.clear();
+                    engine.ready_lines(&thread, lines);
+                    engine.saved(&thread);
+                    engine.pull_request_place_changed(&thread);
+                    engine.project_work_changed_for(&thread);
+                    Ok(Response::Thread(engine.thread(&thread)?.clone()))
+                });
+                for (reply, request) in held {
+                    engine.dispatch(reply, request);
+                }
+                result
+            },
+        );
+        Ok(None)
+    }
+
     // ───────────────────────── review and git actions ─────────────────────────
 
     pub(super) fn git(&mut self, reply: Reply, thread: &str, action: Git) -> Result<Option<Response>> {
@@ -964,6 +1038,8 @@ mod tests {
             side_of: None,
             side_history_seq: None,
             muted: false,
+            failed_over_from: None,
+            last_turn_completed_at: None,
         }
     }
 
@@ -1008,5 +1084,113 @@ mod tests {
         assert_eq!(cap_patch("ääää".into(), 3), ("ä".into(), true));
         let (patch, cut) = cap_patch("x".repeat(PATCH_LIMIT + 10), PATCH_LIMIT);
         assert!(cut && patch.len() == PATCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn promote_worktree_moves_idle_folder_thread_and_refuses_invalid_states() {
+        let scratch = std::env::temp_dir().join(format!("octet-promote-wt-{}", octet_core::new_id()));
+        let repo = scratch.join("repo");
+        let non_git = scratch.join("plain");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&non_git).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "--quiet"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "--quiet", "-m", "init"]);
+
+        let paths = Paths::at(scratch.join("home"));
+        paths.ensure().unwrap();
+        let (inbox, mut rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths.clone(), inbox).unwrap();
+
+        let make_snap = |id: &str, dir: &Path, status: ThreadStatus| -> ThreadSnapshot {
+            let mut snap: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+                "meta": {
+                    "id": id,
+                    "title": id,
+                    "project_dir": dir,
+                    "target": { "provider": "claude", "model": "claude-fake" },
+                    "permission": "full_auto",
+                    "status": "idle",
+                    "created_at": Utc::now(),
+                    "updated_at": Utc::now(),
+                }
+            }))
+            .unwrap();
+            snap.meta.status = status;
+            snap.meta.isolation = Isolation::Folder;
+            snap.meta.backend_sessions.insert("claude".into(), "sess-old".into());
+            snap
+        };
+
+        // 1. Idle folder-mode thread with existing history promotes into Isolation::Copy.
+        engine.threads.insert("t-idle".into(), make_snap("t-idle", &repo, ThreadStatus::Idle));
+        let events_file = paths.events_file("t-idle");
+        std::fs::create_dir_all(events_file.parent().unwrap()).unwrap();
+        std::fs::write(&events_file, "{\"seq\":1}\n").unwrap();
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        engine.uis.insert(1, Ui { tx: ui_tx, subscriptions: HashSet::new(), background: false });
+        let reply = Reply { conn: 1, id: 10, token: 0 };
+        assert!(engine.promote_worktree(reply, "t-idle".into()).unwrap().is_none());
+        let Some(Msg::Then(finish)) = rx.recv().await else {
+            panic!("expected off-loop Msg::Then");
+        };
+        finish(&mut engine);
+
+        let mut got_thread = None;
+        while let Ok(raw) = ui_rx.try_recv() {
+            if let Ok(EngineFrame::Response { id: 10, ok: Some(Response::Thread(snap)), .. }) =
+                serde_json::from_str::<EngineFrame>(&raw)
+            {
+                got_thread = Some(snap);
+            }
+        }
+        let promoted = got_thread.expect("expected Thread response from promote_worktree");
+        assert_eq!(promoted.meta.isolation, Isolation::Copy);
+        let ws = promoted.meta.workspace.as_ref().expect("workspace attached");
+        assert!(ws.root.is_dir(), "worktree folder exists on disk");
+        assert!(promoted.meta.backend_sessions.is_empty(), "backend_sessions cleared on worktree move");
+
+        // 2. Refuses if already a worktree.
+        let err = engine.promote_worktree(Reply { conn: 1, id: 11, token: 0 }, "t-idle".into()).unwrap_err();
+        assert!(err.to_string().contains("already has its own copy"), "{err}");
+
+        // 3. Refuses if busy.
+        engine.threads.insert("t-busy".into(), make_snap("t-busy", &repo, ThreadStatus::Running));
+        let err = engine.promote_worktree(Reply { conn: 1, id: 12, token: 0 }, "t-busy".into()).unwrap_err();
+        assert!(err.to_string().contains(BUSY), "{err}");
+
+        // 4. Refuses if project_dir is not a git repo.
+        engine.threads.insert("t-plain".into(), make_snap("t-plain", &non_git, ThreadStatus::Idle));
+        assert!(engine
+            .promote_worktree(Reply { conn: 1, id: 13, token: 0 }, "t-plain".into())
+            .unwrap()
+            .is_none());
+        let Some(Msg::Then(finish_plain)) = rx.recv().await else {
+            panic!("expected off-loop Msg::Then for non-git");
+        };
+        finish_plain(&mut engine);
+        let mut plain_err = None;
+        while let Ok(raw) = ui_rx.try_recv() {
+            if let Ok(EngineFrame::Response { id: 13, err: Some(msg), .. }) =
+                serde_json::from_str::<EngineFrame>(&raw)
+            {
+                plain_err = Some(msg);
+            }
+        }
+        let plain_err = plain_err.expect("expected error response for non-git folder");
+        assert!(plain_err.contains("not a git repository"), "{plain_err}");
+
+        // Clean up worktree before removing scratch dir.
+        let _ = git::remove_worktree(&ws.repo, &ws.root, true);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -213,6 +213,14 @@ export interface AutomationForm {
   reuseThread: boolean;
   /** Reasoning effort override (`""` for default). */
   effort: string;
+  /** Optional shell gate command (`""` for none). */
+  gateCommand: string;
+  /** Stay quiet when nothing needs action (`OCTET_QUIET`). */
+  quietIfUnchanged: boolean;
+  /** Keep only the latest run thread pinned. */
+  singlePin: boolean;
+  /** Auto-upgrade target to the newest model in the same family. */
+  followModel: boolean;
 }
 
 /** The editor's starting point: an automation that exists, or a new one with what new threads start with. */
@@ -232,6 +240,10 @@ export function automationForm(
       schedule: NEW_SCHEDULE,
       reuseThread: false,
       effort: "",
+      gateCommand: "",
+      quietIfUnchanged: false,
+      singlePin: false,
+      followModel: false,
     };
   }
   const profile = original.profile ?? null;
@@ -246,6 +258,10 @@ export function automationForm(
     schedule: scheduleForm(original.schedule),
     reuseThread: original.reuse_thread === true,
     effort: original.effort ?? "",
+    gateCommand: original.gate_command ?? "",
+    quietIfUnchanged: original.quiet_if_unchanged === true,
+    singlePin: original.single_pin === true,
+    followModel: profile === null && original.follow_model === true,
   };
 }
 
@@ -267,6 +283,7 @@ export function automationProblem(form: AutomationForm): string | null {
  */
 export function automationOf(form: AutomationForm, original: Automation | null): Automation {
   const effort = form.effort.trim();
+  const gateCommand = form.gateCommand.trim();
   return {
     ...(original ?? { id: "", enabled: true }),
     name: form.name.trim(),
@@ -280,6 +297,10 @@ export function automationOf(form: AutomationForm, original: Automation | null):
     reuse_thread: form.reuseThread,
     thread_id: form.reuseThread ? (original?.thread_id ?? null) : null,
     effort: effort === "" ? null : effort,
+    gate_command: gateCommand === "" ? null : gateCommand,
+    quiet_if_unchanged: form.quietIfUnchanged,
+    single_pin: form.singlePin,
+    follow_model: form.profile === null && form.target !== null ? form.followModel : false,
   };
 }
 

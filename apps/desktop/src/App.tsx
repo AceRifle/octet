@@ -24,7 +24,7 @@ import { Button, IconButton, Spinner } from "./components/ui";
 import { WindowButtons } from "./components/WindowButtons";
 import { backend } from "./lib/bridge";
 import { dragRegion, loadWindowFrame, useWindowFrame } from "./lib/windowframe";
-import { boxOnScreen, cancelDictation, dictationHidden, toggleDictation } from "./lib/dictation";
+import { boxOnScreen, cancelDictation, dictationHidden, finishDictationNow, toggleDictation } from "./lib/dictation";
 import { isImeEvent } from "./lib/ime";
 import { followViewport, isNarrow, useNarrow } from "./lib/narrow";
 import { hideList, listHidden } from "./lib/threadlist";
@@ -36,6 +36,7 @@ import { createDesktopActiveThrottle } from "./lib/alertcontrols";
 import {
   can,
   canAlertControls,
+  catalogOf,
   closeAutomations,
   closeProjects,
   closeSettings,
@@ -54,6 +55,7 @@ import {
   probeConnect,
   projectsList,
   selectThread,
+  setThreadModel,
   shown,
   showBrowserShot,
   showPalette,
@@ -354,6 +356,45 @@ export function App() {
           event.preventDefault();
           jumpToLastUserMessage();
         }
+      } else if (matchesShortcut(event, "jump_prev_turn") || matchesShortcut(event, "jump_next_turn")) {
+        if (getState().view === "chat" && document.querySelector(".dialog-backdrop") === null) {
+          event.preventDefault();
+          const direction = matchesShortcut(event, "jump_prev_turn") ? "prev" : "next";
+          window.dispatchEvent(new CustomEvent("octet:jump-turn", { detail: { direction } }));
+        }
+      } else if (matchesShortcut(event, "effort_down") || matchesShortcut(event, "effort_up")) {
+        const state = getState();
+        const thread = state.selected !== null ? state.threads[state.selected] : undefined;
+        if (state.view === "chat" && thread && document.querySelector(".dialog-backdrop") === null) {
+          const machine = state.home[thread.meta.id] ?? null;
+          const catalog = catalogOf(state, machine);
+          const provider = catalog.find((entry) => entry.provider === thread.meta.target.provider);
+          const model = provider?.models.find((m) => m.id === thread.meta.target.model);
+          const efforts = model?.efforts ?? [];
+          if (efforts.length > 1) {
+            event.preventDefault();
+            const current = thread.meta.target.effort ?? model?.default_effort ?? efforts[Math.floor(efforts.length / 2)];
+            const idx = Math.max(0, efforts.indexOf(current ?? efforts[0]!));
+            const delta = matchesShortcut(event, "effort_up") ? 1 : -1;
+            const nextIdx = Math.max(0, Math.min(efforts.length - 1, idx + delta));
+            const nextEffort = efforts[nextIdx];
+            if (nextEffort && nextEffort !== thread.meta.target.effort) {
+              void setThreadModel(thread.meta.id, { ...thread.meta.target, effort: nextEffort });
+            }
+          }
+        }
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "f" &&
+        getState().view === "chat" &&
+        getState().selected !== null &&
+        document.querySelector(".dialog-backdrop") === null &&
+        !(document.activeElement instanceof Element && document.activeElement.closest(".browser-pane") !== null)
+      ) {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("octet:thread-find"));
       } else if (event.key === "Escape" && getState().palette) {
         // (The phone's Back, with the palette open but the keyboard elsewhere.)
         showPalette(false);
@@ -389,6 +430,10 @@ export function App() {
         event.preventDefault();
         event.stopPropagation();
         if (!event.repeat) toggleDictation(boxOnScreen());
+      } else if (event.key === "Enter" && !event.shiftKey && state.voice.dictation.phase === "listening") {
+        event.preventDefault();
+        event.stopPropagation();
+        finishDictationNow();
       } else if (event.key === "Escape" && state.voice.dictation.phase !== "idle") {
         // Escape throws the dictation away, and means nothing else this time.
         event.preventDefault();

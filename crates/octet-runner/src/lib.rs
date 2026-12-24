@@ -263,6 +263,7 @@ struct BackendKey {
     disabled_mcp_servers: std::collections::BTreeSet<String>,
     mcp_trusted: bool,
     extra_dirs: Vec<std::path::PathBuf>,
+    omit_entrypoint: bool,
 }
 
 impl BackendKey {
@@ -277,6 +278,7 @@ impl BackendKey {
             disabled_mcp_servers: config.disabled_mcp_servers.clone(),
             mcp_trusted: config.mcp_trusted,
             extra_dirs: config.extra_dirs.clone(),
+            omit_entrypoint: config.omit_entrypoint,
         }
     }
 }
@@ -349,12 +351,24 @@ fn summary_prompt_from_history(history: &History) -> String {
     }
 }
 
+/// Whether an error message indicates Claude Code could not rewind/fork to
+/// the requested `--resume-session-at` UUID (for instance after a
+/// `compact_boundary` pruned that message from the session transcript).
+fn is_resume_at_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no message found with message.uuid") || lower.contains("resumesessionat")
+}
+
 struct Turn {
     text: String,
     /// The files that go with the turn's message.
     attachments: Vec<Attachment>,
     /// The vendor session was continued rather than started fresh.
     resumed: bool,
+    /// This turn was started at a `--resume-session-at` / `--fork-session` cut.
+    forked: bool,
+    /// A `--resume-session-at` UUID error arrived on the first turn of a cut.
+    resume_at_failed: bool,
     /// The AI has said or done something in this turn.
     produced: bool,
     retried: bool,
@@ -466,6 +480,8 @@ struct Runner {
     answers: Answers,
     /// The Codex accounts that ran this thread in their shared conversation.
     shared: Shared,
+    /// Whether any child sub-agent of this thread is currently busy.
+    helpers_busy: bool,
 }
 
 impl Runner {
@@ -531,6 +547,7 @@ impl Runner {
             cut: cut.filter(|_| !open_turn),
             answers,
             shared,
+            helpers_busy: false,
         })
     }
 
@@ -556,8 +573,8 @@ impl Runner {
                     self.connected = false;
                     Flow::Continue
                 }
-                Step::Link(Some(LinkEvent::Command(command))) => self.on_command(command).await,
-                Step::Backend(out) => self.on_backend(out).await,
+                Step::Link(Some(LinkEvent::Command(command))) => Box::pin(self.on_command(command)).await,
+                Step::Backend(out) => Box::pin(self.on_backend(out)).await,
                 Step::Tick => self.on_tick().await,
             };
             if let Flow::Exit { handover } = flow {
@@ -579,10 +596,32 @@ impl Runner {
                 if config.resume_queue {
                     self.paused = false;
                 }
+                self.helpers_busy = config.helpers_busy;
+                let prev_compact = self.config.as_ref().and_then(|c| c.auto_compact_percent);
+                let prev_fast_steer = self.config.as_ref().is_some_and(|c| c.fast_steer);
+                let new_compact = config.auto_compact_percent;
+                let new_fast_steer = config.fast_steer;
                 self.config = Some(*config);
+                if let Some(live) = self.live.as_mut() {
+                    if prev_compact != new_compact {
+                        live.backend.set_auto_compact_percent(new_compact).await;
+                    }
+                    if prev_fast_steer != new_fast_steer {
+                        live.backend.set_fast_steer(new_fast_steer);
+                    }
+                }
                 self.pump().await
             }
-            RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet, hold } => {
+            RunnerCommand::Send {
+                text,
+                prompt,
+                attachments,
+                lines,
+                note,
+                by_octet,
+                hold,
+                wait_for_helpers,
+            } => {
                 // What the engine did to make the thread's copy ready
                 // (files brought, a set-up command and its output): plain
                 // lines and folded steps, nothing that speaks for the AI.
@@ -599,7 +638,7 @@ impl Runner {
                 if let Some(note) = note {
                     self.append(EventKind::Info { text: note });
                 }
-                let message = Message { text, prompt, attachments, by_octet };
+                let message = Message { text, prompt, attachments, by_octet, wait_for_helpers };
                 if by_octet {
                     // Octet carrying on by itself goes first: messages held
                     // in the queue follow it, as they would have followed
@@ -622,7 +661,13 @@ impl Runner {
                 // with the files it was queued with.
                 let message = match queue_id {
                     Some(id) => self.queue.remove(id),
-                    None => text.map(|text| Message { text, prompt: None, attachments, by_octet: false }),
+                    None => text.map(|text| Message {
+                        text,
+                        prompt: None,
+                        attachments,
+                        by_octet: false,
+                        wait_for_helpers: false,
+                    }),
                 };
                 match message.filter(|message| !message.text.trim().is_empty()) {
                     Some(message) => self.steer(message).await,
@@ -683,6 +728,13 @@ impl Runner {
                     self.status = ThreadStatus::Idle;
                     self.touch();
                     self.send_state();
+                }
+                Flow::Continue
+            }
+            RunnerCommand::HelpersBusy { busy } => {
+                self.helpers_busy = busy;
+                if !busy {
+                    return self.pump().await;
                 }
                 Flow::Continue
             }
@@ -972,6 +1024,8 @@ impl Runner {
                             text: String::new(),
                             attachments: Vec::new(),
                             resumed: true,
+                            forked: false,
+                            resume_at_failed: false,
                             produced: false,
                             retried: false,
                             session,
@@ -1023,7 +1077,7 @@ impl Runner {
         let confine = if api.is_some() { self.confine(config).await } else { None };
         let mcp_servers = self.mcp_servers(config).await;
         let (tx, rx) = mpsc::unbounded_channel();
-        let backend = octet_backend::spawn(
+        let backend = Box::pin(octet_backend::spawn(
             SessionConfig {
                 cwd: work_dir(config),
                 target: config.target.clone(),
@@ -1046,9 +1100,12 @@ impl Runner {
                 last_answer,
                 instructions: config.instructions.clone().filter(|text| !text.trim().is_empty()),
                 extra_dirs: config.extra_dirs.clone(),
+                omit_entrypoint: config.omit_entrypoint,
+                auto_compact_percent: config.auto_compact_percent,
+                fast_steer: config.fast_steer,
             },
             tx,
-        )
+        ))
         .await?;
         self.live = Some(Live { backend, rx, key: key.clone(), session_key: session_key.to_string() });
         while let Some(out) = self.live.as_mut().and_then(|live| live.rx.try_recv().ok()) {
@@ -1106,6 +1163,8 @@ impl Runner {
                 text: prompt.clone(),
                 attachments: Vec::new(),
                 resumed: try_live,
+                forked: false,
+                resume_at_failed: false,
                 produced: false,
                 retried: !try_live,
                 session: None,
@@ -1287,10 +1346,13 @@ impl Runner {
     /// starts a new conversation that is told what was said, as before,
     /// and the thread says so.
     async fn fork_refused(&mut self, text: &str, attachments: &[Attachment]) -> Result<()> {
+        self.cut = None;
         self.stop_backend().await;
         self.append(EventKind::Info { text: octet_core::session_cut::FALLBACK.into() });
         if let Some(turn) = self.turn.as_mut() {
             turn.resumed = false;
+            turn.forked = false;
+            turn.resume_at_failed = false;
         }
         Box::pin(self.dispatch(text, attachments, Start::Fresh)).await
     }
@@ -1563,6 +1625,24 @@ impl Runner {
                 if self.turn.as_ref().is_some_and(|turn| turn.compact.is_some()) {
                     return self.finish_compact(stop, usage).await;
                 }
+                if stop == StopReason::Failed
+                    && self.turn.as_ref().is_some_and(|turn| turn.resume_at_failed && !turn.retried)
+                {
+                    let (text, attachments) = {
+                        let turn = self.turn.as_mut().unwrap();
+                        turn.retried = true;
+                        turn.forked = false;
+                        turn.resume_at_failed = false;
+                        (turn.text.clone(), turn.attachments.clone())
+                    };
+                    return match Box::pin(self.fork_refused(&text, &attachments)).await {
+                        Ok(()) => Flow::Continue,
+                        Err(err) => {
+                            self.record(backend_error(&err));
+                            self.finish_turn(StopReason::Failed, None).await
+                        }
+                    };
+                }
                 if stop == StopReason::Failed && self.can_ask_route() {
                     return self.ask_route().await;
                 }
@@ -1597,7 +1677,7 @@ impl Runner {
                     return Flow::Continue;
                 };
                 let (text, attachments) = (turn.text.clone(), turn.attachments.clone());
-                match self.fork_refused(&text, &attachments).await {
+                match Box::pin(self.fork_refused(&text, &attachments)).await {
                     Ok(()) => Flow::Continue,
                     Err(err) => {
                         self.record(backend_error(&err));
@@ -1637,7 +1717,20 @@ impl Runner {
                     }
                     return Flow::Continue;
                 };
-                if turn.resumed && !turn.produced && !turn.retried {
+                if turn.forked
+                    && !turn.produced
+                    && !turn.retried
+                    && (turn.resume_at_failed || error.as_deref().is_some_and(is_resume_at_error))
+                {
+                    turn.retried = true;
+                    turn.forked = false;
+                    turn.resume_at_failed = false;
+                    let (text, attachments) = (turn.text.clone(), turn.attachments.clone());
+                    match Box::pin(self.fork_refused(&text, &attachments)).await {
+                        Ok(()) => return Flow::Continue,
+                        Err(err) => self.record(backend_error(&err)),
+                    }
+                } else if turn.resumed && !turn.produced && !turn.retried {
                     // The vendor could not pick its session up again (it may
                     // have been cleaned away). Start a fresh one and brief it.
                     turn.retried = true;
@@ -1754,6 +1847,14 @@ impl Runner {
             self.send(RunnerMessage::Event(Event::ephemeral(kind)));
             return;
         }
+        if let EventKind::Error { message, .. } = &kind {
+            if let Some(turn) = self.turn.as_mut() {
+                if turn.forked && !turn.produced && !turn.retried && is_resume_at_error(message) {
+                    turn.resume_at_failed = true;
+                    return;
+                }
+            }
+        }
         if let EventKind::Error { kind: ErrorKind::Limit, message, lasting } = &kind {
             // With a list of models or accounts to fall back on, running out
             // is not an error yet: wait and see how the turn ends.
@@ -1821,10 +1922,15 @@ impl Runner {
         while self.turn.is_none() && !self.paused && self.config.is_some() {
             let (message, steer) = match self.steer_next.take() {
                 Some(message) => (message, true),
-                None => match self.queue.pop_front() {
-                    Some(message) => (message, false),
-                    None => break,
-                },
+                None => {
+                    if self.helpers_busy && self.queue.front_waits_for_helpers() {
+                        break;
+                    }
+                    match self.queue.pop_front() {
+                        Some(message) => (message, false),
+                        None => break,
+                    }
+                }
             };
             self.begin_turn(message, steer).await;
         }
@@ -1855,6 +1961,8 @@ impl Runner {
             text: text.clone(),
             attachments: attachments.clone(),
             resumed: false,
+            forked: false,
+            resume_at_failed: false,
             produced: false,
             retried: false,
             session: None,
@@ -1978,7 +2086,7 @@ impl Runner {
             let confine = if api.is_some() { self.confine(&config).await } else { None };
             let mcp_servers = self.mcp_servers(&config).await;
             let (tx, rx) = mpsc::unbounded_channel();
-            let backend = octet_backend::spawn(
+            let backend = match Box::pin(octet_backend::spawn(
                 SessionConfig {
                     cwd: work_dir(&config),
                     target: config.target.clone(),
@@ -2001,12 +2109,23 @@ impl Runner {
                     last_answer,
                     instructions: config.instructions.clone().filter(|text| !text.trim().is_empty()),
                     extra_dirs: config.extra_dirs.clone(),
+                    omit_entrypoint: config.omit_entrypoint,
+                    auto_compact_percent: config.auto_compact_percent,
+                    fast_steer: config.fast_steer,
                 },
                 tx,
-            )
-            .await?;
+            ))
+            .await
+            {
+                Ok(backend) => backend,
+                Err(_) if native.is_some() => return Box::pin(self.fork_refused(text, attachments)).await,
+                Err(err) => return Err(err),
+            };
             self.live = Some(Live { backend, rx, key, session_key: session_key.clone() });
             forked = native.is_some();
+            if let Some(turn) = self.turn.as_mut() {
+                turn.forked = forked;
+            }
 
             // Some backends name their session straight away; take that in
             // before deciding whether the model already knows the conversation.
@@ -2028,6 +2147,10 @@ impl Runner {
                     BackendOut::Exited { error } => {
                         self.live = None;
                         self.background = false;
+                        if forked && error.as_deref().is_some_and(is_resume_at_error) {
+                            refused = true;
+                            break;
+                        }
                         bail!(
                             error.unwrap_or_else(|| "The AI's program stopped as soon as it started.".into())
                         );
@@ -2035,7 +2158,7 @@ impl Runner {
                 }
             }
             if refused {
-                return self.fork_refused(text, attachments).await;
+                return Box::pin(self.fork_refused(text, attachments)).await;
             }
             // Picked up at the cut, it has seen the conversation as far as
             // its own conversation went, and is told what came after.
@@ -2107,7 +2230,9 @@ impl Runner {
         match sent {
             // A refusal that stops the program can come before the message
             // reaches it (an option it does not know): told all the same.
-            Err(_) if forked && self.refused_after_all().await => self.fork_refused(text, attachments).await,
+            Err(_) if forked && self.refused_after_all().await => {
+                Box::pin(self.fork_refused(text, attachments)).await
+            }
             sent => sent,
         }
     }
@@ -2566,6 +2691,162 @@ mod tests {
         let usage = runner.usage.as_ref().expect("usage should remain present");
         assert_eq!(usage.context_used, Some(12_000));
         assert_eq!(usage.context_window, Some(200_000));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rewind_past_compact_error_clears_cut_and_falls_back_with_info_note() {
+        assert!(is_resume_at_error("Error: No message found with message.uuid abc-123"));
+        assert!(is_resume_at_error("invalid resumeSessionAt target"));
+        assert!(!is_resume_at_error("network timeout"));
+
+        let root = std::env::temp_dir().join(format!("octet-runner-cut-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&root);
+        paths.ensure().unwrap();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-cut", out_tx).unwrap();
+        runner.cut = Some(Cut {
+            key: "claude:a1".into(),
+            session_id: Some("sess-old".into()),
+            at: Some("uuid-pruned".into()),
+            whole: false,
+            seen: Some(2),
+        });
+        runner.turn = Some(Turn {
+            text: "continue".into(),
+            attachments: Vec::new(),
+            resumed: true,
+            forked: true,
+            resume_at_failed: false,
+            produced: false,
+            retried: false,
+            session: Some("claude:a1".into()),
+            mark: 2,
+            message_seq: 1,
+            pointed: false,
+            compact: None,
+        });
+
+        // First-turn error matching "No message found with message.uuid" is
+        // intercepted rather than emitted as a failed user-visible error.
+        runner.record(EventKind::Error {
+            message: "No message found with message.uuid uuid-pruned".into(),
+            kind: ErrorKind::Backend,
+            lasting: false,
+        });
+        assert!(runner.turn.as_ref().unwrap().resume_at_failed);
+
+        // When TurnCompleted(Failed) arrives, Runner clears `cut` and invokes
+        // `fork_refused` (emitting the Info fallback note before fresh dispatch).
+        let _ = runner
+            .on_backend(BackendOut::Event(EventKind::TurnCompleted { stop: StopReason::Failed, usage: None }))
+            .await;
+        assert!(runner.cut.is_none(), "cut must be cleared on fallback");
+        let events = eventlog::read(&paths.events_file("t-cut"), 0).unwrap();
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, EventKind::Info { text } if text == octet_core::session_cut::FALLBACK)
+            ),
+            "expected Info fallback note in event log: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(&e.kind, EventKind::Error { message, .. } if message.contains("No message found with message.uuid"))),
+            "spurious resume-session-at error should not be recorded: {events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hard_queue_holds_until_helpers_finish_while_regular_messages_dispatch() {
+        let root = std::env::temp_dir().join(format!("octet-runner-hq-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&root);
+        paths.ensure().unwrap();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-hq", out_tx).unwrap();
+
+        let config = RunnerConfig {
+            thread: "t-hq".into(),
+            project_dir: root.clone(),
+            target: Target::new("fake", "fake"),
+            account: None,
+            permission: PermissionMode::FullAuto,
+            sessions: BTreeMap::new(),
+            resume_queue: false,
+            reroute: false,
+            read_only: false,
+            delegate: false,
+            work_dir: None,
+            checkpoints: false,
+            instructions: None,
+            disabled_mcp_servers: Default::default(),
+            mcp_trusted: false,
+            claude_keeps_memory: false,
+            codex_shared: true,
+            extra_dirs: Vec::new(),
+            omit_entrypoint: false,
+            auto_compact_percent: None,
+            fast_steer: false,
+            helpers_busy: true,
+        };
+        let _ = runner.on_command(RunnerCommand::Configure(Box::new(config))).await;
+        assert!(runner.helpers_busy);
+
+        // 1. Hard-queued message (`wait_for_helpers: true`) stays queued while helpers are busy.
+        let _ = runner
+            .on_command(RunnerCommand::Send {
+                text: "summarize workers".into(),
+                prompt: None,
+                attachments: Vec::new(),
+                lines: Vec::new(),
+                note: None,
+                by_octet: false,
+                hold: false,
+                wait_for_helpers: true,
+            })
+            .await;
+        assert!(runner.turn.is_none(), "hard-queued message must not start while helpers are busy");
+        assert_eq!(runner.queue.items().len(), 1);
+        assert!(runner.queue.items()[0].wait_for_helpers);
+
+        // 2. Once HelpersBusy { busy: false } arrives, it dispatches immediately.
+        let _ = runner.on_command(RunnerCommand::HelpersBusy { busy: false }).await;
+        assert!(runner.queue.is_empty(), "hard-queued message should pop and dispatch once helpers finish");
+        let events = eventlog::read(&paths.events_file("t-hq"), 0).unwrap();
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "summarize workers")
+            ),
+            "hard-queued message should be recorded as UserMessage once dispatched"
+        );
+
+        // Close the fake turn so we can test regular message behavior while helpers are busy.
+        runner.turn = None;
+        runner.status = ThreadStatus::Idle;
+        let _ = runner.on_command(RunnerCommand::HelpersBusy { busy: true }).await;
+
+        // 3. Regular message (`wait_for_helpers: false`) dispatches normally even while helpers are busy.
+        let _ = runner
+            .on_command(RunnerCommand::Send {
+                text: "regular follow-up".into(),
+                prompt: None,
+                attachments: Vec::new(),
+                lines: Vec::new(),
+                note: None,
+                by_octet: false,
+                hold: false,
+                wait_for_helpers: false,
+            })
+            .await;
+        assert!(runner.queue.is_empty(), "regular message should not wait for helpers");
+        let events = eventlog::read(&paths.events_file("t-hq"), 0).unwrap();
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "regular follow-up")
+            ),
+            "regular message should dispatch immediately"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

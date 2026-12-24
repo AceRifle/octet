@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { uploadPercent, type Pending } from "../lib/attachments";
+import { pastedChipLabel } from "../lib/paste";
 import { backend } from "../lib/bridge";
 import { routeDroppedPaths } from "../lib/extradirs";
 import { fileElsewhere, readsCopy } from "../lib/machines";
@@ -64,7 +65,7 @@ function PendingChip({ entry, onRemove }: { entry: Pending; onRemove: () => void
       {...picture}
     >
       {entry.kind === "image" ? <PendingThumb entry={entry} /> : <Icon name="file" size={14} />}
-      <span className="attach-name">{entry.name}</span>
+      <span className="attach-name">{pastedChipLabel(entry.name, entry.lines)}</span>
       {going && (
         <span
           className="attach-progress"

@@ -20,10 +20,13 @@ export const KIND_WORD: Record<MenuEntry["kind"], string> = {
 };
 
 /** What the app does itself, when a message starts with one of its own names. */
-export type AppCommand = { kind: "compact" } | { kind: "clear" } | { kind: "remember"; text: string };
+export type AppCommand = { kind: "compact" } | { kind: "clear" } | { kind: "fork" } | { kind: "remember"; text: string };
 
 /** What `/clear` says in the menu (the terminal's `/clear` says the same). */
 export const CLEAR_ABOUT = "Start a new conversation here: the AI forgets what was said";
+
+/** What `/fork` says in the menu. */
+export const FORK_ABOUT = "Branch a new thread from this point in the conversation";
 
 /** The thread menu's entry, and the question it asks first. */
 export const CLEAR_CHOICE = "New conversation here…";
@@ -41,7 +44,7 @@ export const CLEAR_BUTTON = "New conversation";
  */
 export function menuEntries(
   commands: readonly CommandInfo[],
-  applies: { compact: boolean; remember: boolean; clear?: boolean },
+  applies: { compact: boolean; remember: boolean; clear?: boolean; fork?: boolean },
 ): MenuEntry[] {
   const own: MenuEntry[] = [];
   if (applies.compact) {
@@ -52,6 +55,7 @@ export function menuEntries(
     });
   }
   if (applies.clear === true) own.push({ name: "clear", description: CLEAR_ABOUT, kind: "octet" });
+  if (applies.fork === true) own.push({ name: "fork", description: FORK_ABOUT, kind: "octet" });
   if (applies.remember) {
     own.push({
       name: "remember",
@@ -182,6 +186,7 @@ export function appCommand(message: string, clears = false): AppCommand | null {
   const rest = (found[2] ?? "").trim();
   if (name === "compact") return { kind: "compact" };
   if (name === "clear" && clears && rest === "") return { kind: "clear" };
+  if (name === "fork" && rest === "") return { kind: "fork" };
   if (name === "remember") return { kind: "remember", text: rest };
   return null;
 }

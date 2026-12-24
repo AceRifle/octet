@@ -17,3 +17,55 @@ export function formatQuote(text: string): string {
   const quoted = lines.slice(start, end + 1).map((line) => (line.trim() === "" ? ">" : `> ${line}`));
   return `${quoted.join("\n")}\n\n`;
 }
+
+const THINKING_SELECTOR = ".thinking-text, [data-thinking='true']";
+
+type NodeLike = {
+  parentElement?: { closest?: (selector: string) => Element | null } | null;
+  closest?: (selector: string) => Element | null;
+};
+
+/** Whether `node` (an Element or a descendant such as a Text node) lies inside a thinking block. */
+export function isInsideThinking(node: NodeLike | null | undefined): boolean {
+  if (!node) return false;
+  if (typeof node.closest === "function") {
+    return node.closest(THINKING_SELECTOR) !== null;
+  }
+  const parent = node.parentElement;
+  if (parent && typeof parent.closest === "function") {
+    return parent.closest(THINKING_SELECTOR) !== null;
+  }
+  return false;
+}
+
+type RangeLike = {
+  startContainer: NodeLike | null;
+  endContainer: NodeLike | null;
+  commonAncestorContainer: (NodeLike & { querySelectorAll?: (selector: string) => Iterable<Node> }) | null;
+  intersectsNode: (node: Node) => boolean;
+};
+
+/** Whether a selection range starts, ends, is contained in, or intersects any thinking block. */
+export function rangeTouchesThinking(
+  range: RangeLike,
+  root?: { querySelectorAll: (selector: string) => Iterable<Node> } | null,
+): boolean {
+  if (
+    isInsideThinking(range.startContainer) ||
+    isInsideThinking(range.endContainer) ||
+    isInsideThinking(range.commonAncestorContainer)
+  ) {
+    return true;
+  }
+  const scope =
+    root ??
+    (typeof range.commonAncestorContainer?.querySelectorAll === "function"
+      ? (range.commonAncestorContainer as { querySelectorAll: (selector: string) => Iterable<Node> })
+      : null);
+  if (scope) {
+    for (const el of scope.querySelectorAll(THINKING_SELECTOR)) {
+      if (range.intersectsNode(el)) return true;
+    }
+  }
+  return false;
+}

@@ -24,6 +24,22 @@ export function pastedFileName(n: number): string {
   return `pasted-${n}.txt`;
 }
 
+/** Count lines in a pasted text string (at least 1 for non-empty text). */
+export function lineCount(text: string): number {
+  if (text.length === 0) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+/** Format a pasted text attachment chip label with its line count when known. */
+export function pastedChipLabel(name: string, lines?: number): string {
+  if (lines === undefined || lines <= 0) return name;
+  return `${name} (${lines} ${lines === 1 ? "line" : "lines"})`;
+}
+
 /** A size in words: `34 KB`, `1.2 MB`. */
 export function sizeWords(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;

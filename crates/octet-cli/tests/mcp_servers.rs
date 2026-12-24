@@ -304,9 +304,28 @@ async fn the_ais_own_programs_start_the_tool_server_through_octet_and_see_no_sec
     h.account("codex", "work-codex").await;
     h.account("cursor", "main").await;
     let seen = seen_file(&h);
+    let cache_dir = h.paths.root().join("mcp-cache");
     let reached = |what: &str| {
+        fn assert_no_secret_in_dir(dir: &std::path::Path, what: &str) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    assert_no_secret_in_dir(&path, what);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(!text.contains(SECRET), "{what}: secret leaked into {}", path.display());
+                }
+            }
+        }
         assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default(), SECRET, "{what}");
         std::fs::remove_file(&seen).unwrap();
+        assert_no_secret_in_dir(&cache_dir, what);
+        match std::fs::remove_dir_all(&cache_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to clear mcp-cache ({what}): {err}"),
+        }
     };
 
     // Claude Code: in the file it is handed, next to Octet's own, as a

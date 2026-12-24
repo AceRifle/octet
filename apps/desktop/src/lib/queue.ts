@@ -13,11 +13,11 @@ export const HELD = "Held — not sent";
 /** What the button beside it does. */
 export const RESUME_ABOUT = "Send the queued messages now, in order";
 
-/** Where this window keeps "Enter steers" (this device only). */
+/** Where this window caches "Enter steers" before the engine answers. */
 export const ENTER_STEERS_KEY = "octet.enterSteers";
 export const ENTER_STEERS_TITLE = "Enter steers";
 export const ENTER_STEERS_ABOUT =
-  "While the AI is working, Enter pushes your message into the running work, and Ctrl+Enter puts it in the queue instead. Off: the other way round. This device only.";
+  "While the AI is working, Enter pushes your message into the running work, and Ctrl+Enter puts it in the queue instead. Off: the other way round.";
 
 /** What a key press in the message box does with the message. */
 export type EnterDoes = "send" | "steer";

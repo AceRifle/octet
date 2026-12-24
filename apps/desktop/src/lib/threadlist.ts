@@ -166,10 +166,6 @@ export function arrangeKept(): Arrange {
   return read(ARRANGE_KEY) === "project" ? "project" : "latest";
 }
 
-export function keepArrange(arrange: Arrange): void {
-  write(ARRANGE_KEY, arrange === "latest" ? null : arrange);
-}
-
 /** A small store of one value, for `useSyncExternalStore`. */
 function shared<T>(first: () => T) {
   let value: T | undefined;
@@ -185,6 +181,14 @@ function shared<T>(first: () => T) {
       return () => listeners.delete(listener);
     },
   };
+}
+
+/** Current sidebar thread list ordering (reactive for Connect sync). */
+export const listArrange = shared<Arrange>(arrangeKept);
+
+export function keepArrange(arrange: Arrange): void {
+  write(ARRANGE_KEY, arrange === "latest" ? null : arrange);
+  listArrange.set(arrange);
 }
 
 /** The same small helpers, for the thread page's own choices kept in this window (lib/details.ts). */

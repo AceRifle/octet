@@ -65,14 +65,19 @@ pub enum LibraryCommand {
         /// How many days back, today included.
         #[arg(long, default_value_t = 30)]
         days: u32,
+        /// Print usage data as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// List your Claude Code and Codex chats, or bring one in as a thread:
+    /// List your chats from supported AI tools (Claude Code, Codex, Cursor,
+    /// OpenCode, Antigravity, Pi, T3 Code), or bring one in as a thread:
     /// `octet import <id>`.
     Import {
         /// The chat to bring in: its id. For a chat the list shows, the
         /// start of the id is enough. Leave out to see the chats.
         id: Option<String>,
-        /// Only the chats of one program: claude or codex.
+        /// Only the chats of one program: claude, codex, cursor, opencode,
+        /// antigravity, pi, or t3code.
         #[arg(long)]
         from: Option<String>,
     },
@@ -139,15 +144,26 @@ pub async fn run(paths: &Paths, command: LibraryCommand) -> Result<()> {
             client.archive(&found.meta.id, false).await?;
             println!("Unarchived “{}”.", found.meta.title);
         }
-        LibraryCommand::Usage { days } => {
+        LibraryCommand::Usage { days, json } => {
             let history = client.usage_history(days).await?;
             let accounts = client.accounts().await?;
-            print!("{}", usage_text(&history, &accounts, days));
+            if json {
+                let payload = serde_json::json!({
+                    "days": days,
+                    "history": history,
+                    "accounts": accounts,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", usage_text(&history, &accounts, days));
+            }
         }
         LibraryCommand::Import { id: None, from } => {
             let chats = client.importable(from.as_deref()).await?;
             if chats.is_empty() {
-                println!("No Claude Code or Codex chats were found on this computer.");
+                println!(
+                    "No chats from Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi, or T3 Code were found on this computer."
+                );
                 return Ok(());
             }
             for chat in &chats {
@@ -164,7 +180,7 @@ pub async fn run(paths: &Paths, command: LibraryCommand) -> Result<()> {
                 Err(not_listed) => {
                     let sources = match from.as_deref() {
                         Some(source) => vec![source],
-                        None => vec!["claude", "codex"],
+                        None => vec!["claude", "codex", "cursor", "opencode", "antigravity", "pi", "t3code"],
                     };
                     let mut found = None;
                     for source in sources {
@@ -319,6 +335,11 @@ pub fn hit_line(hit: &SearchHit) -> String {
 pub fn source_name(source: &str) -> &'static str {
     match source {
         "codex" => "Codex",
+        "cursor" => "Cursor",
+        "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
+        "pi" => "Pi",
+        "t3code" => "T3 Code",
         _ => "Claude Code",
     }
 }

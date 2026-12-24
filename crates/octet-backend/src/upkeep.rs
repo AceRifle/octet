@@ -70,6 +70,34 @@ pub struct Found {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stamp(Vec<(PathBuf, Option<SystemTime>, Option<SystemTime>, u64)>);
 
+impl Stamp {
+    /// A stable, serializable fingerprint of this install's files so cached
+    /// model catalogs can tell when a vendor CLI was updated outside Octet.
+    pub fn signature(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let fmt_time = |time: Option<SystemTime>, out: &mut String| match time
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            Some(d) => {
+                let _ = write!(out, "{}.{}", d.as_secs(), d.subsec_nanos());
+            }
+            None => out.push('-'),
+        };
+        for (index, (path, modified, created, len)) in self.0.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            let _ = write!(out, "{}|", path.to_string_lossy());
+            fmt_time(*modified, &mut out);
+            out.push('|');
+            fmt_time(*created, &mut out);
+            let _ = write!(out, "|{len}");
+        }
+        out
+    }
+}
+
 /// Find `spec`'s program and tell how it was installed. None when it is not
 /// installed.
 pub fn find(spec: &ProviderSpec) -> Option<Found> {

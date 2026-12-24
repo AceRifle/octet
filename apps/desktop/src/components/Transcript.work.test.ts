@@ -166,7 +166,7 @@ describe("WorkGroup", () => {
     );
 
     expect(html).toContain(
-      '<div class="work-body"><div class="drawn-assistant" data-key="1"></div><div class="work-card"><div class="item item-detail item-live-thinking">',
+      '<div class="work-body"><div class="drawn-assistant" data-key="1"></div><div class="work-card"><div class="item item-detail item-live-thinking" data-thinking="true">',
     );
   });
 });

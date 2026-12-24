@@ -287,6 +287,7 @@ async fn a_pc_that_is_off_is_read_from_connects_copy() {
             thread: plain.clone(),
             text: "this must never reach the PC".into(),
             attachments: Vec::new(),
+            wait_for_helpers: false,
         })
         .await;
     assert_eq!(refused.unwrap_err(), off);

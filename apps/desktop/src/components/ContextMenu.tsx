@@ -39,7 +39,7 @@ import {
 } from "../lib/menu";
 import { atTheComputer, onPhone } from "../lib/phone";
 import { pageCopiesPictures } from "../lib/pictures";
-import { formatQuote } from "../lib/quote";
+import { formatQuote, isInsideThinking, rangeTouchesThinking } from "../lib/quote";
 import { drawMenusWith, nativeMenus, pageMenuShown, showMenu, type MenuAsk } from "../lib/showmenu";
 import {
   askToRelocateProject,
@@ -177,7 +177,20 @@ function contextOf(element: Element): Context {
   found.file = fileOf(element);
   found.selection = selectionAround(element);
   if (found.selection !== null && element.closest(".transcript") !== null && getState().selected !== null) {
-    found.selectionInTranscript = true;
+    const selection = window.getSelection();
+    const transcript = element.closest(".transcript");
+    let touchesThinking = isInsideThinking(element);
+    if (!touchesThinking && selection !== null) {
+      for (let index = 0; index < selection.rangeCount; index += 1) {
+        if (rangeTouchesThinking(selection.getRangeAt(index), transcript)) {
+          touchesThinking = true;
+          break;
+        }
+      }
+    }
+    if (!touchesThinking) {
+      found.selectionInTranscript = true;
+    }
   }
   const row = element.closest("[data-thread-id]");
   found.thread = row instanceof HTMLElement ? (row.dataset.threadId ?? null) : null;

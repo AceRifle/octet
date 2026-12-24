@@ -27,7 +27,11 @@ export type ShortcutId =
   | "recent_thread_next"
   | "recent_thread_prev"
   | "send_and_next"
-  | "jump_last_message";
+  | "jump_last_message"
+  | "jump_prev_turn"
+  | "jump_next_turn"
+  | "effort_down"
+  | "effort_up";
 
 export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: "new_thread", label: "New thread", defaultCombo: "Mod+N" },
@@ -43,6 +47,10 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: "recent_thread_prev", label: "Previous recent thread", defaultCombo: "Ctrl+Shift+Tab" },
   { id: "send_and_next", label: "Send and go to next thread", defaultCombo: "Mod+Shift+Enter" },
   { id: "jump_last_message", label: "Jump back to my last message", defaultCombo: "Mod+Shift+ArrowUp" },
+  { id: "jump_prev_turn", label: "Previous user turn", defaultCombo: "Mod+Alt+ArrowUp" },
+  { id: "jump_next_turn", label: "Next user turn", defaultCombo: "Mod+Alt+ArrowDown" },
+  { id: "effort_down", label: "Lower reasoning effort", defaultCombo: "Mod+Shift+," },
+  { id: "effort_up", label: "Raise reasoning effort", defaultCombo: "Mod+Shift+." },
 ] as const;
 
 const DEFS_BY_ID: Readonly<Record<ShortcutId, ShortcutDef>> = Object.fromEntries(
@@ -104,10 +112,55 @@ function writeStoredOverrides(overrides: ShortcutOverrides): void {
 let overrides: ShortcutOverrides = readStoredOverrides();
 let snapshotVersion = 0;
 const listeners = new Set<() => void>();
+let changeHook: ((next: ShortcutOverrides) => void) | null = null;
 
 function notify(): void {
   snapshotVersion += 1;
   for (const listener of listeners) listener();
+}
+
+function sanitizeOverrides(raw: Readonly<Record<string, string | null>> | undefined | null): ShortcutOverrides {
+  if (!raw || typeof raw !== "object") return {};
+  const out: ShortcutOverrides = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!(k in DEFS_BY_ID)) continue;
+    const id = k as ShortcutId;
+    if (v === null) {
+      out[id] = null;
+    } else if (typeof v === "string") {
+      const normalized = normalizeCombo(v);
+      if (normalized !== null && normalized !== DEFS_BY_ID[id].defaultCombo) {
+        out[id] = normalized;
+      }
+    }
+  }
+  return out;
+}
+
+function overridesEqual(a: ShortcutOverrides, b: ShortcutOverrides): boolean {
+  const keysA = Object.keys(a) as ShortcutId[];
+  const keysB = Object.keys(b) as ShortcutId[];
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => Object.prototype.hasOwnProperty.call(b, key) && a[key] === b[key]);
+}
+
+/** Register a callback invoked whenever the user changes shortcuts locally (used to sync to the engine). */
+export function setShortcutsChangeHook(hook: ((next: ShortcutOverrides) => void) | null): void {
+  changeHook = hook;
+}
+
+/** Current custom shortcut overrides (`id -> combo | null`). */
+export function getShortcutOverrides(): ShortcutOverrides {
+  return { ...overrides };
+}
+
+/** Apply shortcuts arrived from the engine/Connect without echoing them back. */
+export function applySyncedShortcuts(incoming: Readonly<Record<string, string | null>> | undefined): void {
+  const next = sanitizeOverrides(incoming);
+  if (overridesEqual(overrides, next)) return;
+  overrides = next;
+  writeStoredOverrides(overrides);
+  notify();
 }
 
 /** Subscribe to shortcut changes (for `useSyncExternalStore` and listeners). */
@@ -156,6 +209,7 @@ export function setShortcut(id: ShortcutId, combo: string | null): void {
   overrides = next;
   writeStoredOverrides(overrides);
   notify();
+  changeHook?.({ ...overrides });
 }
 
 /** Reset one shortcut back to its default binding. */
@@ -166,6 +220,7 @@ export function resetShortcut(id: ShortcutId): void {
   overrides = next;
   writeStoredOverrides(overrides);
   notify();
+  changeHook?.({ ...overrides });
 }
 
 /** Reset all shortcuts back to their defaults. */
@@ -173,6 +228,7 @@ export function resetAllShortcuts(): void {
   overrides = {};
   writeStoredOverrides(overrides);
   notify();
+  changeHook?.({});
 }
 
 // ───────────────────────── parsing & matching ─────────────────────────

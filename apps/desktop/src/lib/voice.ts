@@ -38,13 +38,25 @@ export const LANGUAGES: { code: string; name: string }[] = [
   { code: "uk", name: "Ukrainian" },
 ];
 
+let cachedLanguageDisplayNames: Intl.DisplayNames | null | undefined;
+function getLanguageDisplayNames(): Intl.DisplayNames | null {
+  if (cachedLanguageDisplayNames === undefined) {
+    try {
+      cachedLanguageDisplayNames = new Intl.DisplayNames(["en"], { type: "language", fallback: "code" });
+    } catch {
+      cachedLanguageDisplayNames = null;
+    }
+  }
+  return cachedLanguageDisplayNames;
+}
+
 export function languageName(code: string | null): string {
   if (code === null) return "Any language";
   const offered = LANGUAGES.find((language) => language.code === code)?.name;
   if (offered) return offered;
   // One that is not offered for choosing (the computer's own, perhaps): its English name, or the code as it is.
   try {
-    return new Intl.DisplayNames(["en"], { type: "language", fallback: "code" }).of(code) ?? code;
+    return getLanguageDisplayNames()?.of(code) ?? code;
   } catch {
     return code;
   }

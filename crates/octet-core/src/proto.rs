@@ -282,10 +282,27 @@ pub struct Welcome {
 ///   kind (`AlertKind`), and muted per thread (`ThreadMeta::muted`,
 ///   `Request::ThreadMute`)
 /// - `automation_extras`: automations can run once at a chosen date and time
+/// - `automation_extras`: automations can run once at a specific date/time
 ///   (`Schedule::Once`), reuse the same thread with a fresh conversation
-///   (`Automation::reuse_thread`, `Automation::thread_id`), and override
-///   reasoning effort (`Automation::effort`)
-pub const CAPABILITIES: [&str; 58] = [
+///   (`Automation::reuse_thread`, `Automation::thread_id`), override
+///   reasoning effort (`Automation::effort`), gate scheduled runs with a shell
+///   command (`Automation::gate_command`, `Automation::last_gate_skipped_at`),
+///   stay quiet on unchanged runs (`Automation::quiet_if_unchanged`), keep only
+///   the latest run pinned (`Automation::single_pin`), and follow the newest
+///   model version in a family (`Automation::follow_model`)
+/// - `synced_app_settings`: app preferences (`finish_sound`, `enter_steers`,
+///   `shortcuts`, `diff_layout`, `list_arrange`, `show_archived`,
+///   `search_archived`, `voice_languages`) are kept in `Settings` and synced
+///   across Octet Connect devices along with the other shared switches
+/// - `hard_queue`: a queued message can wait until both the main thread and
+///   all active child sub-agents finish (`QueuedMessage::wait_for_helpers`,
+///   `Request::Send::wait_for_helpers`, `RunnerCommand::HelpersBusy`)
+/// - `promote_worktree`: an idle thread working in the project folder can be
+///   moved into its own git worktree copy even after history exists
+///   (`Request::ThreadPromoteWorktree`)
+/// - `pr_check_logs`: failing GitHub Actions check logs can be fetched bounded
+///   on demand (`Request::PrCheckLog`, `Response::PrCheckLog`)
+pub const CAPABILITIES: [&str; 62] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -344,6 +361,10 @@ pub const CAPABILITIES: [&str; 58] = [
     "port_forward",
     "alert_controls",
     "automation_extras",
+    "synced_app_settings",
+    "hard_queue",
+    "promote_worktree",
+    "pr_check_logs",
 ];
 
 /// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
@@ -414,6 +435,7 @@ impl Request {
     pub fn repeat(&self) -> Repeat<'_> {
         match self {
             Request::ThreadList { .. }
+            | Request::PrCheckLog { .. }
             | Request::ThreadSubscribe { .. }
             | Request::ThreadUnsubscribe { .. }
             | Request::AccountList
@@ -669,7 +691,9 @@ impl Request {
             | Request::SecretRemove { .. }
             | Request::SecretLock {}
             // Opening a loopback port forward tunnel creates one tunnel.
-            | Request::PortOpen { .. } => Repeat::Engine,
+            | Request::PortOpen { .. }
+            // Promoting a folder-mode thread into its own worktree copy creates one copy.
+            | Request::ThreadPromoteWorktree { .. } => Repeat::Engine,
 
             Request::TerminalInput { .. } | Request::SignInStart { .. } | Request::SignInCode { .. } => {
                 Repeat::Unwritten
@@ -792,6 +816,7 @@ impl Request {
             Request::DesktopActive {} => Access::Here,
 
             Request::ThreadList { .. }
+            | Request::PrCheckLog { .. }
             | Request::ThreadSubscribe { .. }
             | Request::ThreadUnsubscribe { .. }
             | Request::AccountList
@@ -1016,6 +1041,7 @@ impl Request {
             | Request::ProjectExtraDirsSet { .. }
             // Moving a thread to another project or re-pointing a moved project folder.
             | Request::ThreadMoveProject { .. }
+            | Request::ThreadPromoteWorktree { .. }
             | Request::ProjectRelocate { .. }
             // Updating a thread's unsent draft.
             | Request::ThreadDraftSet { .. }
@@ -1030,6 +1056,7 @@ impl Request {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
@@ -1078,6 +1105,10 @@ pub enum Request {
         /// exist. They stay where they are.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PathBuf>,
+        /// Hold this message in the queue until both the main thread and all
+        /// active child sub-agents have finished (capability `hard_queue`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        wait_for_helpers: bool,
     },
     /// Push a message into the running work right now: either one that is
     /// already queued (`queue_id`) or a new one (`text`).
@@ -2023,6 +2054,12 @@ pub enum Request {
         #[serde(default)]
         run_ids: Vec<String>,
     },
+    /// Fetch bounded failing CI check log output for a GitHub Actions workflow
+    /// run (`Response::PrCheckLog`). Capability `pr_check_logs`.
+    PrCheckLog {
+        thread: ThreadId,
+        run_id: u64,
+    },
     /// The version of each subscription's program installed here, the
     /// newest its maker has out and how it is updated, as far as the engine
     /// knows them now (`Response::ProviderVersions`). Answered at once,
@@ -2123,6 +2160,12 @@ pub enum Request {
     ThreadMoveProject {
         thread: ThreadId,
         project_dir: PathBuf,
+    },
+    /// Move an idle folder-mode thread into its own git worktree copy, even
+    /// after messages have been exchanged (`Response::Thread`). Capability
+    /// `promote_worktree`.
+    ThreadPromoteWorktree {
+        thread: ThreadId,
     },
     /// Re-point a project whose folder moved on disk from `from` to `to`,
     /// migrating its threads, project settings, servers and automations and
@@ -3491,6 +3534,25 @@ pub struct Automation {
     /// Why the latest run was skipped or failed, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Optional shell command run before launching a scheduled run; non-zero
+    /// exit skips the run at 0 tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_command: Option<String>,
+    /// When true, a completed reply containing a line `OCTET_QUIET` keeps the
+    /// run quiet (unread = false, archived unless reused, no Finished alert).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet_if_unchanged: bool,
+    /// When true, pin the latest run's thread and unpin prior threads of this
+    /// automation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub single_pin: bool,
+    /// When true (for a specific model target), resolve the target upward to
+    /// the newest version in the same model family before launching.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_model: bool,
+    /// When a scheduled run was last skipped at 0 tokens by `gate_command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_gate_skipped_at: Option<DateTime<Utc>>,
 }
 
 /// When an automation runs.
@@ -3528,9 +3590,12 @@ pub struct Settings {
     /// active at this computer (capability `alert_controls`). Shared.
     #[serde(default)]
     pub alert_prefs: AlertPrefs,
-    /// Keep the computer from sleeping while threads are working.
+    /// Keep the computer from sleeping while threads are working. Shared.
     #[serde(default = "yes")]
     pub keep_awake: bool,
+    /// Only keep the computer from sleeping while plugged into AC power. Shared.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_awake_on_ac_only: bool,
     /// Offer threads the tool for handing a job to a sub-agent.
     #[serde(default = "yes")]
     pub sub_agents: bool,
@@ -3613,7 +3678,7 @@ pub struct Settings {
     /// Claude Code's own conversation cut there (`--resume-session-at`, an
     /// option Claude Code does not document), so it keeps its own memory up
     /// to that point. Off unless switched on: it is there to be tried. A
-    /// fork of everything does so either way. Per machine, never shared.
+    /// fork of everything does so either way. Shared.
     #[serde(default)]
     pub claude_keeps_memory: bool,
     /// The Codex accounts Octet signed in on this computer share one store
@@ -3621,24 +3686,29 @@ pub struct Settings {
     /// moves to another of them carries on in the same Codex conversation.
     /// On unless switched off. Off: no account joins the store any more,
     /// and a thread that moves is told what was said, as before; accounts
-    /// that joined already stay joined. Per machine, never shared.
+    /// that joined already stay joined. Shared.
     #[serde(default = "yes")]
     pub codex_shared: bool,
     /// Octet looks for new versions of the AI programs you use (on the
     /// makers' own pages, at most every six hours) and says when one is
     /// out. Off: it does not look and says nothing; the version installed
-    /// is still shown. On unless switched off. Per machine, never shared.
+    /// is still shown. On unless switched off. Shared.
     #[serde(default = "yes")]
     pub provider_updates: bool,
+    /// Automatically update idle AI programs (Claude Code, Codex) once a new
+    /// release has been out for 24 hours and no threads are using it. Opt-in
+    /// (`false` by default). Shared.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_update_providers: bool,
     /// Octet checks for signed updates to itself in the background and
     /// installs them without interrupting running threads. On unless switched
-    /// off. Per machine, never shared. Capability `self_update`.
+    /// off. Shared. Capability `self_update`.
     #[serde(default = "yes")]
     pub auto_update: bool,
     /// Octet's own agents, skills and commands the person removed: gone
-    /// from every list, thread and `/name`. Only the library requests
-    /// change it (`Request::SetSettings` keeps it as it is). Per machine,
-    /// never shared.
+    /// from every list, thread and `/name`. Only the library requests (and
+    /// Connect's shared set) change it (`Request::SetSettings` keeps it as it
+    /// is). Shared.
     #[serde(default, skip_serializing_if = "RemovedBuiltins::is_empty")]
     pub removed_builtins: RemovedBuiltins,
     /// Extra folders linked to a project as read context, keyed by the
@@ -3655,6 +3725,93 @@ pub struct Settings {
     /// global threshold is set; `Some(Some(p))` uses `p` (`50..=95`). Shared.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_compact_by_provider: BTreeMap<String, Option<u8>>,
+    /// Play a short chime when a thread finishes an answer (capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default = "yes")]
+    pub finish_sound: bool,
+    /// While the AI is working, Enter steers and Ctrl+Enter queues (capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default)]
+    pub enter_steers: bool,
+    /// Custom keyboard shortcut overrides (`id -> Some(combo)` or `None` for
+    /// unassigned; omitted keys use their built-in defaults; capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, Option<String>>,
+    /// How diffs are displayed (`inline` or `split`; capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default)]
+    pub diff_layout: DiffLayout,
+    /// How the sidebar thread list is arranged (`latest` or `project`;
+    /// capability `synced_app_settings`). Shared.
+    #[serde(default)]
+    pub list_arrange: ListArrange,
+    /// Whether archived threads are shown in the sidebar (capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default)]
+    pub show_archived: bool,
+    /// Whether thread search includes archived threads (capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default)]
+    pub search_archived: bool,
+    /// Languages spoken for dictation (short codes like `en`, `sv`; empty
+    /// means fall back to the device's system language; capability
+    /// `synced_app_settings`). Shared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_languages: Vec<String>,
+    /// Interrupt running tools immediately when steering a Claude Code turn
+    /// instead of queuing the steer until the current step finishes. Shared.
+    #[serde(default)]
+    pub fast_steer: bool,
+    /// Named model tiers for sub-agent delegation (e.g. `fast -> claude/haiku`,
+    /// `reasoning -> profile/deep`), usable via `delegate(model: "tier/fast")`.
+    /// Shared across Connect.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub router_tiers: BTreeMap<String, String>,
+    /// When a Model Profile thread failed over to a lower row due to rate
+    /// limits, automatically return to row 0 once the primary account's reset
+    /// time has passed (+60s grace). Opt-in (`false` by default). Shared.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failover_return_to_primary: bool,
+    /// Shared setting names that this computer keeps locally instead of
+    /// syncing through Octet Connect. Strictly per-machine, never shared.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub local_setting_overrides: BTreeSet<String>,
+    /// Automatic GitHub account selection by lowercased GitHub owner/org name
+    /// (`owner -> github_account_id`), used when a project has no explicit
+    /// per-project GitHub account set. Shared across Connect.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub github_owner_rules: BTreeMap<String, String>,
+    /// Default model/effort target used when opening a new side question.
+    /// `None` falls back to the parent thread's target. Shared across Connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_question_target: Option<Target>,
+    /// Starred/favorite model keys (`"provider/model"`, max 32) floated to the
+    /// top of the model picker. Shared across Connect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_models: Vec<String>,
+    /// Resize pasted/dropped images larger than 2048px on the longest edge
+    /// before sending. Opt-in (`false` by default). Shared across Connect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resize_images: bool,
+}
+
+/// How file diffs are laid out in the app (`Settings::diff_layout`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLayout {
+    #[default]
+    Inline,
+    Split,
+}
+
+/// How the sidebar thread list is ordered (`Settings::list_arrange`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ListArrange {
+    #[default]
+    Latest,
+    Project,
 }
 
 /// What kind of event caused an alert (`Notification::Alert::kind`).
@@ -3806,6 +3963,7 @@ impl Default for Settings {
             notifications: true,
             alert_prefs: AlertPrefs::default(),
             keep_awake: true,
+            keep_awake_on_ac_only: false,
             sub_agents: true,
             agent_models: BTreeMap::new(),
             disabled_skills: BTreeSet::new(),
@@ -3826,15 +3984,33 @@ impl Default for Settings {
             claude_keeps_memory: false,
             codex_shared: true,
             provider_updates: true,
+            auto_update_providers: false,
             auto_update: true,
             removed_builtins: RemovedBuiltins::default(),
             project_extra_dirs: BTreeMap::new(),
             auto_compact_percent: None,
             auto_compact_by_provider: BTreeMap::new(),
+            finish_sound: true,
+            enter_steers: false,
+            shortcuts: BTreeMap::new(),
+            diff_layout: DiffLayout::Inline,
+            list_arrange: ListArrange::Latest,
+            show_archived: false,
+            search_archived: false,
+            voice_languages: Vec::new(),
+            fast_steer: false,
+            router_tiers: BTreeMap::new(),
+            failover_return_to_primary: false,
+            local_setting_overrides: BTreeSet::new(),
+            github_owner_rules: BTreeMap::new(),
+            side_question_target: None,
+            favorite_models: Vec::new(),
+            resize_images: false,
         }
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
@@ -4016,6 +4192,13 @@ pub enum Response {
     PullRequestRerun {
         #[serde(default)]
         count: usize,
+    },
+    /// Bounded failing CI check log output (`Request::PrCheckLog`).
+    PrCheckLog {
+        #[serde(default)]
+        log: String,
+        #[serde(default)]
+        truncated: bool,
     },
     /// The subscriptions' programs installed here, with their versions
     /// (`Request::ProviderVersions`).
@@ -5661,6 +5844,23 @@ pub struct RunnerConfig {
     /// Effective extra context folders linked to the thread or its project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_dirs: Vec<PathBuf>,
+    /// Omit `CLAUDE_CODE_ENTRYPOINT` when starting Claude Code for this turn
+    /// (set automatically if an account hit a Console API-credit rejection).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_entrypoint: bool,
+    /// Effective auto-compact fullness threshold (`50..=95`) for this thread's
+    /// provider (`Settings::auto_compact_for`), used by Claude Code to sync
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_percent: Option<u8>,
+    /// Interrupt running tools immediately when steering a Claude Code turn
+    /// (`Settings::fast_steer`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_steer: bool,
+    /// Whether any child sub-agent of this thread is currently busy
+    /// (capability `hard_queue`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub helpers_busy: bool,
 }
 
 /// The part of an account a runner needs.
@@ -5724,6 +5924,10 @@ pub enum RunnerCommand {
         /// (e.g., while waiting for the thread's account to sign in again).
         #[serde(default, skip_serializing_if = "is_false")]
         hold: bool,
+        /// Hold this queued message until both the thread and all active child
+        /// sub-agents have finished (capability `hard_queue`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        wait_for_helpers: bool,
     },
     Steer {
         #[serde(default)]
@@ -5836,6 +6040,12 @@ pub enum RunnerCommand {
     /// A runner from before this ignores it (and the engine's 3-second
     /// fallback kills the runner tree).
     ForceStop,
+    /// Tells the runner whether any child sub-agent of its thread is currently
+    /// busy. When `false`, a queued message with `wait_for_helpers` can now be
+    /// dispatched (capability `hard_queue`).
+    HelpersBusy {
+        busy: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -6602,6 +6812,7 @@ mod tests {
             lines: Vec::new(),
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&send), json!({ "send": { "text": "/debug it", "prompt": "Use the skill" } }));
         // An engine from before this says nothing about it.
@@ -6616,6 +6827,7 @@ mod tests {
             attachments: Vec::new(),
             by_octet: false,
             queued_at: None,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&plain), json!({ "id": 1, "text": "hi" }));
         let expanded = QueuedMessage {
@@ -6625,6 +6837,7 @@ mod tests {
             attachments: Vec::new(),
             by_octet: false,
             queued_at: None,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&expanded), json!({ "id": 2, "text": "/debug it", "prompt": "Use the skill" }));
         let old: QueuedMessage = serde_json::from_value(json!({ "id": 3, "text": "old" })).unwrap();
@@ -6804,6 +7017,7 @@ mod tests {
             lines: Vec::new(),
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(
             written(&send),
@@ -6828,6 +7042,7 @@ mod tests {
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
             queued_at: None,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&queued), json!({ "id": 3, "text": "look", "attachments": [shot] }));
     }
@@ -6855,6 +7070,7 @@ mod tests {
             env_keys: vec!["GITHUB_TOKEN".into()],
             enabled: true,
             needs_trust: false,
+            eager: false,
         }]);
         assert_eq!(
             written(&listed),
@@ -6973,9 +7189,23 @@ mod tests {
                 "pr_extras",
                 "port_forward",
                 "alert_controls",
-                "automation_extras"
+                "automation_extras",
+                "synced_app_settings",
+                "hard_queue",
+                "promote_worktree",
+                "pr_check_logs"
             ])
         );
+
+        let pr_log = Request::PrCheckLog { thread: "t1".into(), run_id: 98765 };
+        assert_eq!((pr_log.access(), pr_log.repeat()), (Access::Look, Repeat::Again));
+        let pr_log_back: Request = serde_json::from_value(written(&pr_log)).unwrap();
+        assert!(matches!(pr_log_back, Request::PrCheckLog { ref thread, run_id: 98765 } if thread == "t1"));
+
+        let promote = Request::ThreadPromoteWorktree { thread: "t1".into() };
+        assert_eq!((promote.access(), promote.repeat()), (Access::Act, Repeat::Engine));
+        let promote_back: Request = serde_json::from_value(written(&promote)).unwrap();
+        assert!(matches!(promote_back, Request::ThreadPromoteWorktree { ref thread } if thread == "t1"));
 
         let thread_mute = Request::ThreadMute { thread: "t1".into(), muted: true };
         assert_eq!((thread_mute.access(), thread_mute.repeat()), (Access::Act, Repeat::Again));
@@ -7467,10 +7697,10 @@ mod tests {
             written(&Notification::ProviderUpdate(ended))["provider_update"]["end"],
             json!({ "ok": true, "version": "2.1.400", "text": "Updated to 2.1.400." })
         );
-        // On unless switched off, kept per computer and never shared.
+        // On unless switched off, shared across Connect devices.
         let old: Settings = serde_json::from_value(json!({})).unwrap();
         assert!(old.provider_updates);
-        assert!(!crate::shared::SETTINGS.contains(&"provider_updates"));
+        assert!(crate::shared::SETTINGS.contains(&"provider_updates"));
 
         let done = Notification::SignInDone {
             id: "s1".into(),
@@ -7533,16 +7763,14 @@ mod tests {
         assert_eq!(written(&Settings::default())["claude_keeps_memory"], false);
         let on: Settings = serde_json::from_value(json!({ "claude_keeps_memory": true })).unwrap();
         assert!(on.claude_keeps_memory);
-        // A thing to try on one computer, never shared between machines.
-        assert!(!crate::shared::SETTINGS.contains(&"claude_keeps_memory"));
+        assert!(crate::shared::SETTINGS.contains(&"claude_keeps_memory"));
 
         // Settings from before the Codex accounts shared their conversations: on.
         assert!(old.codex_shared);
         assert_eq!(written(&Settings::default())["codex_shared"], true);
         let off: Settings = serde_json::from_value(json!({ "codex_shared": false })).unwrap();
         assert!(!off.codex_shared);
-        // Each computer's own.
-        assert!(!crate::shared::SETTINGS.contains(&"codex_shared"));
+        assert!(crate::shared::SETTINGS.contains(&"codex_shared"));
 
         // Settings from before dictation: nothing is set up.
         assert_eq!(old.voice, Voice::default());
@@ -7844,6 +8072,7 @@ mod tests {
             lines: Vec::new(),
             by_octet: true,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&send)["send"]["by_octet"], true);
         let old: RunnerCommand = serde_json::from_value(json!({ "send": { "text": "hi" } })).unwrap();
@@ -7971,6 +8200,7 @@ mod tests {
             lines: Vec::new(),
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(
             written(&send),
@@ -7984,6 +8214,7 @@ mod tests {
             lines: Vec::new(),
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(written(&plain), json!({ "send": { "text": "hi", "prompt": null } }));
     }
@@ -8803,7 +9034,31 @@ mod tests {
         );
         let old_settings: Settings = serde_json::from_value(json!({})).unwrap();
         assert!(old_settings.auto_update);
-        assert!(!crate::shared::SETTINGS.contains(&"auto_update"));
+        assert!(crate::shared::SETTINGS.contains(&"auto_update"));
+        // App settings default cleanly on older payloads and are shared.
+        assert!(old_settings.finish_sound);
+        assert!(!old_settings.enter_steers);
+        assert!(old_settings.shortcuts.is_empty());
+        assert_eq!(old_settings.diff_layout, DiffLayout::Inline);
+        assert_eq!(old_settings.list_arrange, ListArrange::Latest);
+        assert!(!old_settings.show_archived);
+        assert!(!old_settings.search_archived);
+        assert!(old_settings.voice_languages.is_empty());
+        for synced in [
+            "keep_awake",
+            "removed_builtins",
+            "voice_language",
+            "finish_sound",
+            "enter_steers",
+            "shortcuts",
+            "diff_layout",
+            "list_arrange",
+            "show_archived",
+            "search_archived",
+            "voice_languages",
+        ] {
+            assert!(crate::shared::SETTINGS.contains(&synced), "{synced}");
+        }
     }
 
     #[test]
@@ -8866,6 +9121,7 @@ mod tests {
             lines: vec![EventKind::Info { text: "Brought .env.".into() }],
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         assert_eq!(
             written(&send),

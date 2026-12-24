@@ -247,8 +247,12 @@ mod tests {
 
     #[test]
     fn a_fingerprint_tells_requests_apart() {
-        let send =
-            |text: &str| Request::Send { thread: "t1".into(), text: text.into(), attachments: Vec::new() };
+        let send = |text: &str| Request::Send {
+            thread: "t1".into(),
+            text: text.into(),
+            attachments: Vec::new(),
+            wait_for_helpers: false,
+        };
         assert_eq!(fingerprint(&send("hello")), fingerprint(&send("hello")));
         assert_ne!(fingerprint(&send("hello")), fingerprint(&send("hello!")));
         assert_ne!(fingerprint(&send("hello")), fingerprint(&Request::Interrupt { thread: "t1".into() }));

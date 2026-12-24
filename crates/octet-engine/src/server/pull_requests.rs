@@ -310,6 +310,37 @@ impl Engine {
         Ok(None)
     }
 
+    /// `Request::PrCheckLog`: fetch bounded failing CI check log output for
+    /// GitHub Actions workflow `run_id` off the loop.
+    pub(super) fn pull_request_check_log_asked(
+        &mut self,
+        reply: Reply,
+        thread: String,
+        run_id: u64,
+    ) -> Result<Option<Response>> {
+        let Some(snapshot) = self.threads.get(&thread) else {
+            bail!("thread `{thread}` was not found");
+        };
+        let owner = self.owner(&snapshot.meta);
+        if snapshot.meta.no_project || owner.no_project {
+            bail!("This thread has no project folder, so it has no pull request.");
+        }
+        let work_dir = owner.work_dir().to_path_buf();
+        let run_as = self.run_as(&owner.project_dir);
+        self.later(
+            reply,
+            move || {
+                let account = super::github::token_for(run_as.as_ref(), &work_dir, None)?;
+                git::pr_check_log(&work_dir, run_id, account.as_ref())
+            },
+            |_engine, done| {
+                let (log, truncated) = done?;
+                Ok(Response::PrCheckLog { log, truncated })
+            },
+        );
+        Ok(None)
+    }
+
     /// Octet's own Push or Pull request action for `thread` went through:
     /// its pull request is looked for again at once.
     pub(super) fn pull_request_moved(&mut self, thread: &str, why: Why) {

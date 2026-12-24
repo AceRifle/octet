@@ -54,18 +54,56 @@ export function countWords(items: readonly Item[]): string {
 /** The shared switches, by the names the set gives them. */
 const SWITCHES: Record<string, string> = {
   failover: "the switch “Carry on with the next account”",
+  failover_return_to_primary: "Return to primary model after limit reset",
   notifications: "the switch “Notifications”",
+  alert_prefs: "your notification preferences",
+  keep_awake: "the switch “Keep the computer awake”",
+  keep_awake_on_ac_only: "the switch “Only while plugged into power”",
   sub_agents: "the switch “Sub-agents”",
   house_rules: "the switch “Give every AI Octet's working rules”",
   agent_models: "the models your agents run on",
+  router_tiers: "your sub-agent model tiers",
   disabled_skills: "which skills are switched off",
   disabled_mcp_servers: "which tool servers are switched off",
   voice_words: "your own words for dictation",
+  voice_language: "your dictation language",
+  voice_languages: "the languages you speak",
   guard: "the switch “Guard against catastrophic commands”",
   wait_for_reset: "the switch “Carry on by itself after a limit or a lost connection”",
   longest_wait: "the setting “Longest wait”",
   written_names: "the switch “Written names and suggestions”",
+  claude_keeps_memory: "the switch “Claude Code keeps its memory when going back”",
+  codex_shared: "the switch “Share conversations between Codex accounts”",
+  provider_updates: "the switch “Look for new versions of AI programs”",
+  auto_update_providers: "Update AI programs automatically after 24 hours",
+  auto_update: "the switch “Update Octet automatically”",
+  removed_builtins: "which built-in agents, skills and commands are hidden",
+  auto_compact_percent: "the setting “Auto-compact at context fullness”",
+  auto_compact_by_provider: "per-program auto-compact overrides",
+  finish_sound: "the switch “Sound when a thread finishes”",
+  enter_steers: "the switch “Enter steers”",
+  shortcuts: "your keyboard shortcuts",
+  diff_layout: "the diff layout preference",
+  list_arrange: "the thread list ordering",
+  show_archived: "whether archived threads are shown",
+  search_archived: "whether search includes archived threads",
+  fast_steer: "the switch “Fast steer interrupts running tools”",
+  github_owner_rules: "your GitHub owner account rules",
+  side_question_target: "your default model for side questions",
+  favorite_models: "your favorite models",
+  resize_images: "the switch “Resize large pasted images”",
 };
+
+/** Every shared setting name and its plain-language label, for per-machine override controls. */
+export const SHARED_SETTINGS: readonly { name: string; label: string }[] = Object.entries(SWITCHES).map(
+  ([name, label]) => ({ name, label }),
+);
+
+/** The locally overridden shared setting names, with one toggled (`local`) and nothing else changed. */
+export function localOverridesWith(list: readonly string[] | undefined, name: string, local: boolean): string[] {
+  const others = (list ?? []).filter((entry) => entry !== name);
+  return local ? [...others, name].sort((a, b) => a.localeCompare(b)) : others;
+}
 
 /** What an item is, in a few words: "the skill review". `accounts`: to name an API-key account by its label. */
 export function itemWords(item: { kind: string; name: string }, accounts: readonly Account[] = []): string {

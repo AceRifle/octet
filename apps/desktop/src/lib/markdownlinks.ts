@@ -148,3 +148,61 @@ export function fileUrlFor(path: string): string {
     .join("/");
   return `file://${encoded.startsWith("/") ? "" : "/"}${encoded}`;
 }
+
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "Containerfile",
+  "Jenkinsfile",
+  "Vagrantfile",
+  "Procfile",
+  "LICENSE",
+  "README",
+  "CHANGELOG",
+]);
+
+/**
+ * Recognize a plausible file path cited inside an inline `<code>` span
+ * (e.g. `src/foo.rs`, `crates/octet-core/src/proto.rs:42`,
+ * `apps/desktop/src/App.tsx:10-20`, `C:\dir\file.md`, `/abs/path/file.ts`),
+ * returning the path stripped of `:line` / `:line-end` / `:line:col`, or
+ * `null` for plain code, shell commands, URLs, or numbers.
+ */
+export function citedFilePath(codeText: string): string | null {
+  const trimmed = codeText.trim();
+  if (
+    trimmed === "" ||
+    trimmed.length > 320 ||
+    CONTROL_CHARS.test(trimmed) ||
+    /\s/.test(trimmed) ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("//") ||
+    /[*?<>|"'`$;()[\]{}]/.test(trimmed)
+  ) {
+    return null;
+  }
+  // Reject URLs (`http://`, `https://`, `mailto:`, `file://`, `javascript:`, etc.)
+  if (!WINDOWS_DRIVE_PATH.test(trimmed) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return null;
+  }
+  // Must contain a path separator (`/` or `\`) so member expressions like `a.b` don't false-match.
+  if (!trimmed.includes("/") && !trimmed.includes("\\")) {
+    return null;
+  }
+  // Strip trailing `:line`, `:line:col`, or `:line-end` (and `#L10` / `#L10-L20`).
+  const stripped = trimmed
+    .replace(/#L\d+(?:-L?\d+)?$/i, "")
+    .replace(/([^:/\\]):\d+(?:-\d+|:\d+)?$/, "$1");
+  if (stripped === "" || stripped.endsWith("/") || stripped.endsWith("\\")) {
+    return null;
+  }
+  const segments = stripped.split(/[\\/]/).filter(Boolean);
+  if (segments.length === 0) return null;
+  const base = segments[segments.length - 1]!;
+  if (base === "." || base === "..") return null;
+  const hasExtension = /^[^.].*\.[a-zA-Z0-9]{1,10}$/.test(base) || /^\.[a-zA-Z0-9_-]{2,24}$/.test(base);
+  if (!hasExtension && !KNOWN_EXTENSIONLESS_FILES.has(base)) {
+    return null;
+  }
+  return stripped;
+}

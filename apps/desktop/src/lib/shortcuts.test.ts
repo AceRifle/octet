@@ -154,4 +154,22 @@ describe("desktop keyboard shortcuts registry", () => {
     expect(formatShortcut("Mod+Shift+Enter", false)).toBe("Ctrl+Shift+Enter");
     expect(formatShortcut("Mod+Shift+Enter", true)).toBe("⌘⇧↵");
   });
+
+  it("includes prev/next user turn and effort cycle shortcuts and allows rebinding them", () => {
+    expect(getShortcut("jump_prev_turn")).toBe("Mod+Alt+ArrowUp");
+    expect(getShortcut("jump_next_turn")).toBe("Mod+Alt+ArrowDown");
+    expect(getShortcut("effort_down")).toBe("Mod+Shift+,");
+    expect(getShortcut("effort_up")).toBe("Mod+Shift+.");
+
+    expect(matchesShortcut(key({ key: "ArrowUp", ctrlKey: true, altKey: true }), "jump_prev_turn")).toBe(true);
+    expect(matchesShortcut(key({ key: "ArrowDown", ctrlKey: true, altKey: true }), "jump_next_turn")).toBe(true);
+    expect(matchesShortcut(key({ key: ",", code: "Comma", ctrlKey: true, shiftKey: true }), "effort_down")).toBe(true);
+    expect(matchesShortcut(key({ key: ".", code: "Period", ctrlKey: true, shiftKey: true }), "effort_up")).toBe(true);
+
+    setShortcut("jump_prev_turn", "Alt+P");
+    expect(getShortcut("jump_prev_turn")).toBe("Alt+P");
+    expect(matchesShortcut(key({ key: "p", altKey: true }), "jump_prev_turn")).toBe(true);
+    resetShortcut("jump_prev_turn");
+    expect(getShortcut("jump_prev_turn")).toBe("Mod+Alt+ArrowUp");
+  });
 });

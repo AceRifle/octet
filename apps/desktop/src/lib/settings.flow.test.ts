@@ -124,4 +124,62 @@ describe("Settings with the whole window", () => {
     // An engine without dictation has no Voice section: it is not searched.
     expect(entries.some((entry) => entry.tab === "voice")).toBe(search.tabOffered(store.getState(), "voice"));
   });
+
+  it("syncs app preferences through engine settings both outbound and inbound", async () => {
+    const { store } = await open();
+    const sound = await import("./sound");
+    const shortcuts = await import("./shortcuts");
+    const threadlist = await import("./threadlist");
+    const dictation = await import("./dictation");
+
+    // Outbound: changing UI preferences writes them to engine settings so Connect syncs them.
+    store.chooseFinishSound(false);
+    store.chooseEnterSteers(true);
+    store.chooseDiffLayout("split");
+    store.chooseListArrange("project");
+    store.chooseShowArchived(true);
+    store.chooseSearchArchived(true);
+    shortcuts.setShortcut("new_thread", "Alt+N");
+    dictation.setSpoken(["en", "sv"]);
+
+    await until(
+      () =>
+        store.getState().settings?.finish_sound === false &&
+        store.getState().settings?.enter_steers === true &&
+        store.getState().settings?.diff_layout === "split" &&
+        store.getState().settings?.list_arrange === "project" &&
+        store.getState().settings?.show_archived === true &&
+        store.getState().settings?.search_archived === true &&
+        store.getState().settings?.shortcuts?.new_thread === "Alt+N" &&
+        store.getState().settings?.voice_languages?.join(",") === "en,sv",
+      "engine settings did not receive outbound app preferences",
+    );
+
+    // Inbound: a settings update from Connect updates local window state live.
+    const nextSettings = {
+      ...store.getState().settings!,
+      finish_sound: true,
+      enter_steers: false,
+      diff_layout: "inline" as const,
+      list_arrange: "latest" as const,
+      show_archived: false,
+      search_archived: false,
+      shortcuts: { dictation: null },
+      voice_languages: ["de"],
+    };
+    await store.changeSettings(nextSettings);
+    await until(
+      () =>
+        sound.finishSoundEnabled() === true &&
+        store.getState().enterSteers === false &&
+        store.getState().diffLayout === "inline" &&
+        threadlist.listArrange.get() === "latest" &&
+        store.getState().showArchived === false &&
+        store.getState().searchArchived === false &&
+        shortcuts.getShortcut("new_thread") === "Mod+N" &&
+        shortcuts.getShortcut("dictation") === null &&
+        store.getState().voice.spoken.join(",") === "de",
+      "window state did not reflect inbound synced settings",
+    );
+  });
 });

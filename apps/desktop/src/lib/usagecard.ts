@@ -103,11 +103,19 @@ export function headerAge(accounts: readonly Account[], now = Date.now()): strin
   return oldestAge(headerAgeAccounts(accounts), now);
 }
 
+const resetTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  weekday: "short",
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
 /** The tooltip of a limit's row: the exact time it resets. */
 export function resetTooltip(resetsAt: string): string {
   const at = new Date(resetsAt);
   if (Number.isNaN(at.getTime())) return "";
-  const when = at.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const when = resetTimeFormatter.format(at);
   return `Resets ${when}`;
 }
 

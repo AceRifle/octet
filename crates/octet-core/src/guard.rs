@@ -558,8 +558,9 @@ fn is_assignment(word: &str) -> bool {
     }
 }
 
-/// The words of the command itself: past `sudo`, `env X=1`, `nohup` and
-/// the rest of what only starts another command.
+/// The words of the command itself: past `sudo`, `env X=1`, `nohup`,
+/// `timeout`, `stdbuf`, `ionice`, `watch`, `xargs`, `builtin` and the rest
+/// of what only starts another command.
 fn strip_prefixes(words: &[String]) -> &[String] {
     let mut words = words;
     loop {
@@ -567,16 +568,41 @@ fn strip_prefixes(words: &[String]) -> &[String] {
             words = &words[1..];
         }
         let Some(first) = words.first() else { return words };
-        let takes_value: &[&str] = match name_of(first).as_str() {
-            "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"],
+        let cmd = name_of(first);
+        let takes_value: &[&str] = match cmd.as_str() {
+            "sudo" => {
+                &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir"]
+            }
             "doas" => &["-u", "-C"],
-            "env" => &["-u", "-C", "-S"],
-            "nice" => &["-n"],
+            "env" => &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+            "nice" => &["-n", "--adjustment"],
             "exec" => &["-a"],
-            "command" | "nohup" | "time" => &[],
+            "timeout" => &["-k", "-s", "--kill-after", "--signal"],
+            "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+            "ionice" => &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+            "watch" => &["-n", "-d", "--interval", "--differences"],
+            "xargs" => &[
+                "-I",
+                "-L",
+                "-n",
+                "-P",
+                "-d",
+                "-E",
+                "-a",
+                "-s",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--delimiter",
+                "--eof",
+                "--arg-file",
+                "--max-chars",
+            ],
+            "command" | "nohup" | "time" | "builtin" => &[],
             _ => return words,
         };
-        if name_of(first) == "command"
+        if cmd == "command"
             && words.get(1).is_some_and(|flag| flag.starts_with("-v") || flag.starts_with("-V"))
         {
             // `command -v rm` only says where `rm` is.
@@ -592,13 +618,14 @@ fn strip_prefixes(words: &[String]) -> &[String] {
                 break;
             }
             let value = takes_value.iter().any(|flag| flag == word);
-            let long_value = ["--user", "--group", "--chdir", "--unset", "--split-string", "--adjustment"]
-                .iter()
-                .any(|flag| flag == word);
             words = &words[1..];
-            if (value || long_value) && !words.is_empty() {
+            if value && !words.is_empty() {
                 words = &words[1..];
             }
+        }
+        if cmd == "timeout" && !words.is_empty() {
+            // Consume the positional DURATION argument so the wrapped command is reached.
+            words = &words[1..];
         }
     }
 }
@@ -910,6 +937,16 @@ impl Checker {
             listed = None;
             let words = strip_prefixes(&simple.words);
             let Some(first) = words.first() else { continue };
+            if words.len() == 1
+                && first.chars().any(char::is_whitespace)
+                && simple.words[..simple.words.len() - words.len()]
+                    .iter()
+                    .any(|word| name_of(word) == "watch")
+            {
+                if let Some(why) = self.line(first, dir.clone(), depth + 1) {
+                    return Some(why);
+                }
+            }
             let name = name_of(first);
             // `Get-ChildItem C:\ | Remove-Item -Recurse`: everything listed
             // is deleted.
@@ -2023,5 +2060,41 @@ mod tests {
         std::fs::create_dir_all(&switch).unwrap();
         assert!(is_on(&switch));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn posix_command_wrappers_do_not_hide_catastrophic_commands() {
+        let context = Context {
+            cwd: Some(Path::new("/home/leo/project")),
+            home: Some(Path::new("/home/leo")),
+            octet_keys: None,
+        };
+        for command in [
+            "timeout 30 rm -rf ~",
+            "timeout -k 5 30 rm -rf /",
+            "timeout --foreground --signal TERM 30 rm -rf ~",
+            "stdbuf -oL rm -rf ~",
+            "stdbuf --output 0 rm -rf /",
+            "ionice -c3 rm -rf /",
+            "ionice -c 2 -n 7 rm -rf ~",
+            "xargs -P4 rm -rf ~",
+            "xargs --max-procs 4 rm -rf /",
+            "watch -n 1 rm -rf ~",
+            "watch -n1 \"rm -rf ~\"",
+            "builtin rm -rf /",
+        ] {
+            assert!(check(command, &context).is_some(), "expected blocked: {command}");
+        }
+        for safe in [
+            "timeout 30 cargo test",
+            "timeout -k 5 30 ls -la",
+            "stdbuf -oL cargo check",
+            "ionice -c3 cargo build",
+            "xargs echo hi",
+            "watch -n 1 git status",
+            "builtin echo ok",
+        ] {
+            assert!(check(safe, &context).is_none(), "expected allowed: {safe}");
+        }
     }
 }

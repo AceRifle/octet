@@ -91,7 +91,15 @@ const RUNNER_START_TURN: Duration = Duration::from_secs(30);
 /// After the engine starts, runners that were already working get this long
 /// to find it again before their threads are considered stopped.
 const RECONNECT_GRACE: Duration = Duration::from_secs(8);
-const CATALOG_MAX_AGE_HOURS: i64 = 24;
+/// How long a cached model list stays fresh before Octet automatically
+/// asks the provider again (overridable in debug builds with
+/// `OCTET_CATALOG_MAX_AGE_SECS`).
+const CATALOG_MAX_AGE_SECS: i64 = 15 * 60;
+/// How often the running engine checks whether any connected provider's
+/// model list is stale or its CLI binary changed on disk.
+const CATALOG_CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Cooldown after a failed automatic catalog discovery before retrying.
+const CATALOG_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// How old an account's `usage_checked_at` may grow before a thread's
 /// reading that changes nothing else stamps it afresh (`account_usage`).
 const USAGE_STAMP_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
@@ -100,6 +108,28 @@ const FIRST_CLEANUP: Duration = Duration::from_secs(60);
 const CLEANUP_EVERY: Duration = Duration::from_secs(600);
 /// How long the workers get to leave when everything is being stopped.
 const QUIT_LIMIT: Duration = Duration::from_secs(8);
+/// How often to probe the local default-route address for Wi-Fi/VPN switches.
+const NET_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// Detect laptop sleep/wake: either wall clock jumped ahead of monotonic
+/// time by at least 20 s (OSes where `Instant` pauses during suspend), or
+/// the 1 s tick itself was delayed by more than 45 s (OSes where `Instant`
+/// advances during suspend).
+fn sleep_jump_detected(wall_delta: chrono::Duration, mono_delta: Duration) -> bool {
+    if mono_delta > Duration::from_secs(45) {
+        return true;
+    }
+    let mono = chrono::Duration::from_std(mono_delta).unwrap_or(chrono::Duration::MAX);
+    wall_delta - mono >= chrono::Duration::seconds(20)
+}
+
+/// Lightweight local default-route IP probe. `UdpSocket::connect` sends zero
+/// packets and only queries the OS routing table for the outbound interface.
+fn local_route_signature() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
 
 type Tx = mpsc::UnboundedSender<String>;
 
@@ -159,6 +189,7 @@ enum Msg {
     Catalog {
         provider: String,
         result: Result<ProviderCatalog>,
+        program_stamp: Option<String>,
     },
     /// Slow work that was done off the loop has finished; this is how the
     /// engine carries on with its result.
@@ -449,7 +480,7 @@ fn starts_work(command: &RunnerCommand) -> bool {
 }
 
 /// Schema/normalization generation for cached provider catalogs.
-const CATALOG_FORMAT: u32 = 2;
+const CATALOG_FORMAT: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct CachedCatalog {
@@ -462,20 +493,59 @@ struct CachedCatalog {
     /// Schema/normalization generation (0 for lists kept before this field existed).
     #[serde(default)]
     format: u32,
+    /// Fingerprint of the subscription CLI binary when this list was read,
+    /// so external CLI updates invalidate the cache immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_stamp: Option<String>,
 }
 
 impl CachedCatalog {
     /// A list just read, kept as this version made it.
-    fn now(catalog: ProviderCatalog) -> Self {
-        Self { at: Utc::now(), catalog, by: octet_core::VERSION.to_string(), format: CATALOG_FORMAT }
+    fn now(catalog: ProviderCatalog, program_stamp: Option<String>) -> Self {
+        Self {
+            at: Utc::now(),
+            catalog,
+            by: octet_core::VERSION.to_string(),
+            format: CATALOG_FORMAT,
+            program_stamp,
+        }
     }
 }
 
 /// Whether a kept model list can be used without asking the program again:
 /// it is young enough, has the current catalog format, and this very version
 /// made it (another version may have read the program's answer differently).
-fn catalog_fresh(at: DateTime<Utc>, by: &str, format: u32, now: DateTime<Utc>, version: &str) -> bool {
-    format == CATALOG_FORMAT && by == version && now - at < chrono::Duration::hours(CATALOG_MAX_AGE_HOURS)
+fn catalog_fresh(
+    at: DateTime<Utc>,
+    by: &str,
+    format: u32,
+    now: DateTime<Utc>,
+    version: &str,
+    max_age: chrono::Duration,
+) -> bool {
+    format == CATALOG_FORMAT && by == version && now - at < max_age
+}
+
+fn catalog_timings() -> (chrono::Duration, Duration, Duration) {
+    #[cfg(debug_assertions)]
+    {
+        let read_u64 = |name: &str, default: u64| {
+            std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(default)
+        };
+        let max_age = chrono::Duration::seconds(read_u64(
+            "OCTET_CATALOG_MAX_AGE_SECS",
+            CATALOG_MAX_AGE_SECS as u64,
+        ) as i64);
+        let check_every =
+            Duration::from_secs(read_u64("OCTET_CATALOG_CHECK_SECS", CATALOG_CHECK_EVERY.as_secs()));
+        let retry_after =
+            Duration::from_secs(read_u64("OCTET_CATALOG_RETRY_SECS", CATALOG_RETRY_AFTER.as_secs()));
+        (max_age, check_every, retry_after)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        (chrono::Duration::seconds(CATALOG_MAX_AGE_SECS), CATALOG_CHECK_EVERY, CATALOG_RETRY_AFTER)
+    }
 }
 
 struct Engine {
@@ -488,6 +558,22 @@ struct Engine {
     settings: Settings,
     catalogs: BTreeMap<String, CachedCatalog>,
     discovering: HashSet<String>,
+    /// Subscription providers whose installed CLI binary stamp is currently
+    /// being checked off the loop to detect external updates.
+    checking_stamps: HashSet<String>,
+    /// Last failed automatic catalog refresh per provider (backoff so an
+    /// unreachable CLI or API is not retried every tick).
+    catalog_failed: HashMap<String, Instant>,
+    /// Last forced catalog refresh triggered by a refused/unknown-model error
+    /// per provider (throttled so repeated errors do not spam refreshes).
+    refused_catalog_refresh: HashMap<String, Instant>,
+    /// Last automatic failover return-to-primary per thread (10-minute cooldown
+    /// to prevent thrashing).
+    last_primary_return: HashMap<String, Instant>,
+    catalog_max_age: chrono::Duration,
+    catalog_check_every: Duration,
+    catalog_retry_after: Duration,
+    next_catalog_check: Instant,
     uis: HashMap<u64, Ui>,
     runners: HashMap<String, Slot>,
     /// Threads whose runner waits to be started, in the order they were
@@ -521,6 +607,9 @@ struct Engine {
     saw_compacted: HashSet<String>,
     /// Threads for which the engine just initiated an automatic compaction.
     auto_compacting: HashSet<String>,
+    /// Claude account ids for which `CLAUDE_CODE_ENTRYPOINT` is omitted on
+    /// subsequent starts after a Console API-credit rejection (in memory only).
+    claude_omit_entrypoint: HashSet<String>,
     /// Threads that were just told there is nothing left to carry on with;
     /// the failure that follows needs no second alert. With the text of the
     /// usage alert, until it is known whether Octet waits to carry on.
@@ -562,6 +651,8 @@ struct Engine {
     /// debug builds may override via `OCTET_DESKTOP_ACTIVE_SECS`).
     desktop_active_window: Duration,
     awake: KeepAwake,
+    /// Cached AC power state (`on_ac_power()`), refreshed at most every 30s.
+    ac_power_cache: Option<(Instant, bool)>,
     /// The messages Octet sends by itself on a schedule.
     automations: automation::Automations,
     /// The link to Octet Connect, when this computer is joined to one.
@@ -608,6 +699,11 @@ struct Engine {
     reconciled: bool,
     next_cleanup: Instant,
     last_busy: Instant,
+    last_tick_wall: DateTime<Utc>,
+    last_tick_mono: Instant,
+    last_net_sig: Option<String>,
+    next_net_check: Instant,
+    checking_net: bool,
     idle_timeout: Duration,
     stopping: bool,
     /// Set when this engine is stopping itself to hand over to a newly
@@ -720,6 +816,10 @@ impl Engine {
         // (or undone) before any Codex starts (a few small files).
         let codex_shared = codex_shared::CodexShared::load(&paths, &accounts);
         let self_update = self_update::SelfUpdate::load(&paths);
+        let updates = provider_updates::ProviderUpdates::load(&store);
+        let (catalog_max_age, catalog_check_every, catalog_retry_after) = catalog_timings();
+        let now_mono = Instant::now();
+        let now_wall = Utc::now();
         let mut engine = Self {
             paths,
             store,
@@ -730,6 +830,14 @@ impl Engine {
             settings,
             catalogs,
             discovering: HashSet::new(),
+            checking_stamps: HashSet::new(),
+            catalog_failed: HashMap::new(),
+            refused_catalog_refresh: HashMap::new(),
+            last_primary_return: HashMap::new(),
+            catalog_max_age,
+            catalog_check_every,
+            catalog_retry_after,
+            next_catalog_check: Instant::now() + catalog_check_every,
             uis: HashMap::new(),
             runners: HashMap::new(),
             start_queue: VecDeque::new(),
@@ -745,6 +853,7 @@ impl Engine {
             force_stopping: HashMap::new(),
             saw_compacted: HashSet::new(),
             auto_compacting: HashSet::new(),
+            claude_omit_entrypoint: HashSet::new(),
             out_of_usage: HashMap::new(),
             carry: carry_on::CarryOn::default(),
             preparing: HashMap::new(),
@@ -756,6 +865,7 @@ impl Engine {
             last_desktop_active: None,
             desktop_active_window: alert::desktop_active_window(),
             awake: KeepAwake::default(),
+            ac_power_cache: None,
             automations,
             link: connect::LinkWatch::default(),
             shared: shared::Shared::default(),
@@ -776,22 +886,27 @@ impl Engine {
             servers,
             secrets,
             questions: questions::Questions::default(),
-            updates: provider_updates::ProviderUpdates::default(),
+            updates,
             usage_checks: usage_check::UsageChecks::default(),
             port_forwards: port_forward::PortForwards::default(),
             self_update,
             account_costs,
-            started: Instant::now(),
+            started: now_mono,
             reconciled: false,
-            next_cleanup: Instant::now() + FIRST_CLEANUP,
-            last_busy: Instant::now(),
+            next_cleanup: now_mono + FIRST_CLEANUP,
+            last_busy: now_mono,
+            last_tick_wall: now_wall,
+            last_tick_mono: now_mono,
+            last_net_sig: local_route_signature(),
+            next_net_check: now_mono + NET_CHECK_EVERY,
+            checking_net: false,
             idle_timeout: Duration::from_secs(idle_secs.max(1)),
             stopping: false,
             restart_for_update: false,
             quitting: None,
         };
         for provider in engine.connected_providers() {
-            engine.refresh_catalog(&provider, false);
+            engine.check_or_refresh_catalog(&provider, false);
         }
         engine.backfill_usage();
         engine.sign_ins_sweep();
@@ -826,15 +941,19 @@ impl Engine {
             }
             Msg::Runner { conn, thread, message } => self.on_runner_message(conn, &thread, message),
             Msg::RunnerGone { conn, thread } => self.on_runner_gone(conn, &thread),
-            Msg::Catalog { provider, result } => {
+            Msg::Catalog { provider, result, program_stamp } => {
                 self.discovering.remove(&provider);
                 match result {
                     Ok(catalog) => {
-                        let cached = CachedCatalog::now(catalog);
+                        self.catalog_failed.remove(&provider);
+                        let cached = CachedCatalog::now(catalog, program_stamp);
                         let _ = self.store.set_setting(&format!("catalog:{provider}"), &cached);
                         self.catalogs.insert(provider, cached);
                     }
-                    Err(err) => eprintln!("could not read the model list for {provider}: {err:#}"),
+                    Err(err) => {
+                        self.catalog_failed.insert(provider.clone(), Instant::now());
+                        eprintln!("could not read the model list for {provider}: {err:#}");
+                    }
                 }
                 self.broadcast(&Notification::Catalog(self.catalog_list()));
             }
@@ -878,6 +997,11 @@ impl Engine {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        let wall_now = Utc::now();
+        let wall_delta = wall_now - self.last_tick_wall;
+        let mono_delta = now.saturating_duration_since(self.last_tick_mono);
+        self.last_tick_wall = wall_now;
+        self.last_tick_mono = now;
 
         if let Some(limit) = self.quitting {
             // Everything was told to stop: leave once the workers have, or
@@ -892,6 +1016,13 @@ impl Engine {
             }
             return;
         }
+
+        if sleep_jump_detected(wall_delta, mono_delta) {
+            eprintln!("[{wall_now}] engine detected sleep/wake jump; recycling idle provider runners");
+            self.recycle_idle_provider_runners();
+            self.next_net_check = now;
+        }
+        self.check_network_change(now);
 
         let stuck: Vec<String> = self
             .runners
@@ -962,12 +1093,27 @@ impl Engine {
         // An update that waits for its program to be closed may run now;
         // whether each program can be updated changes as threads work.
         self.settle_updates();
+        self.check_auto_provider_updates(now);
         self.tell_provider_versions();
+        self.check_catalogs(now);
         self.check_self_update(now);
 
-        // The computer stays awake for as long as any thread is working.
+        // The computer stays awake for as long as any thread is working
+        // (and on AC power when `keep_awake_on_ac_only` is set).
         let working = self.threads.values().any(|thread| thread.meta.status.is_busy());
-        self.awake.set(self.settings.keep_awake && working);
+        let ac = if self.settings.keep_awake && self.settings.keep_awake_on_ac_only && working {
+            match self.ac_power_cache {
+                Some((at, cached)) if now.duration_since(at) < Duration::from_secs(30) => cached,
+                _ => {
+                    let on_ac = crate::awake::on_ac_power();
+                    self.ac_power_cache = Some((now, on_ac));
+                    on_ac
+                }
+            }
+        } else {
+            true
+        };
+        self.awake.set(self.settings.keep_awake && working && (!self.settings.keep_awake_on_ac_only || ac));
 
         // An automation that is switched on is a reason to stay: it could
         // not run otherwise.
@@ -1122,6 +1268,7 @@ impl Engine {
                 self.create_with_copy(reply, request)
             }
             Request::SetIsolation { thread, isolation } => self.set_isolation(reply, thread, isolation),
+            Request::ThreadPromoteWorktree { thread } => self.promote_worktree(reply, thread),
             Request::Diff { thread, from, to } => self.git(reply, &thread, workspace::Git::Diff { from, to }),
             Request::Commit { thread, message } => self.git(reply, &thread, workspace::Git::Commit(message)),
             Request::Push { thread } => self.git(reply, &thread, workspace::Git::Push),
@@ -1131,6 +1278,9 @@ impl Engine {
             Request::PullRequestDetails { thread } => self.pull_request_details_asked(reply, thread),
             Request::PullRequestRerunFailed { thread, run_ids } => {
                 self.pull_request_rerun_failed_asked(reply, thread, run_ids)
+            }
+            Request::PrCheckLog { thread, run_id } => {
+                self.pull_request_check_log_asked(reply, thread, run_id)
             }
             Request::Merge { thread } => self.git(reply, &thread, workspace::Git::Merge),
             Request::Fork { thread, seq } => self.fork(reply, &thread, seq),
@@ -1361,6 +1511,8 @@ impl Engine {
                     side_of: None,
                     side_history_seq: None,
                     muted: false,
+                    failed_over_from: None,
+                    last_turn_completed_at: None,
                 };
                 let id = meta.id.clone();
                 self.threads.insert(
@@ -1396,7 +1548,7 @@ impl Engine {
                 }
                 Ok(Response::Ok)
             }
-            Request::Send { thread, text, attachments } => {
+            Request::Send { thread, text, attachments, wait_for_helpers } => {
                 if text.trim().is_empty() {
                     bail!("There is nothing to send.");
                 }
@@ -1443,7 +1595,16 @@ impl Engine {
                 let attachments = attachments.into_iter().map(Attachment::of).collect();
                 // What making the thread's copy ready said comes first.
                 let lines = self.copy_lines.remove(&thread).unwrap_or_default();
-                let send = RunnerCommand::Send { text, prompt, attachments, lines, note, by_octet, hold };
+                let send = RunnerCommand::Send {
+                    text,
+                    prompt,
+                    attachments,
+                    lines,
+                    note,
+                    by_octet,
+                    hold,
+                    wait_for_helpers,
+                };
                 self.command_runner(&thread, send, true)?;
                 self.clear_thread_draft(&thread);
                 Ok(Response::Ok)
@@ -1551,8 +1712,9 @@ impl Engine {
                 }
                 let snapshot = self.thread_mut(&thread)?;
                 snapshot.meta.target = target;
-                // Choosing one model takes the thread off its profile.
+                // Choosing one model takes the thread off its profile and cancels any failover auto-return.
                 snapshot.meta.profile = None;
+                snapshot.meta.failed_over_from = None;
                 if !keeps_account {
                     snapshot.meta.account = first;
                 }
@@ -1593,6 +1755,7 @@ impl Engine {
                 }
                 let snapshot = self.thread_mut(&thread)?;
                 snapshot.meta.account = account;
+                snapshot.meta.failed_over_from = None;
                 if let Some(target) = new_target {
                     snapshot.meta.target = target;
                 }
@@ -1699,7 +1862,7 @@ impl Engine {
             }
             Request::Catalog { refresh } => {
                 for provider in self.connected_providers() {
-                    self.refresh_catalog(&provider, refresh);
+                    self.check_or_refresh_catalog(&provider, refresh);
                 }
                 Ok(Response::Catalog(self.catalog_list()))
             }
@@ -1843,12 +2006,14 @@ impl Engine {
             Request::ServerForgetHost { id } => self.server_forget_host(&id),
             // These wait for git or read whole files, and are answered from `begin`.
             Request::SetIsolation { .. }
+            | Request::ThreadPromoteWorktree { .. }
             | Request::Diff { .. }
             | Request::Commit { .. }
             | Request::Push { .. }
             | Request::PullRequest { .. }
             | Request::PullRequestDetails { .. }
             | Request::PullRequestRerunFailed { .. }
+            | Request::PrCheckLog { .. }
             | Request::Merge { .. }
             | Request::Fork { .. }
             | Request::ThreadSideCreate { .. }
@@ -2082,6 +2247,70 @@ impl Engine {
 
     // ───────────────────────── runners ─────────────────────────
 
+    /// Probe the local default-route IP off the loop at most once every 30 s;
+    /// if the active interface changed (Wi-Fi/VPN switch), recycle warm idle
+    /// Claude/Codex runners so stale TCP sockets do not hang the next turn.
+    fn check_network_change(&mut self, now: Instant) {
+        if self.checking_net || now < self.next_net_check {
+            return;
+        }
+        self.checking_net = true;
+        self.next_net_check = now + NET_CHECK_EVERY;
+        self.off_loop(
+            || Ok(local_route_signature()),
+            |engine, result| {
+                engine.checking_net = false;
+                if let Ok(sig) = result {
+                    if engine.last_net_sig != sig {
+                        eprintln!(
+                            "[{}] engine detected network interface change ({:?} -> {:?}); recycling idle \
+                             provider runners",
+                            Utc::now(),
+                            engine.last_net_sig,
+                            sig
+                        );
+                        engine.recycle_idle_provider_runners();
+                        engine.last_net_sig = sig;
+                    }
+                }
+            },
+        );
+    }
+
+    /// Gracefully shut down warm idle Claude/Codex runners (for example after
+    /// system sleep/wake or a network interface switch) so stale TCP sockets
+    /// are replaced cleanly on the next turn.
+    fn recycle_idle_provider_runners(&mut self) {
+        let candidates: Vec<String> = self
+            .runners
+            .iter()
+            .filter(|(thread, slot)| {
+                if slot.background || slot.work_pending || !slot.pending.is_empty() {
+                    return false;
+                }
+                if !matches!(slot.phase, Phase::Connected { .. }) {
+                    return false;
+                }
+                let Some(snapshot) = self.threads.get(thread.as_str()) else {
+                    return false;
+                };
+                matches!(snapshot.meta.target.provider.as_str(), "claude" | "codex")
+                    && !snapshot.meta.status.is_busy()
+                    && snapshot.queue.is_empty()
+            })
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        for thread in candidates {
+            if let Some(slot) = self.runners.get_mut(&thread) {
+                if let Phase::Connected { conn, tx, .. } = &slot.phase {
+                    let conn = *conn;
+                    push(tx, &RunnerCommand::Shutdown);
+                    slot.phase = Phase::Leaving { conn };
+                }
+            }
+        }
+    }
+
     /// Stop an idle runner for `thread` so the next turn launches a fresh one
     /// with updated metadata (such as a new `project_dir`).
     pub(super) fn stop_idle_runner(&mut self, thread: &str) {
@@ -2266,6 +2495,11 @@ impl Engine {
             claude_keeps_memory: self.settings.claude_keeps_memory,
             codex_shared: self.settings.codex_shared,
             extra_dirs: self.effective_extra_dirs(meta),
+            omit_entrypoint: meta.target.provider == "claude"
+                && meta.account.as_ref().is_some_and(|id| self.claude_omit_entrypoint.contains(id)),
+            auto_compact_percent: self.settings.auto_compact_for(&meta.target.provider),
+            fast_steer: self.settings.fast_steer,
+            helpers_busy: self.has_busy_children(thread),
         };
         self.codex_given(thread, &config);
         Some(config)
@@ -2356,7 +2590,7 @@ impl Engine {
                     EventKind::RateLimit { windows, limited } => self.note_usage(thread, windows, *limited),
                     EventKind::UsageWindows { windows } => self.show_usage(thread, windows),
                     EventKind::Plan { name } => self.note_plan(thread, name),
-                    EventKind::Error { kind, .. } => {
+                    EventKind::Error { kind, message, .. } => {
                         self.carry_on_noted(thread, &event.kind);
                         // Other threads should not be sent to this account.
                         if *kind == ErrorKind::Limit {
@@ -2368,10 +2602,51 @@ impl Engine {
                         } else if *kind == ErrorKind::Auth {
                             self.usage_auth_failed(thread);
                         }
+                        self.maybe_refresh_catalog_on_refused_model(thread, message);
+                        if octet_backend::looks_like_console_credit_rejection(message) {
+                            if let Some(account) = self
+                                .threads
+                                .get(thread)
+                                .filter(|t| t.meta.target.provider == "claude")
+                                .and_then(|t| t.meta.account.clone())
+                            {
+                                if self.claude_omit_entrypoint.insert(account.clone()) {
+                                    self.say(
+                                        thread,
+                                        "Octet cleared its custom Claude Code entrypoint for this account so Console credits work on the next turn.".into(),
+                                    );
+                                    let affected: Vec<String> = self
+                                        .threads
+                                        .iter()
+                                        .filter(|(tid, snap)| {
+                                            snap.meta.target.provider == "claude"
+                                                && snap.meta.account.as_deref() == Some(account.as_str())
+                                                && self.runners.contains_key(*tid)
+                                        })
+                                        .map(|(tid, _)| tid.clone())
+                                        .collect();
+                                    for tid in affected {
+                                        self.settings_changed(&tid);
+                                    }
+                                }
+                            }
+                        }
                     }
                     EventKind::Compacted { .. } => {
                         self.saw_compacted.insert(thread.to_string());
                         self.auto_compacting.remove(thread);
+                        if let Some(snapshot) = self.threads.get_mut(thread) {
+                            snapshot.meta.last_turn_completed_at = None;
+                            snapshot.meta.updated_at = Utc::now();
+                        }
+                        self.saved(thread);
+                    }
+                    EventKind::Cleared => {
+                        if let Some(snapshot) = self.threads.get_mut(thread) {
+                            snapshot.meta.last_turn_completed_at = None;
+                            snapshot.meta.updated_at = Utc::now();
+                        }
+                        self.saved(thread);
                     }
                     EventKind::TurnStarted { .. } => {
                         self.saw_compacted.remove(thread);
@@ -2386,6 +2661,9 @@ impl Engine {
                     EventKind::TurnCompleted { stop, usage } => {
                         if let Some(snapshot) = self.threads.get_mut(thread) {
                             snapshot.meta.last_stop = Some(*stop);
+                            if *stop == StopReason::Completed {
+                                snapshot.meta.last_turn_completed_at = Some(Utc::now());
+                            }
                             snapshot.meta.updated_at = Utc::now();
                         }
                         self.record_turn(thread, event.ts, usage.as_ref());
@@ -2421,9 +2699,11 @@ impl Engine {
                 }
                 let Some(snapshot) = self.threads.get_mut(thread) else { return };
                 let was_busy = snapshot.meta.status.is_busy();
+                let parent = snapshot.meta.parent.clone();
                 snapshot.meta.status = state.status;
-                let rests = was_busy && !snapshot.meta.status.is_busy();
-                if !snapshot.meta.status.is_busy() {
+                let is_busy = snapshot.meta.status.is_busy();
+                let rests = was_busy && !is_busy;
+                if !is_busy {
                     self.force_stopping.remove(thread);
                 }
                 snapshot.queue = state.queue;
@@ -2441,6 +2721,11 @@ impl Engine {
                 }
                 self.questions_open(thread, state.questions);
                 self.saved(thread);
+                if was_busy != is_busy {
+                    if let Some(parent_id) = parent {
+                        self.sync_helpers_busy(&parent_id);
+                    }
+                }
                 // The end of a turn is told to the project's windows when its
                 // event comes, while the thread still counts as working: they
                 // are told again once it rests (`project_merge`).
@@ -2569,11 +2854,16 @@ impl Engine {
     /// Mark a thread as failed and tell the windows watching it why. (Only a
     /// runner writes to a thread's log, so this message is shown live only.)
     fn thread_failed(&mut self, thread: &str, message: &str) {
+        let mut parent = None;
         if let Some(snapshot) = self.threads.get_mut(thread) {
             snapshot.meta.status = ThreadStatus::Error;
+            parent = snapshot.meta.parent.clone();
         }
         self.ended_unwatched(thread);
         self.saved(thread);
+        if let Some(parent_id) = parent {
+            self.sync_helpers_busy(&parent_id);
+        }
         self.forward_event(
             thread,
             Event::ephemeral(EventKind::Error {
@@ -2652,14 +2942,16 @@ impl Engine {
             // The reset the service said (only this is ever waited for), and
             // when routing may try the account again (an hour, when not said).
             // (The window that is used up, when it is known which one is.)
+            let now = Utc::now();
             let full = |window: &&RateWindow| window.used_percent.is_some_and(|used| used >= 100.0);
-            let resets =
-                |windows: &mut dyn Iterator<Item = &RateWindow>| windows.filter_map(|w| w.resets_at).max();
+            let resets = |windows: &mut dyn Iterator<Item = &RateWindow>| {
+                windows.filter_map(|w| w.resets_at).filter(|&at| at > now).max()
+            };
             account.limit_resets_at = limited
                 .then(|| resets(&mut windows.iter().filter(full)).or_else(|| resets(&mut windows.iter())))
                 .flatten();
-            account.exhausted_until = limited
-                .then(|| account.limit_resets_at.unwrap_or_else(|| Utc::now() + chrono::Duration::hours(1)));
+            account.exhausted_until =
+                limited.then(|| account.limit_resets_at.unwrap_or_else(|| now + chrono::Duration::hours(1)));
         }
         if !windows.is_empty() {
             let now = Utc::now();
@@ -2838,6 +3130,70 @@ impl Engine {
             .collect()
     }
 
+    /// Whether any child sub-agent of `parent` is currently busy.
+    fn has_busy_children(&self, parent: &str) -> bool {
+        self.children(parent)
+            .iter()
+            .any(|child| self.threads.get(child).is_some_and(|snapshot| snapshot.meta.status.is_busy()))
+    }
+
+    /// Tell `parent_id`'s connected runner whether any of its child sub-agents
+    /// are currently busy (Hard Queue).
+    pub(super) fn sync_helpers_busy(&mut self, parent_id: &str) {
+        let busy = self.has_busy_children(parent_id);
+        if let Some(Phase::Connected { tx, .. }) = self.runners.get(parent_id).map(|slot| &slot.phase) {
+            push(tx, &RunnerCommand::HelpersBusy { busy });
+        }
+    }
+
+    /// Whether an error message indicates the provider refused a model ID
+    /// (unknown, unavailable, or deprecated), warranting a fresh catalog check.
+    pub(super) fn looks_like_refused_model_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        [
+            "does not offer a model",
+            "model not found",
+            "not_found (code 404)",
+            "unknown model",
+            "model_not_found",
+            "deprecated",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    /// Trigger a throttled fresh catalog check when a provider refuses a model
+    /// ID so stale defaults are cleared automatically.
+    pub(super) fn maybe_refresh_catalog_on_refused_model(&mut self, thread: &str, message: &str) -> bool {
+        if !Self::looks_like_refused_model_error(message) {
+            return false;
+        }
+        let Some(provider) = self.threads.get(thread).map(|t| t.meta.target.provider.clone()) else {
+            return false;
+        };
+        if self.discovering.contains(&provider) {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .refused_catalog_refresh
+            .get(&provider)
+            .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
+        {
+            return false;
+        }
+        if self
+            .catalog_failed
+            .get(&provider)
+            .is_some_and(|failed| now.duration_since(*failed) < self.catalog_retry_after)
+        {
+            return false;
+        }
+        self.refused_catalog_refresh.insert(provider.clone(), now);
+        self.refresh_catalog(&provider, true);
+        true
+    }
+
     /// A thread can only work with an account of its provider. Fill in the
     /// first one when none is chosen (or the chosen one was removed).
     fn ensure_account(&mut self, thread: &str) -> Result<()> {
@@ -3003,14 +3359,88 @@ impl Engine {
         self.provider_default(connected.first().map(String::as_str).unwrap_or("claude"))
     }
 
+    fn is_catalog_fresh(&self, provider: &str) -> bool {
+        self.catalogs.get(provider).is_some_and(|cached| {
+            catalog_fresh(
+                cached.at,
+                &cached.by,
+                cached.format,
+                Utc::now(),
+                octet_core::VERSION,
+                self.catalog_max_age,
+            )
+        })
+    }
+
+    /// Periodic background check for stale catalogs or updated CLI binaries.
+    fn check_catalogs(&mut self, now: Instant) {
+        if now < self.next_catalog_check || self.quitting.is_some() || self.stopping {
+            return;
+        }
+        self.next_catalog_check = now + self.catalog_check_every;
+        for provider in self.connected_providers() {
+            self.check_or_refresh_catalog(&provider, false);
+        }
+    }
+
+    /// Refresh `provider`'s catalog when `force` or stale; if a subscription
+    /// CLI catalog still looks fresh by age, also verify off-loop whether its
+    /// CLI binary changed on disk and refresh automatically if it did.
+    fn check_or_refresh_catalog(&mut self, provider: &str, force: bool) {
+        if force || !self.is_catalog_fresh(provider) {
+            self.refresh_catalog(provider, force);
+            return;
+        }
+        if octet_backend::provider::resolve_provider(provider).is_none()
+            || self.discovering.contains(provider)
+            || self.checking_stamps.contains(provider)
+            || self.held_by_update(provider)
+        {
+            return;
+        }
+        if self
+            .catalog_failed
+            .get(provider)
+            .is_some_and(|failed| Instant::now().duration_since(*failed) < self.catalog_retry_after)
+        {
+            return;
+        }
+        let provider_owned = provider.to_string();
+        self.checking_stamps.insert(provider_owned.clone());
+        let check_provider = provider_owned.clone();
+        self.off_loop(
+            move || Ok(catalog::program_stamp(&check_provider)),
+            move |engine, found| {
+                engine.checking_stamps.remove(&provider_owned);
+                let Ok(Some(current_stamp)) = found else { return };
+                let changed = engine
+                    .catalogs
+                    .get(&provider_owned)
+                    .is_some_and(|cached| cached.program_stamp.as_deref() != Some(current_stamp.as_str()));
+                if changed {
+                    engine.refresh_catalog(&provider_owned, true);
+                }
+            },
+        );
+    }
+
     /// Ask the provider's CLI for its models in the background.
     fn refresh_catalog(&mut self, provider: &str, force: bool) {
-        let fresh = self.catalogs.get(provider).is_some_and(|cached| {
-            catalog_fresh(cached.at, &cached.by, cached.format, Utc::now(), octet_core::VERSION)
-        });
+        let fresh = self.is_catalog_fresh(provider);
         // (Looked at once its update has ended.)
         if (fresh && !force) || self.discovering.contains(provider) || self.held_by_update(provider) {
             return;
+        }
+        if !force
+            && self
+                .catalog_failed
+                .get(provider)
+                .is_some_and(|failed| Instant::now().duration_since(*failed) < self.catalog_retry_after)
+        {
+            return;
+        }
+        if force {
+            self.catalog_failed.remove(provider);
         }
         if provider == "claude" {
             let mut profiles: Vec<Option<PathBuf>> = Vec::new();
@@ -3045,8 +3475,10 @@ impl Engine {
             let inbox = self.inbox.clone();
             self.discovering.insert(provider.clone());
             tokio::spawn(async move {
+                let program_stamp =
+                    tokio::task::spawn_blocking(|| catalog::program_stamp("claude")).await.ok().flatten();
                 let result = catalog::discover_claude_profiles(&profiles).await;
-                let _ = inbox.send(Msg::Catalog { provider, result });
+                let _ = inbox.send(Msg::Catalog { provider, result, program_stamp });
             });
             return;
         }
@@ -3066,6 +3498,15 @@ impl Engine {
         let paths = self.paths.clone();
         self.discovering.insert(provider.clone());
         tokio::spawn(async move {
+            let stamp_provider = provider.clone();
+            let program_stamp = if api_account.is_none() {
+                tokio::task::spawn_blocking(move || catalog::program_stamp(&stamp_provider))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             // The key is read here, off the loop, and goes no further than
             // the request to the service.
             let api = match api_account {
@@ -3079,7 +3520,7 @@ impl Engine {
                 None => None,
             };
             let result = catalog::discover(&provider, profile_dir.as_deref(), api.as_ref()).await;
-            let _ = inbox.send(Msg::Catalog { provider, result });
+            let _ = inbox.send(Msg::Catalog { provider, result, program_stamp });
         });
     }
 
@@ -3312,22 +3753,17 @@ mod tests {
     #[test]
     fn a_kept_model_list_is_fresh_only_when_young_and_made_by_this_version() {
         let now = Utc::now();
-        let young = now - chrono::Duration::hours(1);
-        let old = now - chrono::Duration::hours(CATALOG_MAX_AGE_HOURS + 1);
-        assert!(catalog_fresh(young, "1.7.0", CATALOG_FORMAT, now, "1.7.0"));
-        assert!(!catalog_fresh(young, "1.7.0", 0, now, "1.7.0"));
-        assert!(!catalog_fresh(young, "1.7.0", CATALOG_FORMAT - 1, now, "1.7.0"));
-        assert!(!catalog_fresh(young, "1.6.0", CATALOG_FORMAT, now, "1.7.0"));
-        assert!(!catalog_fresh(young, "", CATALOG_FORMAT, now, "1.7.0"));
-        assert!(!catalog_fresh(old, "1.7.0", CATALOG_FORMAT, now, "1.7.0"));
+        let max_age = chrono::Duration::seconds(CATALOG_MAX_AGE_SECS);
+        let young = now - chrono::Duration::minutes(10);
+        let old = now - max_age - chrono::Duration::seconds(1);
+        assert!(catalog_fresh(young, "1.7.0", CATALOG_FORMAT, now, "1.7.0", max_age));
+        assert!(!catalog_fresh(young, "1.7.0", 0, now, "1.7.0", max_age));
+        assert!(!catalog_fresh(young, "1.7.0", CATALOG_FORMAT - 1, now, "1.7.0", max_age));
+        assert!(!catalog_fresh(young, "1.6.0", CATALOG_FORMAT, now, "1.7.0", max_age));
+        assert!(!catalog_fresh(young, "", CATALOG_FORMAT, now, "1.7.0", max_age));
+        assert!(!catalog_fresh(old, "1.7.0", CATALOG_FORMAT, now, "1.7.0", max_age));
         // Right at the limit it is asked again.
-        assert!(!catalog_fresh(
-            now - chrono::Duration::hours(CATALOG_MAX_AGE_HOURS),
-            "1.7.0",
-            CATALOG_FORMAT,
-            now,
-            "1.7.0"
-        ));
+        assert!(!catalog_fresh(now - max_age, "1.7.0", CATALOG_FORMAT, now, "1.7.0", max_age));
     }
 
     #[test]
@@ -3335,7 +3771,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("octet-catalog-{}", octet_core::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("octet.db")).unwrap();
-        // As 1.6.0 and older kept it: no `by` and no `format`.
+        let max_age = chrono::Duration::seconds(CATALOG_MAX_AGE_SECS);
+        // As 1.6.0 and older kept it: no `by`, no `format`, and no `program_stamp`.
         let old = serde_json::json!({
             "at": Utc::now(),
             "catalog": {
@@ -3348,10 +3785,11 @@ mod tests {
         let read = store.setting::<CachedCatalog>("catalog:antigravity").expect("an old list still reads");
         assert_eq!(read.by, "");
         assert_eq!(read.format, 0);
+        assert_eq!(read.program_stamp, None);
         assert_eq!(read.catalog.models[0].name, "Gemini 4 Neon (High)");
-        assert!(!catalog_fresh(read.at, &read.by, read.format, Utc::now(), octet_core::VERSION));
+        assert!(!catalog_fresh(read.at, &read.by, read.format, Utc::now(), octet_core::VERSION, max_age));
 
-        // Same version written before `format` existed: still reads as format 0 and is stale.
+        // Same version written before `format` bumped: still reads and is stale.
         let same_version_no_format = serde_json::json!({
             "at": Utc::now(),
             "by": octet_core::VERSION,
@@ -3360,17 +3798,20 @@ mod tests {
         store.set_setting("catalog:antigravity", &same_version_no_format).unwrap();
         let read = store.setting::<CachedCatalog>("catalog:antigravity").unwrap();
         assert_eq!(read.format, 0);
-        assert!(!catalog_fresh(read.at, &read.by, read.format, Utc::now(), octet_core::VERSION));
+        assert!(!catalog_fresh(read.at, &read.by, read.format, Utc::now(), octet_core::VERSION, max_age));
 
-        let kept = CachedCatalog::now(read.catalog);
+        let kept = CachedCatalog::now(read.catalog, Some("stamp-v1".to_string()));
         assert_eq!(kept.by, octet_core::VERSION);
         assert_eq!(kept.format, CATALOG_FORMAT);
+        assert_eq!(kept.program_stamp.as_deref(), Some("stamp-v1"));
         store.set_setting("catalog:antigravity", &kept).unwrap();
         let raw = store.setting::<serde_json::Value>("catalog:antigravity").unwrap();
         assert_eq!(raw["by"], octet_core::VERSION);
         assert_eq!(raw["format"], CATALOG_FORMAT);
+        assert_eq!(raw["program_stamp"], "stamp-v1");
         let again = store.setting::<CachedCatalog>("catalog:antigravity").unwrap();
-        assert!(catalog_fresh(again.at, &again.by, again.format, Utc::now(), octet_core::VERSION));
+        assert_eq!(again.program_stamp.as_deref(), Some("stamp-v1"));
+        assert!(catalog_fresh(again.at, &again.by, again.format, Utc::now(), octet_core::VERSION, max_age));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3441,6 +3882,7 @@ mod tests {
                     note: None,
                     by_octet: false,
                     hold: false,
+                    wait_for_helpers: false,
                 },
                 false,
             )
@@ -3529,6 +3971,7 @@ mod tests {
                     note: None,
                     by_octet: false,
                     hold: false,
+                    wait_for_helpers: false,
                 },
                 false,
             )
@@ -3543,6 +3986,7 @@ mod tests {
             attachments: Vec::new(),
             by_octet: false,
             queued_at: Some(Utc::now()),
+            wait_for_helpers: false,
         };
         engine.on_runner_message(
             1,
@@ -3745,6 +4189,344 @@ mod tests {
         assert!(evs
             .iter()
             .any(|e| matches!(e.kind, EventKind::TurnCompleted { stop: StopReason::Interrupted, .. })));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn account_usage_ignores_stale_past_resets_at_and_keeps_future_resets_at() {
+        let dir = std::env::temp_dir().join(format!("octet-stale-reset-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc-1",
+            "provider": "claude",
+            "kind": "subscription",
+            "label": "Main",
+            "created_at": Utc::now(),
+        }))
+        .unwrap();
+        engine.accounts.push(account);
+
+        let before = Utc::now();
+        let past_reset = before - chrono::Duration::minutes(15);
+        engine.account_usage(
+            "acc-1",
+            &[RateWindow { name: "5h".into(), used_percent: Some(100.0), resets_at: Some(past_reset) }],
+            Some(true),
+            true,
+        );
+        let acc = &engine.accounts[0];
+        assert_eq!(acc.limit_resets_at, None, "stale past resets_at must be ignored");
+        let exhausted = acc.exhausted_until.expect("exhausted_until must be set");
+        assert!(exhausted > before + chrono::Duration::minutes(55), "expected ~1h fallback, got {exhausted}");
+        assert!(exhausted <= Utc::now() + chrono::Duration::hours(1) + chrono::Duration::seconds(5));
+
+        let future_reset = Utc::now() + chrono::Duration::minutes(42);
+        engine.account_usage(
+            "acc-1",
+            &[RateWindow { name: "5h".into(), used_percent: Some(100.0), resets_at: Some(future_reset) }],
+            Some(true),
+            true,
+        );
+        let acc = &engine.accounts[0];
+        assert_eq!(acc.limit_resets_at, Some(future_reset), "future resets_at must be kept");
+        assert_eq!(acc.exhausted_until, Some(future_reset));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_move_project_preserves_updated_at() {
+        let dir = std::env::temp_dir().join(format!("octet-move-ts-{}", octet_core::new_id()));
+        let proj_a = dir.join("proj-a");
+        let proj_b = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let paths = Paths::at(dir.join("home"));
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        let original_updated = Utc::now() - chrono::Duration::hours(5);
+        let snap: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "t-move",
+                "title": "Old thread",
+                "project_dir": proj_a,
+                "target": { "provider": "claude", "model": "claude-fake" },
+                "permission": "full_auto",
+                "status": "idle",
+                "created_at": original_updated,
+                "updated_at": original_updated,
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("t-move".into(), snap);
+
+        let resp = engine.thread_move_project("t-move", proj_b).unwrap();
+        let Response::Thread(moved) = resp else { panic!("expected Thread response") };
+        assert_eq!(moved.meta.updated_at, original_updated, "moving project must preserve updated_at");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_console_credit_error_omits_entrypoint_on_next_turn_and_emits_info() {
+        let dir = std::env::temp_dir().join(format!("octet-credit-ep-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths.clone(), inbox).unwrap();
+
+        let snap: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "t-claude",
+                "title": "Claude thread",
+                "project_dir": dir,
+                "target": { "provider": "claude", "model": "claude-sonnet" },
+                "account": "acc-claude",
+                "permission": "full_auto",
+                "status": "running",
+                "created_at": Utc::now(),
+                "updated_at": Utc::now(),
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("t-claude".into(), snap);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "t-claude".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+        assert!(!engine.runner_config("t-claude", false).unwrap().omit_entrypoint);
+
+        engine.on_runner_message(
+            1,
+            "t-claude",
+            RunnerMessage::Event(Event::ephemeral(EventKind::Error {
+                message: "Your credit balance is too low to access the Anthropic API.".into(),
+                kind: ErrorKind::Backend,
+                lasting: false,
+            })),
+        );
+        assert!(engine.claude_omit_entrypoint.contains("acc-claude"));
+        assert!(engine.runner_config("t-claude", false).unwrap().omit_entrypoint);
+        let mut saw_say = false;
+        let mut saw_configure = false;
+        while let Ok(raw) = rx.try_recv() {
+            match serde_json::from_str::<RunnerCommand>(&raw).unwrap() {
+                RunnerCommand::Say { text } if text.contains("Console credits") => saw_say = true,
+                RunnerCommand::Configure(cfg) if cfg.omit_entrypoint => saw_configure = true,
+                _ => {}
+            }
+        }
+        assert!(saw_say, "expected RunnerCommand::Say notice on credit error");
+        assert!(saw_configure, "expected RunnerCommand::Configure with omit_entrypoint=true");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_jump_detected_catches_suspend_and_ignores_normal_ticks() {
+        assert!(!sleep_jump_detected(chrono::Duration::seconds(1), Duration::from_secs(1)));
+        assert!(!sleep_jump_detected(chrono::Duration::seconds(10), Duration::from_secs(1)));
+        assert!(!sleep_jump_detected(chrono::Duration::seconds(-30), Duration::from_secs(1)));
+        assert!(!sleep_jump_detected(chrono::Duration::seconds(20), Duration::from_secs(1)));
+        assert!(sleep_jump_detected(chrono::Duration::seconds(21), Duration::from_secs(1)));
+        assert!(sleep_jump_detected(chrono::Duration::seconds(120), Duration::from_secs(1)));
+        assert!(sleep_jump_detected(chrono::Duration::seconds(60), Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn recycle_idle_provider_runners_shuts_down_idle_claude_and_codex_only() {
+        let dir = std::env::temp_dir().join(format!("octet-recycle-idle-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        let make_thread = |id: &str, provider: &str, status: &str| -> ThreadSnapshot {
+            serde_json::from_value(serde_json::json!({
+                "meta": {
+                    "id": id,
+                    "title": id,
+                    "project_dir": dir,
+                    "target": { "provider": provider, "model": "default" },
+                    "permission": "full_auto",
+                    "status": status,
+                    "created_at": Utc::now(),
+                    "updated_at": Utc::now(),
+                }
+            }))
+            .unwrap()
+        };
+
+        let make_slot = |conn: u64, tx: Tx, background: bool| Slot {
+            phase: Phase::Connected { conn, tx, version: octet_core::VERSION.into() },
+            pid: None,
+            pending: Vec::new(),
+            resume_queue: false,
+            handover: false,
+            instructions: None,
+            background,
+            work_pending: false,
+            last_work_at: None,
+        };
+
+        engine.threads.insert("idle-claude".into(), make_thread("idle-claude", "claude", "idle"));
+        engine.threads.insert("idle-codex".into(), make_thread("idle-codex", "codex", "idle"));
+        engine.threads.insert("busy-claude".into(), make_thread("busy-claude", "claude", "running"));
+        engine.threads.insert("bg-claude".into(), make_thread("bg-claude", "claude", "idle"));
+        engine.threads.insert("idle-other".into(), make_thread("idle-other", "antigravity", "idle"));
+
+        let (tx_ic, mut rx_ic) = mpsc::unbounded_channel();
+        let (tx_ix, mut rx_ix) = mpsc::unbounded_channel();
+        let (tx_bc, mut rx_bc) = mpsc::unbounded_channel();
+        let (tx_bg, mut rx_bg) = mpsc::unbounded_channel();
+        let (tx_ot, mut rx_ot) = mpsc::unbounded_channel();
+
+        engine.runners.insert("idle-claude".into(), make_slot(1, tx_ic, false));
+        engine.runners.insert("idle-codex".into(), make_slot(2, tx_ix, false));
+        engine.runners.insert("busy-claude".into(), make_slot(3, tx_bc, false));
+        engine.runners.insert("bg-claude".into(), make_slot(4, tx_bg, true));
+        engine.runners.insert("idle-other".into(), make_slot(5, tx_ot, false));
+
+        engine.recycle_idle_provider_runners();
+
+        let cmd_ic: RunnerCommand = serde_json::from_str(&rx_ic.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(cmd_ic, RunnerCommand::Shutdown),
+            "expected Shutdown for idle-claude, got {cmd_ic:?}"
+        );
+        assert!(matches!(engine.runners["idle-claude"].phase, Phase::Leaving { conn: 1 }));
+
+        let cmd_ix: RunnerCommand = serde_json::from_str(&rx_ix.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(cmd_ix, RunnerCommand::Shutdown),
+            "expected Shutdown for idle-codex, got {cmd_ix:?}"
+        );
+        assert!(matches!(engine.runners["idle-codex"].phase, Phase::Leaving { conn: 2 }));
+
+        assert!(rx_bc.try_recv().is_err(), "busy runner must not be recycled");
+        assert!(matches!(engine.runners["busy-claude"].phase, Phase::Connected { conn: 3, .. }));
+
+        assert!(rx_bg.try_recv().is_err(), "background=true runner must not be recycled");
+        assert!(matches!(engine.runners["bg-claude"].phase, Phase::Connected { conn: 4, .. }));
+
+        assert!(rx_ot.try_recv().is_err(), "non-claude/codex runner must not be recycled");
+        assert!(matches!(engine.runners["idle-other"].phase, Phase::Connected { conn: 5, .. }));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn last_turn_completed_at_updates_on_completed_and_clears_on_compacted_and_cleared() {
+        let dir = std::env::temp_dir().join(format!("octet-last-turn-ts-{}", octet_core::new_id()));
+        let paths = Paths::at(dir.clone());
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th-ts",
+                "title": "Test",
+                "project_dir": ".",
+                "target": { "provider": "claude", "model": "claude-sonnet-4" },
+                "status": "idle",
+                "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z"
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("th-ts".into(), snapshot);
+        let (tx, _rx_runner) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "th-ts".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        // Interrupted turn does not set last_turn_completed_at.
+        engine.on_runner_message(
+            1,
+            "th-ts",
+            RunnerMessage::Event(Event {
+                seq: Some(1),
+                ts: Utc::now(),
+                kind: EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None },
+            }),
+        );
+        assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_none());
+
+        // Completed turn sets last_turn_completed_at.
+        engine.on_runner_message(
+            1,
+            "th-ts",
+            RunnerMessage::Event(Event {
+                seq: Some(2),
+                ts: Utc::now(),
+                kind: EventKind::TurnCompleted { stop: StopReason::Completed, usage: None },
+            }),
+        );
+        assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_some());
+
+        // Compacted clears last_turn_completed_at.
+        engine.on_runner_message(
+            1,
+            "th-ts",
+            RunnerMessage::Event(Event {
+                seq: Some(3),
+                ts: Utc::now(),
+                kind: EventKind::Compacted { summary: "summary".into() },
+            }),
+        );
+        assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_none());
+
+        // Completed turn sets it again, then Cleared clears it.
+        engine.on_runner_message(
+            1,
+            "th-ts",
+            RunnerMessage::Event(Event {
+                seq: Some(4),
+                ts: Utc::now(),
+                kind: EventKind::TurnCompleted { stop: StopReason::Completed, usage: None },
+            }),
+        );
+        assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_some());
+
+        engine.on_runner_message(
+            1,
+            "th-ts",
+            RunnerMessage::Event(Event { seq: Some(5), ts: Utc::now(), kind: EventKind::Cleared }),
+        );
+        assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_none());
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

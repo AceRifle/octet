@@ -33,7 +33,9 @@ import {
   type MenuEntry,
 } from "../lib/commands";
 import { contextPercent, WAIT_FOR_AI } from "../lib/format";
+import { formatTokenCount, isClaudeCacheExpired } from "../lib/idlecompact";
 import { useImeGuard } from "../lib/ime";
+import { detectPastedSecrets, normalizeSecretName, replaceSecretsWithPlaceholders } from "../lib/secretpaste";
 import { clearSendId } from "../lib/sendid";
 import {
   ATTACH,
@@ -55,7 +57,17 @@ import { matchesShortcut, shortcutHint, useShortcutsVersion } from "../lib/short
 import { boxAt, caretIn, slashMarks, spoken, type Box } from "../lib/slashmark";
 import { SlashCard, TextLayer, useSlashCard } from "./SlashMark";
 import { BY_OCTET } from "../lib/carryon";
-import { boxes, cancelDictation, setVoice, showBox, toggleDictation, unsent } from "../lib/dictation";
+import {
+  boxes,
+  cancelDictation,
+  clearFailedDictation,
+  finishDictationNow,
+  retryFailedDictation,
+  setVoice,
+  showBox,
+  toggleDictation,
+  unsent,
+} from "../lib/dictation";
 import { addToUnsent, deleteUnsent, setUnsent } from "../lib/unsent";
 import { awayInThread, awayKind, readsCopy } from "../lib/machines";
 import { focusesOnOpen, isNarrow, useKeyHints, useNarrow } from "../lib/narrow";
@@ -73,6 +85,7 @@ import { atTheComputer, dictationOffered, onPhone } from "../lib/phone";
 import { GETTING_COPY_READY } from "../lib/projects";
 import {
   accountsOf,
+  addSecret,
   advanceQuestion,
   attachData,
   attachPastedText,
@@ -93,6 +106,7 @@ import {
   editQueued,
   forceStopThread,
   forgetPaste,
+  forkThread,
   getState,
   interrupt,
   loadCommands,
@@ -149,6 +163,21 @@ export function addToMessage(thread: string, line: string): void {
 
 const NO_COMMANDS: readonly CommandInfo[] = [];
 const NOTHING_ATTACHED: readonly Pending[] = [];
+
+/**
+ * A credential detected on paste and held strictly in ephemeral component
+ * state until saved to Secrets, pasted as plain text, or dismissed.
+ * Never persisted to localStorage, synced drafts, or logs.
+ */
+interface PendingPastedSecret {
+  id: string;
+  placeholder: string;
+  name: string;
+  masked: string;
+  rawValue: string;
+  saving: boolean;
+  error: string | null;
+}
 /** What the copy of the text behind the box takes from the box, so that each line and letter lies where the box has it. */
 const LAYER_FOLLOWS = [
   "font-family",
@@ -211,10 +240,27 @@ function Listened({ since }: { since: number }) {
  */
 export function DictationStrip({ at }: { at: string }) {
   const dictation = useStore((state) => state.voice.dictation);
+  const failed = useStore((state) => state.voice.failedDictation);
   const keyHints = useKeyHints();
-  if (dictation.phase !== "listening" && dictation.phase !== "transcribing") return null;
   // The message box keeps the keyboard: a click on the strip must not take it away.
   const keep = (event: MouseEvent) => event.preventDefault();
+  if (dictation.phase === "idle") {
+    if (failed === null || failed.key !== at) return null;
+    return (
+      <div className="dictation dictation-retry-bar" role="status">
+        <span className="dictation-words">Dictation failed: {failed.message}</span>
+        <span className="dictation-buttons">
+          <Button size="small" onMouseDown={keep} onClick={() => void retryFailedDictation(at)}>
+            Retry
+          </Button>
+          <Button kind="quiet" size="small" onMouseDown={keep} onClick={clearFailedDictation}>
+            Dismiss
+          </Button>
+        </span>
+      </div>
+    );
+  }
+  if (dictation.phase !== "listening" && dictation.phase !== "transcribing") return null;
   const discard = (
     <Button kind="quiet" size="small" title={throwAwayLabel(keyHints)} onMouseDown={keep} onClick={cancelDictation}>
       Throw away
@@ -601,6 +647,7 @@ function QueuedRow({
     <>
       <li className={["queued", message.by_octet === true ? "queued-octet" : "", editing ? "queued-editing" : ""].filter(Boolean).join(" ")}>
         <span className="queued-tag">queued</span>
+        {message.wait_for_helpers === true && <span className="queued-tag queued-helpers">waits for sub-agents</span>}
         {/* Octet's own message, carrying on by itself: not the person's. */}
         {message.by_octet === true && <span className="octet-said">{BY_OCTET}</span>}
         {editing ? (
@@ -750,6 +797,25 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   const enterSteers = useStore((state) => state.enterSteers);
   /** The thread's engine starts new conversations (`/clear`). */
   const clears = useStore((state) => thread !== null && canIn(state, thread.meta.id, CLEAR));
+  /** The thread's engine supports Hard Queue (`wait_for_helpers`). */
+  const canHardQueue = useStore((state) => thread !== null && canIn(state, thread.meta.id, "hard_queue"));
+  /** Whether any child sub-agent of the active thread is currently busy. */
+  const hasBusyHelpers = useStore(
+    (state) =>
+      thread !== null &&
+      Object.values(state.threads).some(
+        (child) =>
+          child.meta.parent === thread.meta.id &&
+          (child.meta.status === "running" || child.meta.status === "waiting_approval"),
+      ),
+  );
+  const [waitForHelpers, setWaitForHelpers] = useState(false);
+  /** Prompt-cache expiry clock and per-thread/turn dismissal. */
+  const [cacheNow, setCacheNow] = useState(() => Date.now());
+  const [dismissedCacheFor, setDismissedCacheFor] = useState<string | null>(null);
+  /** Pasted credentials held strictly in ephemeral React state (never persisted or synced). */
+  const [pendingSecrets, setPendingSecrets] = useState<PendingPastedSecret[]>([]);
+  const bypassSecretPasteRef = useRef(0);
   /** The message put aside in this box, if one is. */
   const aside = useStore((state) => state.asides[key] ?? null);
   /** Asking whether the message put aside and the one in the box swap. */
@@ -788,6 +854,26 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   useEffect(() => {
     setStopRequested(false);
   }, [key, isThreadBusy]);
+
+  useEffect(() => {
+    setWaitForHelpers(false);
+    setPendingSecrets([]);
+  }, [key]);
+
+  const cacheDismissKey = thread !== null ? `${thread.meta.id}:${thread.meta.last_turn_completed_at ?? ""}` : null;
+  const cacheInfo = thread !== null ? isClaudeCacheExpired(thread, cacheNow) : null;
+  const cacheQualifies = cacheInfo !== null;
+  const cacheExpired = cacheInfo?.expired === true;
+
+  useEffect(() => {
+    setCacheNow(Date.now());
+  }, [thread?.meta.id, thread?.meta.last_turn_completed_at]);
+
+  useEffect(() => {
+    if (!cacheQualifies || cacheExpired) return;
+    const timer = setInterval(() => setCacheNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [cacheQualifies, cacheExpired, thread?.meta.id, thread?.meta.last_turn_completed_at]);
 
   useEffect(() => {
     const kept = unsent.get(key) ?? "";
@@ -876,6 +962,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
         compact: thread !== null && !busy,
         remember: project !== null,
         clear: thread !== null && !busy && clears,
+        fork: thread !== null,
       }),
     [listed, thread !== null, busy, project, clears],
   );
@@ -948,13 +1035,23 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     inner.style.width = `${element.clientWidth}px`;
     inner.style.transform = `translate(${-element.scrollLeft}px, ${-element.scrollTop}px)`;
   };
-  useLayoutEffect(followBox);
+  useLayoutEffect(followBox, [marked, boxText, marks]);
   useEffect(() => {
     const element = box.current;
     if (!marked || !element || typeof ResizeObserver === "undefined") return;
-    const watch = new ResizeObserver(followBox);
+    let rafId = 0;
+    const watch = new ResizeObserver(() => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        followBox();
+      });
+    });
     watch.observe(element);
-    return () => watch.disconnect();
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      watch.disconnect();
+    };
   }, [marked]);
   // What is typed or dictated takes the card away.
   useEffect(() => card.away(), [text]);
@@ -993,7 +1090,10 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     // A new thread now has its own id; what was typed under "new" is done.
     cancelDraftSync(targetKey);
     deleteUnsent(targetKey);
-    if (currentKeyRef.current === targetKey) setText("");
+    if (currentKeyRef.current === targetKey) {
+      setText("");
+      setPendingSecrets([]);
+    }
   };
   /** The message went: what was typed and what was attached are done with. */
   const sentAll = (targetKey = key) => {
@@ -1084,6 +1184,13 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
       if (done) clear(sendingKey);
       return done;
     }
+    if (own?.kind === "fork" && thread) {
+      setSending(true);
+      const done = await forkThread(thread.meta.id, null);
+      setSending(false);
+      if (done) clear(sendingKey);
+      return done;
+    }
     if (own?.kind === "remember" && project !== null) {
       if (own.text === "") {
         toast("info", "Write what Octet should remember after /remember, for example: /remember we use pnpm");
@@ -1100,9 +1207,12 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     const sent =
       how === "steer" && thread
         ? await steer(thread.meta.id, { text: message, attachments: attached })
-        : await send(message, attached);
+        : await send(message, attached, canHardQueue && waitForHelpers);
     setSending(false);
-    if (sent) sentAll(sendingKey);
+    if (sent) {
+      setWaitForHelpers(false);
+      sentAll(sendingKey);
+    }
     return sent;
   };
 
@@ -1113,8 +1223,91 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     if (sent && nextId !== null) selectThread(nextId);
   };
 
+  const compactNow = async () => {
+    if (!thread || sending || preparing || !connected) return;
+    setSending(true);
+    const ok = await compactThread(thread.meta.id);
+    setSending(false);
+    if (ok && cacheDismissKey !== null) setDismissedCacheFor(cacheDismissKey);
+  };
+
+  const compactAndSend = async () => {
+    if (!thread || !hasText || sending || preparing || !connected) return;
+    if (notThere !== null) {
+      toast("info", notThere);
+      return;
+    }
+    const sendingKey = key;
+    const message = text.trim();
+    setSending(true);
+    const ok = await compactThread(thread.meta.id);
+    if (!ok) {
+      setSending(false);
+      return;
+    }
+    if (cacheDismissKey !== null) setDismissedCacheFor(cacheDismissKey);
+    const sent = await send(message, attached, canHardQueue && waitForHelpers);
+    setSending(false);
+    if (sent) {
+      setWaitForHelpers(false);
+      sentAll(sendingKey);
+    }
+  };
+
+  const renamePendingSecret = (id: string, nextRawName: string) => {
+    const normalized = normalizeSecretName(nextRawName);
+    const nextPlaceholder = `$secret(${normalized})`;
+    const current = pendingSecrets.find((item) => item.id === id);
+    if (!current) return;
+    if (current.placeholder !== nextPlaceholder && text.includes(current.placeholder)) {
+      change(text.replace(current.placeholder, nextPlaceholder));
+    }
+    setPendingSecrets((prev) =>
+      prev.map((item) =>
+        item.id === id ? { ...item, name: nextRawName, placeholder: nextPlaceholder, error: null } : item,
+      ),
+    );
+  };
+
+  const savePendingSecret = async (id: string) => {
+    const item = pendingSecrets.find((entry) => entry.id === id);
+    if (!item || item.saving) return;
+    const finalName = normalizeSecretName(item.name);
+    const finalPlaceholder = `$secret(${finalName})`;
+    setPendingSecrets((prev) =>
+      prev.map((entry) => (entry.id === id ? { ...entry, saving: true, error: null } : entry)),
+    );
+    const err = await addSecret({ name: finalName, rule: "ask", value: item.rawValue });
+    if (err !== null) {
+      setPendingSecrets((prev) =>
+        prev.map((entry) => (entry.id === id ? { ...entry, saving: false, error: err } : entry)),
+      );
+      return;
+    }
+    if (item.placeholder !== finalPlaceholder && text.includes(item.placeholder)) {
+      change(text.replace(item.placeholder, finalPlaceholder));
+    }
+    setPendingSecrets((prev) => prev.filter((entry) => entry.id !== id));
+  };
+
+  const pasteSecretPlain = (id: string) => {
+    const item = pendingSecrets.find((entry) => entry.id === id);
+    if (!item) return;
+    if (text.includes(item.placeholder)) {
+      change(text.replace(item.placeholder, item.rawValue));
+    }
+    setPendingSecrets((prev) => prev.filter((entry) => entry.id !== id));
+    box.current?.focus();
+  };
+
+  const dismissPendingSecret = (id: string) => {
+    setPendingSecrets((prev) => prev.filter((entry) => entry.id !== id));
+  };
+
   /** A picture (or file) on the clipboard is attached instead of pasted as text. */
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const bypassSecret = Date.now() <= bypassSecretPasteRef.current;
+    bypassSecretPasteRef.current = 0;
     const files = [...event.clipboardData.files];
     // An answer is text only: a file waits until the question is answered or dismissed (T3 Code says so too).
     if (answering && files.length > 0) {
@@ -1125,9 +1318,40 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     if (files.length === 0) {
       // Very large text goes with the message as a file, where files can be attached; anything smaller is pasted.
       const pastedText = event.clipboardData.getData("text/plain");
-      if (reading || answering || !takesFiles || !pastesAsFile(pastedText)) return;
-      event.preventDefault();
-      void attachPastedText(key, pastedText, bytesOf(pastedText));
+      if (reading || answering) return;
+      if (takesFiles && pastesAsFile(pastedText)) {
+        event.preventDefault();
+        void attachPastedText(key, pastedText, bytesOf(pastedText));
+        return;
+      }
+      if (!bypassSecret && pastedText !== "") {
+        const detected = detectPastedSecrets(pastedText);
+        if (detected.length > 0) {
+          event.preventDefault();
+          const sanitized = replaceSecretsWithPlaceholders(pastedText, detected);
+          const element = box.current;
+          const selStart = element?.selectionStart ?? text.length;
+          const selEnd = element?.selectionEnd ?? text.length;
+          const nextText = text.slice(0, selStart) + sanitized + text.slice(selEnd);
+          const nextCaret = selStart + sanitized.length;
+          caretAfter.current = nextCaret;
+          setCaret(nextCaret);
+          change(nextText);
+          const stamp = Date.now();
+          setPendingSecrets((prev) => [
+            ...prev,
+            ...detected.map((match, idx) => ({
+              id: `${stamp}-${idx}-${match.suggestedName}`,
+              placeholder: `$secret(${match.suggestedName})`,
+              name: match.suggestedName,
+              masked: match.masked,
+              rawValue: match.rawValue,
+              saving: false,
+              error: null,
+            })),
+          ]);
+        }
+      }
       return;
     }
     event.preventDefault();
@@ -1138,6 +1362,10 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   const ime = useImeGuard();
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.isComposing(event)) return;
+    // Ctrl+Shift+V / Cmd+Shift+V explicitly bypasses inline secret detection on the following paste.
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
+      bypassSecretPasteRef.current = Date.now() + 1500;
+    }
     // A key takes the card of a marked name away; Escape does only that while it shows.
     if (card.shown !== null && event.key === "Escape") {
       event.preventDefault();
@@ -1184,6 +1412,11 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
       }
     }
     if (event.key !== "Enter" || event.shiftKey) return;
+    // Pressing Enter while dictation is recording stops recording and transcribes immediately.
+    if (dictating === "listening" && finishDictationNow()) {
+      event.preventDefault();
+      return;
+    }
     event.preventDefault();
     // While a question is open Enter does what the send button says: the next question, or the answers sent.
     if (answering && thread !== null) {
@@ -1224,9 +1457,13 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   /** A note above the text, in the card (T3 Code's context strip): only while it applies. */
   /** The message put aside and the large paste act on the message: not shown while the box holds an answer. */
   const messageNotes = !reading && !answering;
+  const showCacheChip =
+    messageNotes && !noAccount && connected && thread !== null && cacheExpired && dismissedCacheFor !== cacheDismissKey;
   const notes =
     !noAccount &&
     ((lostRefusal !== null && thread !== null && !reading) ||
+      showCacheChip ||
+      (pendingSecrets.length > 0 && messageNotes) ||
       (aside !== null && messageNotes) ||
       (pasted !== null && messageNotes) ||
       preparing ||
@@ -1260,6 +1497,86 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                 <span>{lostRefusal.text}</span>
                 <IconButton icon="x" size={12} label="Dismiss" onClick={() => dismissQueueRefusal(thread.meta.id)} />
               </p>
+            )}
+            {showCacheChip && cacheInfo !== null && (
+              <p className="composer-note composer-cache-chip" role="status">
+                <Icon name="layers" size={13} />
+                <span>Prompt cache expired ({formatTokenCount(cacheInfo.contextUsed)} tokens) ·</span>
+                <Button
+                  kind="quiet"
+                  size="small"
+                  disabled={sending || preparing}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => void compactNow()}
+                >
+                  Compact now
+                </Button>
+                {hasText && notThere === null && (
+                  <Button
+                    kind="quiet"
+                    size="small"
+                    disabled={sending || preparing}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void compactAndSend()}
+                  >
+                    Compact &amp; send
+                  </Button>
+                )}
+                <IconButton
+                  icon="x"
+                  size={12}
+                  label="Dismiss"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => setDismissedCacheFor(cacheDismissKey)}
+                />
+              </p>
+            )}
+            {pendingSecrets.length > 0 && messageNotes && (
+              <div className="composer-secret-card" role="region" aria-label="Detected pasted secrets">
+                {pendingSecrets.map((item) => (
+                  <div key={item.id} className="composer-secret-row">
+                    <Icon name="key-round" size={13} />
+                    <code className="composer-secret-masked">{item.masked}</code>
+                    <input
+                      type="text"
+                      className="text-input composer-secret-name"
+                      value={item.name}
+                      disabled={item.saving}
+                      aria-label="Secret name"
+                      spellCheck={false}
+                      onChange={(event) => renamePendingSecret(item.id, event.target.value)}
+                    />
+                    <Button
+                      kind="primary"
+                      size="small"
+                      disabled={item.saving}
+                      onClick={() => void savePendingSecret(item.id)}
+                    >
+                      {item.saving ? "Saving…" : "Save to Secrets"}
+                    </Button>
+                    <Button
+                      kind="quiet"
+                      size="small"
+                      disabled={item.saving}
+                      onClick={() => pasteSecretPlain(item.id)}
+                    >
+                      Paste as plain text
+                    </Button>
+                    <IconButton
+                      icon="x"
+                      size={12}
+                      label="Dismiss"
+                      disabled={item.saving}
+                      onClick={() => dismissPendingSecret(item.id)}
+                    />
+                    {item.error !== null && (
+                      <span className="composer-secret-error" role="alert">
+                        {item.error}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
             )}
             {aside !== null && messageNotes && (
               <button
@@ -1482,6 +1799,29 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                     <rect x="2" y="2" width="8" height="8" rx="1.5" />
                   </svg>
                 </button>
+              )}
+              {thread !== null && canHardQueue && !answering && (sendButton?.does === "queue" || hasBusyHelpers) && (
+                <label
+                  className="composer-hard-queue"
+                  title="Hold this queued message until both the main thread and all active child sub-agents finish"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    fontSize: "12px",
+                    color: "var(--muted)",
+                    cursor: "pointer",
+                    userSelect: "none",
+                    marginRight: "4px",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={waitForHelpers}
+                    onChange={(event) => setWaitForHelpers(event.target.checked)}
+                  />
+                  <span>Wait for sub-agents</span>
+                </label>
               )}
               {sendButton !== null && !answering && (
                 <button

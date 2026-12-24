@@ -24,6 +24,11 @@ export const PROVIDER_UPDATES_TITLE = "Look for new versions of the AI programs"
 export const PROVIDER_UPDATES_ABOUT =
   "Octet looks for new versions of the AI programs you use. It asks each maker's own page now and then, and never updates a program unless you press its Update button. On this computer only.";
 
+export const AUTO_UPDATE_PROVIDERS_TITLE = "Update AI programs automatically after 24 hours";
+
+export const AUTO_UPDATE_PROVIDERS_ABOUT =
+  "Automatically update Claude Code and Codex once a new release has been out for 24 hours and no threads are using it.";
+
 /** Where the versions whose notice was shown are kept (`provider@version`). */
 export const NOTICED_KEY = "octet.providerUpdatesNoticed";
 
@@ -33,6 +38,11 @@ export const UPDATE_LINES_KEPT = 200;
 /** Whether the switch is on: an engine from before it, or a setting it never wrote, counts as on. */
 export function providerUpdatesOn(settings: Pick<Settings, "provider_updates"> | null): boolean {
   return settings?.provider_updates !== false;
+}
+
+/** Whether automatic provider updates after a 24-hour soak are enabled (strictly opt-in). */
+export function autoUpdateProvidersOn(settings: Pick<Settings, "auto_update_providers"> | null): boolean {
+  return settings?.auto_update_providers === true;
 }
 
 /**

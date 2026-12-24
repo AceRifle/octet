@@ -17,6 +17,7 @@ import { noSpeechModelOn, onPhone } from "./phone";
 import type { Microphone, Recording } from "./recorder";
 import {
   changeSettings,
+  chooseVoiceLanguages,
   getState,
   NEW_THREAD,
   openSettings,
@@ -106,6 +107,50 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 /** The message box a dictation was asked for in, while "Set up dictation" is in the way. */
 let waiting: string | null = null;
 
+/** How long a failed recording's audio buffer stays retryable in memory (2 minutes). */
+export const FAILED_AUDIO_TTL_MS = 2 * 60 * 1000;
+
+export interface FailedTranscription {
+  key: string;
+  model: Writer;
+  audio: string;
+  language: string | null;
+  words: string[];
+  expiresAt: number;
+}
+
+/** Last failed recording kept briefly in memory for one-click Retry. */
+let lastFailed: FailedTranscription | null = null;
+let failedClearTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Pure helper: whether a failed transcription record is still within its TTL and matches `key`. */
+export function isRetryableFailure(
+  failed: Pick<FailedTranscription, "key" | "expiresAt"> | null,
+  key: string,
+  now = Date.now(),
+): boolean {
+  return failed !== null && failed.key === key && now < failed.expiresAt;
+}
+
+/** Clear any cached failed recording from memory and UI state. */
+export function clearFailedDictation(): void {
+  clearTimeout(failedClearTimer);
+  failedClearTimer = undefined;
+  lastFailed = null;
+  if (getState().voice.failedDictation !== null) {
+    setVoiceState({ failedDictation: null });
+  }
+}
+
+function rememberFailed(entry: FailedTranscription, message: string): void {
+  clearTimeout(failedClearTimer);
+  lastFailed = entry;
+  setVoiceState({ failedDictation: { key: entry.key, message } });
+  failedClearTimer = setTimeout(() => {
+    if (lastFailed === entry) clearFailedDictation();
+  }, Math.max(0, entry.expiresAt - Date.now()));
+}
+
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -129,6 +174,55 @@ export function toggleDictation(key: string): void {
   const phase = getState().voice.dictation.phase;
   if (phase === "idle") void begin(key);
   else if (phase === "listening") void finish();
+}
+
+/** Stop recording and transcribe immediately (used when pressing Enter while recording). */
+export function finishDictationNow(): boolean {
+  if (getState().voice.dictation.phase !== "listening") return false;
+  void finish();
+  return true;
+}
+
+/** Retry transcribing the last failed recording kept in memory. */
+export async function retryFailedDictation(key: string): Promise<void> {
+  if (getState().voice.dictation.phase !== "idle") return;
+  const cached = lastFailed;
+  if (!isRetryableFailure(cached, key) || cached === null) {
+    clearFailedDictation();
+    return;
+  }
+  const ticket = ++tickets;
+  clearFailedDictation();
+  step({ type: "start", ticket, key: cached.key });
+  step({ type: "heard", ticket, at: Date.now() });
+  step({ type: "stop", ticket });
+  try {
+    const api = await backend();
+    const text =
+      cached.model.kind === "computer"
+        ? await api.voiceTranscribe(cached.model.model, cached.language, cached.words, cached.audio)
+        : await api.voiceTranscribeCloud(
+            cached.model.provider,
+            cached.model.account,
+            cached.model.model,
+            cached.language,
+            cached.words,
+            cached.audio,
+          );
+    if (!current(ticket)) return;
+    step({ type: "answer", ticket });
+    const words = text.trim();
+    if (words === "" && cached.key !== TRY_KEY) toast("info", "Octet heard no words.");
+    else writeDown(cached.key, words);
+  } catch (err) {
+    if (!current(ticket)) return;
+    step({ type: "answer", ticket });
+    const msg = messageOf(err);
+    if (msg !== "Stopped.") {
+      rememberFailed({ ...cached, expiresAt: Date.now() + FAILED_AUDIO_TTL_MS }, msg);
+      toast("error", msg);
+    }
+  }
 }
 
 /**
@@ -188,6 +282,7 @@ async function begin(key: string): Promise<void> {
   // Nothing to write it down with yet, or something else was started while the list was fetched.
   if (model === null || getState().voice.dictation.phase !== "idle") return;
 
+  clearFailedDictation();
   const ticket = ++tickets;
   if (key === TRY_KEY) setVoiceState({ tried: null });
   step({ type: "start", ticket, key });
@@ -228,22 +323,49 @@ async function finish(): Promise<void> {
   step({ type: "stop", ticket });
 
   let text: string;
+  let capturedAudio: string | null = null;
+  let capturedLanguage: string | null = null;
+  let capturedWords: string[] = [];
   try {
     const samples = await taken.stop();
     if (!current(ticket)) return;
     const api = await backend();
     const said = voice();
-    const language = dictationLanguage(said.language ?? null, getState().voice.spoken);
-    const audio = toBase64(samples);
+    capturedLanguage = dictationLanguage(said.language ?? null, getState().voice.spoken);
+    capturedWords = [...said.words];
+    capturedAudio = toBase64(samples);
     text =
       model.kind === "computer"
-        ? await api.voiceTranscribe(model.model, language, said.words, audio)
-        : await api.voiceTranscribeCloud(model.provider, model.account, model.model, language, said.words, audio);
+        ? await api.voiceTranscribe(model.model, capturedLanguage, capturedWords, capturedAudio)
+        : await api.voiceTranscribeCloud(
+            model.provider,
+            model.account,
+            model.model,
+            capturedLanguage,
+            capturedWords,
+            capturedAudio,
+          );
   } catch (err) {
     if (!current(ticket)) return;
     step({ type: "answer", ticket });
+    const msg = messageOf(err);
     // `Stopped.`: it was thrown away; there is nothing to say.
-    if (messageOf(err) !== "Stopped.") toast("error", messageOf(err));
+    if (msg !== "Stopped.") {
+      if (capturedAudio !== null && capturedAudio.length > 0) {
+        rememberFailed(
+          {
+            key,
+            model,
+            audio: capturedAudio,
+            language: capturedLanguage,
+            words: capturedWords,
+            expiresAt: Date.now() + FAILED_AUDIO_TTL_MS,
+          },
+          msg,
+        );
+      }
+      toast("error", msg);
+    }
     return;
   }
   // Thrown away meanwhile: the answer is nobody's.
@@ -312,6 +434,7 @@ export function setSpoken(spoken: string[]): void {
   const before = getState().voice.spoken;
   remember(LANGUAGES_KEY, spoken);
   setVoiceState({ spoken });
+  chooseVoiceLanguages(spoken);
   const chosen = voice().language ?? null;
   if (languageAfter(chosen, before, spoken) !== chosen) setVoice({ language: null });
 }

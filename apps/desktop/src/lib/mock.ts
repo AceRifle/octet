@@ -397,6 +397,14 @@ let settings: Settings = {
   codex_shared: true,
   provider_updates: true,
   auto_update: true,
+  finish_sound: true,
+  enter_steers: false,
+  shortcuts: {},
+  diff_layout: "inline",
+  list_arrange: "latest",
+  show_archived: false,
+  search_archived: false,
+  voice_languages: [],
 };
 
 /** The speech models of the preview: a handful from the real list, none of them downloaded, as on a new computer. */
@@ -2377,6 +2385,10 @@ const SERVER_CAPABILITIES = [
   "pr_extras",
   "alert_controls",
   "automation_extras",
+  "synced_app_settings",
+  "hard_queue",
+  "promote_worktree",
+  "pr_check_logs",
   // Its programs' versions, updated from a device that may act there (an engine with `provider_install` takes `provider_update` so).
   "provider_updates",
   PROVIDER_INSTALL,
@@ -3598,6 +3610,14 @@ export function mockBackend(): Backend {
       const ids = [...new Set(req.pull_request_rerun_failed.run_ids)];
       if (ids.length === 0) throw new Error("No failed workflow runs to re-run.");
       return { pull_request_rerun: { count: ids.length } };
+    }
+    if ("pr_check_log" in req) {
+      return {
+        pr_check_log: {
+          log: `Run #${req.pr_check_log.run_id} failed:\nError: assertion failed at src/lib.rs:42\n`,
+          truncated: false,
+        },
+      };
     }
     if ("folders" in req) {
       await pause(120);
@@ -5337,6 +5357,15 @@ export function mockBackend(): Backend {
       if (ids.length === 0) throw new Error("No failed workflow runs to re-run.");
       return { pull_request_rerun: { count: ids.length } };
     }
+    if ("pr_check_log" in req) {
+      if (!capable("pr_check_logs")) throw new Error("unknown variant `pr_check_log`");
+      return {
+        pr_check_log: {
+          log: `Run #${req.pr_check_log.run_id} failed:\nError: assertion failed at src/lib.rs:42\n`,
+          truncated: false,
+        },
+      };
+    }
     if ("catalog" in req) return { catalog };
     if ("thread_subscribe" in req) {
       const id = req.thread_subscribe.thread;
@@ -5682,6 +5711,42 @@ export function mockBackend(): Backend {
       found.meta.updated_at = new Date().toISOString();
       const copy = structuredClone(found);
       tell({ thread: copy }, { projects: projectList() });
+      return { thread: copy };
+    }
+    if ("thread_promote_worktree" in req && capable("promote_worktree")) {
+      const { thread: id } = req.thread_promote_worktree;
+      const found = anyThread(id);
+      if (found === undefined) throw new Error(NO_SUCH_THREAD);
+      if (found.meta.archived) {
+        throw new Error("This thread is archived. Unarchive it before moving it to its own copy.");
+      }
+      if (found.meta.no_project === true) {
+        throw new Error("A thread without a project folder always works in its own folder.");
+      }
+      if (found.meta.parent !== null) {
+        throw new Error("A sub-agent works where the thread that started it works.");
+      }
+      if (found.meta.side_of != null) {
+        throw new Error("A side question thread cannot be moved to its own copy.");
+      }
+      if (found.meta.workspace !== null) {
+        throw new Error("This thread already has its own copy of the project.");
+      }
+      if (found.meta.status === "running" || found.meta.status === "waiting_approval") {
+        throw new Error("Wait until the AI has finished, or stop it first.");
+      }
+      const slug = found.meta.id.slice(-8);
+      found.meta.isolation = "copy";
+      found.meta.workspace = {
+        path: `${found.meta.project_dir}/.worktrees/${slug}`,
+        root: `${found.meta.project_dir}/.worktrees/${slug}`,
+        branch: `octet/${slug}`,
+        base: "HEAD",
+        repo: found.meta.project_dir,
+      };
+      found.meta.updated_at = new Date().toISOString();
+      const copy = structuredClone(found);
+      tell({ thread: copy });
       return { thread: copy };
     }
     if ("project_relocate" in req && capable("project_relocate")) {
@@ -7045,7 +7110,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];
@@ -7424,6 +7489,11 @@ export function mockBackend(): Backend {
       if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
       throw new Error("Unexpected response.");
     },
+    promoteWorktree: async (thread) => {
+      const answer = await request({ thread_promote_worktree: { thread } });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response.");
+    },
     relocateProject: async (from, to) => {
       const answer = await request({ project_relocate: { from, to } });
       if (typeof answer === "object" && answer !== null && "project_relocated" in answer) {
@@ -7649,6 +7719,7 @@ export function mockBackend(): Backend {
           ? server.url!
           : [server.command ?? "", ...(server.args ?? [])].map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(" "),
         env_keys: Object.keys((http ? server.headers : server.env) ?? {}),
+        ...(!http && server.eager === true ? { eager: true } : {}),
       };
       ownServers = [...ownServers.filter((entry) => entry.name !== server.name), saved];
       return serversFor(null);
@@ -8384,6 +8455,7 @@ export function mockBackend(): Backend {
     setThreadExtraDirs: unknown("set_thread_extra_dirs"),
     setProjectExtraDirs: unknown("set_project_extra_dirs"),
     moveThreadProject: unknown("thread_move_project"),
+    promoteWorktree: unknown("thread_promote_worktree"),
     relocateProject: unknown("project_relocate"),
     createSideThread: unknown("thread_side_create"),
     setThreadDraft: unknown("thread_draft_set"),

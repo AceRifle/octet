@@ -23,6 +23,8 @@ export const ATTACH_NEEDS_NEWER = "Attaching files needs a newer version of Octe
 export interface Pending extends Attachment {
   /** Its size in bytes, when the page knows it (data it was handed itself). */
   size?: number;
+  /** Number of lines for a large pasted text attachment chip (`pasted-1.txt (412 lines)`). */
+  lines?: number;
   /**
    * For a message to a thread on another computer: the file is being sent
    * there, or has arrived, or was refused. (`path` is then where it is on

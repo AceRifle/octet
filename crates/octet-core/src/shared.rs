@@ -68,25 +68,51 @@ pub fn is_secret(kind: &str) -> bool {
 /// The name of the one `rules` item.
 pub const RULES_NAME: &str = "rules";
 
-/// The switches that are shared, by the name of their item. A switch is an
-/// item only while its value is not the built-in one. Every other setting
-/// stays with its machine.
-pub const SETTINGS: [&str; 15] = [
+/// The switches and preferences that are shared across Connect devices, by
+/// the name of their item. A setting is an item only while its value differs
+/// from the built-in default. Machine-specific settings (paths, local trust,
+/// autostart, background stay-on, Connect access level, local speech model)
+/// stay with their machine.
+pub const SETTINGS: [&str; 39] = [
     "failover",
+    "failover_return_to_primary",
     "notifications",
     "alert_prefs",
+    "keep_awake",
+    "keep_awake_on_ac_only",
     "sub_agents",
     "house_rules",
     "agent_models",
+    "router_tiers",
     "disabled_skills",
     "disabled_mcp_servers",
     "voice_words",
+    "voice_language",
+    "voice_languages",
     "guard",
     "wait_for_reset",
     "longest_wait",
     "written_names",
+    "claude_keeps_memory",
+    "codex_shared",
+    "provider_updates",
+    "auto_update_providers",
+    "auto_update",
+    "removed_builtins",
     "auto_compact_percent",
     "auto_compact_by_provider",
+    "finish_sound",
+    "enter_steers",
+    "shortcuts",
+    "diff_layout",
+    "list_arrange",
+    "show_archived",
+    "search_archived",
+    "fast_steer",
+    "github_owner_rules",
+    "side_question_target",
+    "favorite_models",
+    "resize_images",
 ];
 
 /// The most a skill's files may hold together, and a file of text (the

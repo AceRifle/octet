@@ -393,12 +393,14 @@ pub async fn attach_to(
 /// `headers`). The values go into the user's file and nowhere else; the
 /// answer is the list as the engine tells it, without them.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn save_mcp_server(
     bridge: Shared<'_>,
     name: String,
     command: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
+    eager: Option<bool>,
     url: Option<String>,
     headers: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<McpServerInfo>, String> {
@@ -413,7 +415,8 @@ pub async fn save_mcp_server(
             return Err("Say which program starts the tool server, or give its web address.".into())
         }
     };
-    let server = McpServer { name: name.trim().to_string(), source: McpSource::User, transport };
+    let eager = matches!(transport, McpTransport::Stdio { .. }) && eager.unwrap_or(false);
+    let server = McpServer { name: name.trim().to_string(), source: McpSource::User, transport, eager };
     let paths = bridge.paths.clone();
     tokio::task::spawn_blocking(move || mcp::save_user_server(&paths, &server))
         .await

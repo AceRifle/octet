@@ -38,7 +38,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::connect::{read_joined, Joined};
-use super::route::bounded_voice;
+use super::route::{
+    bounded_favorite_models, bounded_github_owner_rules, bounded_router_tiers, bounded_shortcuts,
+    bounded_voice, bounded_voice_languages,
+};
 use super::shared_secrets::{self, still, AccountFacts, GithubFacts, GithubStep, KeyStep, Known, Refusal};
 use super::*;
 
@@ -734,20 +737,44 @@ fn apply_files(
 fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
     Some(match name {
         "failover" => json!(settings.failover),
+        "failover_return_to_primary" => json!(settings.failover_return_to_primary),
         "notifications" => json!(settings.notifications),
         "alert_prefs" => json!(settings.alert_prefs),
+        "keep_awake" => json!(settings.keep_awake),
+        "keep_awake_on_ac_only" => json!(settings.keep_awake_on_ac_only),
         "sub_agents" => json!(settings.sub_agents),
         "house_rules" => json!(settings.house_rules),
         "agent_models" => json!(settings.agent_models),
+        "router_tiers" => json!(settings.router_tiers),
         "disabled_skills" => json!(settings.disabled_skills),
         "disabled_mcp_servers" => json!(settings.disabled_mcp_servers),
         "voice_words" => json!(settings.voice.words),
+        "voice_language" => json!(settings.voice.language),
+        "voice_languages" => json!(settings.voice_languages),
         "guard" => json!(settings.guard),
         "wait_for_reset" => json!(settings.wait_for_reset),
         "longest_wait" => json!(settings.longest_wait),
         "written_names" => json!(settings.written_names),
+        "claude_keeps_memory" => json!(settings.claude_keeps_memory),
+        "codex_shared" => json!(settings.codex_shared),
+        "provider_updates" => json!(settings.provider_updates),
+        "auto_update_providers" => json!(settings.auto_update_providers),
+        "auto_update" => json!(settings.auto_update),
+        "removed_builtins" => json!(settings.removed_builtins),
         "auto_compact_percent" => json!(settings.auto_compact_percent),
         "auto_compact_by_provider" => json!(settings.auto_compact_by_provider),
+        "finish_sound" => json!(settings.finish_sound),
+        "enter_steers" => json!(settings.enter_steers),
+        "shortcuts" => json!(settings.shortcuts),
+        "diff_layout" => json!(settings.diff_layout),
+        "list_arrange" => json!(settings.list_arrange),
+        "show_archived" => json!(settings.show_archived),
+        "search_archived" => json!(settings.search_archived),
+        "fast_steer" => json!(settings.fast_steer),
+        "github_owner_rules" => json!(settings.github_owner_rules),
+        "side_question_target" => json!(settings.side_question_target),
+        "favorite_models" => json!(settings.favorite_models),
+        "resize_images" => json!(settings.resize_images),
         _ => return None,
     })
 }
@@ -756,13 +783,16 @@ fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
 /// not the built-in one. A machine that was just set up has no such items,
 /// so its built-in values never count as choices of the person's.
 fn setting_item(settings: &Settings, name: &str) -> Option<Value> {
+    if settings.local_setting_overrides.contains(name) {
+        return None;
+    }
     let value = setting_value(settings, name)?;
     (Some(&value) != setting_value(&Settings::default(), name).as_ref()).then_some(value)
 }
 
 /// Whether two sets of settings differ in a switch that is shared.
 fn shared_switches_differ(a: &Settings, b: &Settings) -> bool {
-    SETTINGS.iter().any(|name| setting_value(a, name) != setting_value(b, name))
+    SETTINGS.iter().any(|name| setting_item(a, name) != setting_item(b, name))
 }
 
 /// Set one shared switch: to the value that arrived, or back to the
@@ -778,20 +808,45 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
     let built_in = Settings::default();
     match name {
         "failover" => settings.failover = take(name, content, built_in.failover)?,
+        "failover_return_to_primary" => {
+            settings.failover_return_to_primary = take(name, content, built_in.failover_return_to_primary)?
+        }
         "notifications" => settings.notifications = take(name, content, built_in.notifications)?,
         "alert_prefs" => settings.alert_prefs = take(name, content, built_in.alert_prefs)?,
+        "keep_awake" => settings.keep_awake = take(name, content, built_in.keep_awake)?,
+        "keep_awake_on_ac_only" => {
+            settings.keep_awake_on_ac_only = take(name, content, built_in.keep_awake_on_ac_only)?
+        }
         "sub_agents" => settings.sub_agents = take(name, content, built_in.sub_agents)?,
         "house_rules" => settings.house_rules = take(name, content, built_in.house_rules)?,
         "agent_models" => settings.agent_models = take(name, content, built_in.agent_models)?,
+        "router_tiers" => {
+            settings.router_tiers = bounded_router_tiers(take(name, content, built_in.router_tiers)?);
+        }
         "disabled_skills" => settings.disabled_skills = take(name, content, built_in.disabled_skills)?,
         "disabled_mcp_servers" => {
             settings.disabled_mcp_servers = take(name, content, built_in.disabled_mcp_servers)?
         }
         "voice_words" => settings.voice.words = take(name, content, built_in.voice.words)?,
+        "voice_language" => settings.voice.language = take(name, content, built_in.voice.language)?,
+        "voice_languages" => {
+            settings.voice_languages =
+                bounded_voice_languages(take(name, content, built_in.voice_languages)?);
+        }
         "guard" => settings.guard = take(name, content, built_in.guard)?,
         "wait_for_reset" => settings.wait_for_reset = take(name, content, built_in.wait_for_reset)?,
         "longest_wait" => settings.longest_wait = take(name, content, built_in.longest_wait)?,
         "written_names" => settings.written_names = take(name, content, built_in.written_names)?,
+        "claude_keeps_memory" => {
+            settings.claude_keeps_memory = take(name, content, built_in.claude_keeps_memory)?
+        }
+        "codex_shared" => settings.codex_shared = take(name, content, built_in.codex_shared)?,
+        "provider_updates" => settings.provider_updates = take(name, content, built_in.provider_updates)?,
+        "auto_update_providers" => {
+            settings.auto_update_providers = take(name, content, built_in.auto_update_providers)?
+        }
+        "auto_update" => settings.auto_update = take(name, content, built_in.auto_update)?,
+        "removed_builtins" => settings.removed_builtins = take(name, content, built_in.removed_builtins)?,
         "auto_compact_percent" => {
             let value: Option<u8> = take(name, content, built_in.auto_compact_percent)?;
             if let Some(p) = value {
@@ -813,6 +868,30 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
                 }
             }
             settings.auto_compact_by_provider = value;
+        }
+        "finish_sound" => settings.finish_sound = take(name, content, built_in.finish_sound)?,
+        "enter_steers" => settings.enter_steers = take(name, content, built_in.enter_steers)?,
+        "shortcuts" => {
+            settings.shortcuts = bounded_shortcuts(take(name, content, built_in.shortcuts)?);
+        }
+        "diff_layout" => settings.diff_layout = take(name, content, built_in.diff_layout)?,
+        "list_arrange" => settings.list_arrange = take(name, content, built_in.list_arrange)?,
+        "show_archived" => settings.show_archived = take(name, content, built_in.show_archived)?,
+        "search_archived" => settings.search_archived = take(name, content, built_in.search_archived)?,
+        "fast_steer" => settings.fast_steer = take(name, content, built_in.fast_steer)?,
+        "github_owner_rules" => {
+            settings.github_owner_rules =
+                bounded_github_owner_rules(take(name, content, built_in.github_owner_rules)?);
+        }
+        "side_question_target" => {
+            settings.side_question_target = take(name, content, built_in.side_question_target)?;
+        }
+        "favorite_models" => {
+            settings.favorite_models =
+                bounded_favorite_models(take(name, content, built_in.favorite_models)?);
+        }
+        "resize_images" => {
+            settings.resize_images = take(name, content, built_in.resize_images)?;
         }
         // Everything else stays with its machine, whatever arrives.
         _ => bail!("`{name}` is not a setting that is shared between your machines."),
@@ -881,6 +960,11 @@ impl Engine {
         let mut switches = Vec::new();
         let mut changed_here = Vec::new();
         for (at, item) in items {
+            // A setting marked as a local override on this computer is kept
+            // as-is and never overwritten by incoming shared updates.
+            if item.kind == SETTING && settings.local_setting_overrides.contains(&item.name) {
+                continue;
+            }
             // Still what the item says it replaces? Asked here, on the
             // loop, where nothing can change it before it is written.
             // (A switch set earlier in this same request counts as here.)
@@ -913,9 +997,13 @@ impl Engine {
         }
         // (Kept as `SetSettings` keeps it, so that "the same" means the same.)
         settings.voice = bounded_voice(settings.voice);
+        settings.shortcuts = bounded_shortcuts(settings.shortcuts);
+        settings.voice_languages = bounded_voice_languages(settings.voice_languages);
+        settings.github_owner_rules = bounded_github_owner_rules(settings.github_owner_rules);
+        settings.favorite_models = bounded_favorite_models(settings.favorite_models);
         let mut told = false;
         if settings != self.settings {
-            match self.set_settings(settings) {
+            match self.save_settings(settings, false) {
                 Ok(_) => told = true,
                 Err(err) => {
                     for (at, item) in &switches {
@@ -1149,6 +1237,24 @@ impl Engine {
         self.joined.clone()
     }
 
+    /// Shared settings kept locally on this computer: listed as unfit so
+    /// Connect's link leaves them completely alone (never pushing a deletion
+    /// to other machines and never pulling updates for them).
+    fn local_override_entries(&self) -> Vec<SharedEntry> {
+        self.settings
+            .local_setting_overrides
+            .iter()
+            .filter(|name| SETTINGS.contains(&name.as_str()))
+            .map(|name| SharedEntry {
+                kind: SETTING.to_string(),
+                name: name.clone(),
+                hash: String::new(),
+                unfit: Some("kept different on this computer".into()),
+                changed: None,
+            })
+            .collect()
+    }
+
     pub(super) fn shared_list(&mut self, reply: Reply) -> Result<Option<Response>> {
         let (state, known) = (self.state_list(), self.known());
         let (paths, shared) = (self.paths.clone(), self.shared_handles());
@@ -1167,6 +1273,7 @@ impl Engine {
                         changed: None,
                     }
                 }));
+                items.extend(engine.local_override_entries());
                 items.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
                 Ok(Response::SharedList { items })
             },
@@ -1487,6 +1594,42 @@ mod tests {
             setting_item(&settings, "auto_compact_by_provider"),
             Some(json!({ "claude": 85, "codex": null }))
         );
+        set_setting(&mut settings, "keep_awake", Some(&json!(false))).unwrap();
+        set_setting(&mut settings, "keep_awake_on_ac_only", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "claude_keeps_memory", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "codex_shared", Some(&json!(false))).unwrap();
+        set_setting(&mut settings, "provider_updates", Some(&json!(false))).unwrap();
+        set_setting(&mut settings, "auto_update_providers", Some(&json!(true))).unwrap();
+        assert!(settings.auto_update_providers);
+        assert_eq!(setting_item(&settings, "auto_update_providers"), Some(json!(true)));
+        set_setting(&mut settings, "auto_update", Some(&json!(false))).unwrap();
+        set_setting(&mut settings, "voice_language", Some(&json!("sv"))).unwrap();
+        set_setting(&mut settings, "voice_languages", Some(&json!(["en", "sv"]))).unwrap();
+        set_setting(&mut settings, "finish_sound", Some(&json!(false))).unwrap();
+        set_setting(&mut settings, "enter_steers", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "shortcuts", Some(&json!({ "new_thread": "Alt+N", "dictation": null })))
+            .unwrap();
+        set_setting(&mut settings, "diff_layout", Some(&json!("split"))).unwrap();
+        set_setting(&mut settings, "list_arrange", Some(&json!("project"))).unwrap();
+        set_setting(&mut settings, "show_archived", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "search_archived", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "fast_steer", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "router_tiers", Some(&json!({ "fast": "claude/haiku" }))).unwrap();
+        set_setting(&mut settings, "failover_return_to_primary", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "removed_builtins", Some(&json!({ "skills": ["tdd"] }))).unwrap();
+        assert_eq!(setting_item(&settings, "finish_sound"), Some(json!(false)));
+        assert_eq!(setting_item(&settings, "enter_steers"), Some(json!(true)));
+        assert_eq!(setting_item(&settings, "fast_steer"), Some(json!(true)));
+        assert_eq!(setting_item(&settings, "router_tiers"), Some(json!({ "fast": "claude/haiku" })));
+        assert_eq!(setting_item(&settings, "failover_return_to_primary"), Some(json!(true)));
+        assert_eq!(
+            setting_item(&settings, "shortcuts"),
+            Some(json!({ "dictation": null, "new_thread": "Alt+N" }))
+        );
+        assert_eq!(setting_item(&settings, "diff_layout"), Some(json!("split")));
+        assert_eq!(setting_item(&settings, "list_arrange"), Some(json!("project")));
+        assert_eq!(setting_item(&settings, "voice_languages"), Some(json!(["en", "sv"])));
+        assert!(settings.removed_builtins.skills.contains("tdd"));
         assert_eq!(setting_item(&settings, "failover"), Some(json!(true)));
         assert_eq!(setting_item(&settings, "notifications"), Some(json!(false)));
         assert_eq!(setting_item(&settings, "disabled_skills"), Some(json!(["debug", "tdd"])));
@@ -1506,7 +1649,7 @@ mod tests {
     fn only_the_shared_switches_can_be_set_and_only_in_their_own_form() {
         let mut settings = Settings {
             stay_on: true,
-            keep_awake: false,
+            start_with_computer: true,
             connect: ConnectAccess::Look,
             ..Settings::default()
         };
@@ -1515,16 +1658,13 @@ mod tests {
             "stay_on",
             "connect",
             "start_with_computer",
-            "keep_awake",
             "trusted_mcp_projects",
+            "local_mcp_servers",
             "trusted_setup",
             "project_extra_dirs",
             "projects_dir",
             "voice",
             "voice_model",
-            "voice_language",
-            "claude_keeps_memory",
-            "codex_shared",
             "",
         ] {
             for content in [Some(json!(true)), None] {
@@ -1542,12 +1682,21 @@ mod tests {
             ("disabled_skills", json!("tdd")),
             ("disabled_skills", json!([1])),
             ("voice_words", json!({ "a": "b" })),
+            ("voice_languages", json!("en")),
             ("guard", json!("off")),
             ("wait_for_reset", json!("off")),
             ("longest_wait", json!("forever")),
             ("written_names", json!("on")),
             ("auto_compact_percent", json!("80")),
             ("auto_compact_by_provider", json!(["claude"])),
+            ("finish_sound", json!("off")),
+            ("enter_steers", json!(1)),
+            ("shortcuts", json!(["Mod+N"])),
+            ("diff_layout", json!("side_by_side")),
+            ("list_arrange", json!("alphabetical")),
+            ("show_archived", json!("yes")),
+            ("search_archived", json!("yes")),
+            ("keep_awake_on_ac_only", json!("yes")),
         ] {
             let refused = set_setting(&mut settings, name, Some(&wrong)).unwrap_err().to_string();
             assert!(refused.contains("came in a form"), "{name} {wrong}: {refused}");
@@ -1687,5 +1836,125 @@ Do.
         assert!(refused(json!({ "files": { "SKILL.md": half, "more": half } })).contains("too big"));
         let whole = data(&vec![7u8; BYTES_MAX as usize]);
         assert!(unpack("x", &json!({ "files": { "SKILL.md": whole } })).is_ok(), "1 MiB is still fine");
+    }
+
+    #[tokio::test]
+    async fn local_setting_overrides_omit_from_list_and_ignore_incoming_apply() {
+        let scratch = std::env::temp_dir().join(format!("octet-shared-overrides-{}", octet_core::new_id()));
+        let paths = Paths::at(&scratch);
+        paths.ensure().unwrap();
+        let (inbox, mut rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        // Set finish_sound=false (non-default) and mark it as a local override;
+        // set enter_steers=true (non-default, NOT overridden).
+        let mut s = engine.settings.clone();
+        s.finish_sound = false;
+        s.enter_steers = true;
+        s.local_setting_overrides.insert("finish_sound".into());
+        s.local_setting_overrides.insert("not_a_real_setting".into());
+        engine.save_settings(s, true).unwrap();
+
+        // Unknown setting names were sanitized out.
+        assert!(engine.settings.local_setting_overrides.contains("finish_sound"));
+        assert!(!engine.settings.local_setting_overrides.contains("not_a_real_setting"));
+
+        // Overridden setting is omitted from state_list and state_read; non-overridden is present.
+        let listed = engine.state_list();
+        assert!(!listed.iter().any(|(k, n, _)| *k == SETTING && n == "finish_sound"));
+        assert!(listed.iter().any(|(k, n, _)| *k == SETTING && n == "enter_steers"));
+        assert!(engine.state_read(SETTING, "finish_sound").is_none());
+        assert!(engine.state_read(SETTING, "enter_steers").is_some());
+
+        // `shared_list` emits an unfit entry (empty hash) for the overridden setting
+        // so Connect's link leaves it alone instead of treating it as a deletion.
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        engine.uis.insert(1, Ui { tx: ui_tx, subscriptions: HashSet::new(), background: false });
+        assert!(engine.shared_list(Reply { conn: 1, id: 7, token: 0 }).unwrap().is_none());
+        let Some(Msg::Then(finish)) = rx.recv().await else {
+            panic!("expected off-loop Msg::Then from shared_list");
+        };
+        finish(&mut engine);
+        let mut list_items = None;
+        while let Ok(raw) = ui_rx.try_recv() {
+            if let Ok(EngineFrame::Response { id: 7, ok: Some(Response::SharedList { items }), .. }) =
+                serde_json::from_str::<EngineFrame>(&raw)
+            {
+                list_items = Some(items);
+            }
+        }
+        let list_items = list_items.expect("expected SharedList response");
+        let overridden_entry = list_items
+            .iter()
+            .find(|entry| entry.kind == SETTING && entry.name == "finish_sound")
+            .expect("overridden setting must be listed as unfit in SharedList");
+        assert_eq!(overridden_entry.hash, "");
+        assert_eq!(overridden_entry.unfit.as_deref(), Some("kept different on this computer"));
+        let synced_entry = list_items
+            .iter()
+            .find(|entry| entry.kind == SETTING && entry.name == "enter_steers")
+            .expect("non-overridden setting present in SharedList");
+        assert!(synced_entry.unfit.is_none() && !synced_entry.hash.is_empty());
+
+        // Incoming SharedApply for finish_sound is silently skipped (local value preserved),
+        // while non-overridden keep_awake and github_owner_rules apply normally,
+        // and local_setting_overrides itself is refused.
+        let items = vec![
+            (
+                0,
+                SharedItem {
+                    kind: SETTING.into(),
+                    name: "finish_sound".into(),
+                    hash: None,
+                    content: Some(json!(true)),
+                    was: None,
+                },
+            ),
+            (
+                1,
+                SharedItem {
+                    kind: SETTING.into(),
+                    name: "keep_awake".into(),
+                    hash: None,
+                    content: Some(json!(false)),
+                    was: None,
+                },
+            ),
+            (
+                2,
+                SharedItem {
+                    kind: SETTING.into(),
+                    name: "github_owner_rules".into(),
+                    hash: None,
+                    content: Some(json!({ "Acme": "gh-work" })),
+                    was: None,
+                },
+            ),
+            (
+                3,
+                SharedItem {
+                    kind: SETTING.into(),
+                    name: "local_setting_overrides".into(),
+                    hash: None,
+                    content: Some(json!(["keep_awake"])),
+                    was: None,
+                },
+            ),
+        ];
+        let (failed, told) = engine.state_apply(items);
+        assert!(told);
+        assert_eq!(failed.len(), 1, "only local_setting_overrides should be refused: {failed:?}");
+        assert_eq!(failed[0].0, 3);
+        assert_eq!(failed[0].1.name, "local_setting_overrides");
+        assert!(!engine.settings.finish_sound, "overridden setting must not be overwritten");
+        assert!(!engine.settings.keep_awake, "non-overridden setting synced normally");
+        assert_eq!(
+            engine.settings.github_owner_rules.get("acme").map(String::as_str),
+            Some("gh-work"),
+            "github_owner_rules synced and normalized to lowercase"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

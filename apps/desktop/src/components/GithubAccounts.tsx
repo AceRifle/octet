@@ -29,6 +29,7 @@ import {
   addGithubLogin,
   addGithubToken,
   askRemoveGithubAccount,
+  changeSettings,
   changesGithub,
   githubAccountsOf,
   githubLoginsSeen,
@@ -52,9 +53,11 @@ export function GithubAccounts() {
   }, [capable, capabilities]);
   const accounts = useStore((state) => githubAccountsOf(state, null));
   const change = useStore((state) => changesGithub(state, null));
+  const settings = useStore((state) => state.settings);
   const [adding, setAdding] = useState(false);
   if (!capable) return null;
   const list = accounts ?? [];
+  const rules = settings?.github_owner_rules ?? {};
   return (
     <>
       <SubHead text={ACCOUNTS.github} className="settings-group" />
@@ -83,9 +86,100 @@ export function GithubAccounts() {
             ))}
           </div>
         )}
+        {(list.length > 0 || Object.keys(rules).length > 0) && (
+          <GithubOwnerRules accounts={list} rules={rules} change={change} />
+        )}
       </div>
       {adding && <AddGithubDialog accounts={list} onClose={() => setAdding(false)} />}
     </>
+  );
+}
+
+/** Per-owner GitHub account auto-selection rules (`Settings::github_owner_rules`). */
+function GithubOwnerRules({
+  accounts,
+  rules,
+  change,
+}: {
+  accounts: readonly GithubAccount[];
+  rules: Readonly<Record<string, string>>;
+  change: boolean;
+}) {
+  const [owner, setOwner] = useState("");
+  const [accountId, setAccountId] = useState(() => accounts[0]?.id ?? "");
+  const effectiveAccountId = accounts.some((a) => a.id === accountId) ? accountId : (accounts[0]?.id ?? "");
+  const entries = Object.entries(rules).sort(([a], [b]) => a.localeCompare(b));
+
+  const onAdd = (event: FormEvent) => {
+    event.preventDefault();
+    const cleaned = owner.trim().toLowerCase();
+    if (cleaned === "" || effectiveAccountId === "") return;
+    void changeSettings({ github_owner_rules: { ...rules, [cleaned]: effectiveAccountId } });
+    setOwner("");
+  };
+
+  const onRemove = (key: string) => {
+    const next = { ...rules };
+    delete next[key];
+    void changeSettings({ github_owner_rules: next });
+  };
+
+  return (
+    <div className="github-owner-rules" style={{ marginTop: 12 }}>
+      <p className="setting-title">Automatic account by GitHub owner / org</p>
+      <p className="setting-about">
+        When a project has no GitHub account chosen explicitly, match its repository owner or organization automatically.
+      </p>
+      {entries.length > 0 && (
+        <div className="card" style={{ marginTop: 6 }}>
+          {entries.map(([key, id]) => {
+            const label = accounts.find((account) => account.id === id)?.label ?? id;
+            return (
+              <div className="account" key={key}>
+                <div className="account-main">
+                  <p className="account-name">{key}</p>
+                  <p className="account-who">{label}</p>
+                </div>
+                {change && (
+                  <div className="account-actions">
+                    <IconButton icon="trash" label={`Remove rule for ${key}`} onClick={() => onRemove(key)} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {change && accounts.length > 0 && (
+        <form onSubmit={onAdd} style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 8 }}>
+          <input
+            className="text-input"
+            type="text"
+            value={owner}
+            spellCheck={false}
+            placeholder="Owner or org (e.g. acme)"
+            aria-label="GitHub owner or organization"
+            onChange={(event) => setOwner(event.target.value)}
+            style={{ flex: 1 }}
+          />
+          <select
+            className="text-input"
+            aria-label="GitHub account for owner"
+            value={effectiveAccountId}
+            onChange={(event) => setAccountId(event.target.value)}
+          >
+            {accounts.map((account) => (
+              <option key={account.id} value={account.id}>
+                {account.label}
+              </option>
+            ))}
+          </select>
+          <Button size="small" type="submit" disabled={owner.trim() === "" || effectiveAccountId === ""}>
+            Add
+          </Button>
+        </form>
+      )}
+    </div>
   );
 }
 

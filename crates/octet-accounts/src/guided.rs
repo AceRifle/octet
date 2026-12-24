@@ -88,19 +88,32 @@ pub enum Input {
 /// own sign-in page.
 pub const GOOGLE_SIGN_IN: &str = "https://accounts.google.com/";
 
+/// Whether `addr` is a safe email address argument to pass to `--email`:
+/// non-empty, contains `@`, no whitespace, and does not start with `-`.
+fn valid_email(addr: &str) -> bool {
+    !addr.is_empty() && addr.contains('@') && !addr.starts_with('-') && !addr.chars().any(char::is_whitespace)
+}
+
 /// The arguments of the vendor's sign-in command. `None` for a program
 /// whose sign-in cannot be followed this way.
-fn arguments(spec: &ProviderSpec, device: bool) -> Option<Vec<&'static str>> {
+fn arguments(spec: &ProviderSpec, device: bool, email: Option<&str>) -> Option<Vec<String>> {
     if !spec.guided_sign_in {
         return None;
     }
     match spec.id {
-        "claude" => Some(vec!["auth", "login", "--claudeai"]),
-        "codex" if device => Some(vec!["login", "--device-auth"]),
-        "codex" => Some(vec!["login"]),
+        "claude" => {
+            let mut args = vec!["auth".into(), "login".into(), "--claudeai".into()];
+            if let Some(addr) = email.filter(|addr| valid_email(addr)) {
+                args.push("--email".into());
+                args.push(addr.to_string());
+            }
+            Some(args)
+        }
+        "codex" if device => Some(vec!["login".into(), "--device-auth".into()]),
+        "codex" => Some(vec!["login".into()]),
         // Its ACP mode's own sign-in: the program a thread starts, with the
         // same arguments, plus `--login` (`agy acp --help`, 1.5.17).
-        "antigravity" => Some(spec.acp_args.iter().copied().chain(["--login"]).collect()),
+        "antigravity" => Some(spec.acp_args.iter().copied().chain(["--login"]).map(str::to_string).collect()),
         _ => None,
     }
 }
@@ -119,6 +132,9 @@ pub struct Folders<'a> {
     /// Where a program that wants a folder of its own for temporary files
     /// gets one (`ProviderSpec::own_temp`), as a thread's start does.
     pub temp_root: &'a Path,
+    /// Optional known email address for re-authenticating an existing Claude
+    /// account (`--email <addr>`). `None` for normal sign-ins.
+    pub email: Option<&'a str>,
 }
 
 /// Run the vendor's sign-in, from start to finish, for the account whose
@@ -259,7 +275,7 @@ async fn with_a_code(
     mut input: mpsc::UnboundedReceiver<Input>,
     mut tell: impl FnMut(Update),
 ) -> Result<(), String> {
-    let Some(arguments) = arguments(spec, device) else {
+    let Some(arguments) = arguments(spec, device, folders.email) else {
         return Err(format!("Octet cannot sign in to {} without a terminal yet.", spec.name));
     };
     let program = find_program(spec).map_err(|err| format!("{err:#}"))?;
@@ -278,7 +294,9 @@ async fn with_a_code(
     let mut command = program.command();
     command.args(arguments).env("NO_COLOR", "1");
     if spec.id == "claude" {
-        command.env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT);
+        if let Some(entrypoint) = octet_backend::claude::claude_entrypoint() {
+            command.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+        }
     }
     if let Some(profile) = profile {
         command.env(spec.profile_env, profile);
@@ -342,7 +360,7 @@ async fn with_a_code(
                 }
                 return match status {
                     Ok(status) if status.success() => Ok(()),
-                    Ok(_) => Err(reason(spec.name, &out, &err, &codes)),
+                    Ok(_) => Err(reason_for(spec.id, spec.name, &out, &err, &codes)),
                     Err(err) => Err(format!("Octet lost track of {}'s sign-in: {err}", spec.name)),
                 };
             }
@@ -566,6 +584,19 @@ fn without_colours(text: &str) -> String {
     out
 }
 
+const AGY_UNIFIED_SESSION: &str = "Antigravity is already using a unified Google session on this computer. Sign in or switch accounts in Antigravity directly, then try again.";
+
+/// Provider-aware sign-in failure message.
+fn reason_for(provider_id: &str, name: &str, out: &str, err: &str, codes: &[String]) -> String {
+    if provider_id == "antigravity" {
+        let combined = without_colours(&format!("{out}\n{err}")).to_ascii_lowercase();
+        if combined.contains("unified google session") {
+            return AGY_UNIFIED_SESSION.to_string();
+        }
+    }
+    reason(name, out, err, codes)
+}
+
 /// One sentence saying why the sign-in did not go through: what the
 /// program said last. Never a line with an address or the code in it.
 fn reason(name: &str, out: &str, err: &str, codes: &[String]) -> String {
@@ -740,8 +771,39 @@ mod tests {
     #[test]
     fn antigravity_signs_in_with_its_acp_programs_own_command() {
         let spec = octet_backend::provider::provider("antigravity").unwrap();
-        assert_eq!(arguments(spec, false), Some(vec!["acp", "--login"]));
-        assert_eq!(arguments(spec, true), Some(vec!["acp", "--login"]));
+        assert_eq!(arguments(spec, false, None), Some(vec!["acp".into(), "--login".into()]));
+        assert_eq!(arguments(spec, true, Some("me@example.com")), Some(vec!["acp".into(), "--login".into()]));
+    }
+
+    #[test]
+    fn claude_arguments_append_email_only_when_valid() {
+        let claude = octet_backend::provider::provider("claude").unwrap();
+        let codex = octet_backend::provider::provider("codex").unwrap();
+
+        assert_eq!(
+            arguments(claude, false, None),
+            Some(vec!["auth".into(), "login".into(), "--claudeai".into()])
+        );
+        assert_eq!(
+            arguments(claude, false, Some("me@example.com")),
+            Some(vec![
+                "auth".into(),
+                "login".into(),
+                "--claudeai".into(),
+                "--email".into(),
+                "me@example.com".into(),
+            ])
+        );
+        // Invalid emails are ignored rather than passed as flags.
+        for bad in ["", "not-an-email", "-bad@example.com", "me@example.com (max)", "a b@example.com"] {
+            assert_eq!(
+                arguments(claude, false, Some(bad)),
+                Some(vec!["auth".into(), "login".into(), "--claudeai".into()]),
+                "bad={bad:?}"
+            );
+        }
+        // Non-Claude providers ignore email.
+        assert_eq!(arguments(codex, false, Some("me@example.com")), Some(vec!["login".into()]));
     }
 
     #[test]
@@ -811,5 +873,23 @@ mod tests {
             assert!(!out.contains('\u{FFFD}'), "chunk_size={chunk_size} out={out:?}");
             assert_eq!(out, full);
         }
+    }
+
+    #[test]
+    fn antigravity_unified_google_session_returns_plain_message() {
+        let msg = reason_for(
+            "antigravity",
+            "Antigravity",
+            "",
+            "Error: cannot login while a unified Google session is active on this machine.\n",
+            &[],
+        );
+        assert_eq!(
+            msg,
+            "Antigravity is already using a unified Google session on this computer. Sign in or switch accounts in Antigravity directly, then try again."
+        );
+        // Non-antigravity providers keep their regular failure reason.
+        let other = reason_for("claude", "Claude Code", "", "unified Google session is active\n", &[]);
+        assert!(other.starts_with("Claude Code did not finish signing in."));
     }
 }

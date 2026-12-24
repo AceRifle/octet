@@ -9,7 +9,7 @@ import { createContext, memo, useContext, useMemo, useState, type ReactNode } fr
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-import { classifyMarkdownLink, fileUrlFor, markdownUrlTransform } from "../lib/markdownlinks";
+import { citedFilePath, classifyMarkdownLink, fileUrlFor, markdownUrlTransform } from "../lib/markdownlinks";
 import { atTheComputer } from "../lib/phone";
 import { openLink, openPath } from "../lib/store";
 import { splitStreamingMarkdown } from "../lib/streamingmarkdown";
@@ -26,6 +26,7 @@ interface MarkdownLinkContextValue {
 
 const DEFAULT_LINK_CONTEXT: MarkdownLinkContextValue = { openFiles: null, baseDir: null };
 const MarkdownLinkContext = createContext<MarkdownLinkContextValue>(DEFAULT_LINK_CONTEXT);
+const InsidePreContext = createContext<boolean>(false);
 
 export function MarkdownLinkProvider({
   openFiles,
@@ -85,8 +86,39 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
+function MarkdownCode({ className, children }: { className?: string; children?: ReactNode }) {
+  const insidePre = useContext(InsidePreContext);
+  const { openFiles, baseDir } = useContext(MarkdownLinkContext);
+  if (!insidePre && openFiles === true) {
+    const raw = textOf(children);
+    const cited = citedFilePath(raw);
+    if (cited !== null) {
+      const target = classifyMarkdownLink(cited, baseDir);
+      if (target.kind === "file") {
+        return (
+          <code className={className ? `${className} cited-path-code` : "cited-path-code"}>
+            <a
+              href={fileUrlFor(target.path)}
+              className="cited-path-link"
+              title={`Open ${target.path}`}
+              onClick={(event) => {
+                event.preventDefault();
+                void openPath(target.path);
+              }}
+            >
+              {children}
+            </a>
+          </code>
+        );
+      }
+    }
+  }
+  return <code className={className}>{children}</code>;
+}
+
 const COMPONENTS = {
   a: MarkdownLink,
+  code: MarkdownCode,
   img: ({ alt }: { alt?: string }) => <span className="markdown-image">[picture{alt ? `: ${alt}` : ""}]</span>,
   pre: ({ children }: { children?: ReactNode }) => <CodeBlock>{children}</CodeBlock>,
   table: ({ children }: { children?: ReactNode }) => (
@@ -118,7 +150,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
       <button type="button" className="code-copy" onClick={copy} title="Copy" aria-label="Copy code">
         <Icon name={copied ? "check" : "copy"} size={14} />
       </button>
-      <pre>{children}</pre>
+      <InsidePreContext.Provider value={true}>
+        <pre>{children}</pre>
+      </InsidePreContext.Provider>
     </div>
   );
 }

@@ -35,8 +35,12 @@ async fn a_request_sent_again_under_its_name_is_not_done_again() {
     let mut h = Harness::start_with("repeat", &SETTINGS).await;
     h.account("claude", "main").await;
     let thread = h.thread().await;
-    let send =
-        |text: &str| Request::Send { thread: thread.clone(), text: text.into(), attachments: Vec::new() };
+    let send = |text: &str| Request::Send {
+        thread: thread.clone(),
+        text: text.into(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    };
 
     // The same message twice under one name, as a phone does that is not
     // sure its first try arrived: one message, one answer.
@@ -610,8 +614,12 @@ async fn client_request_as_deduplicates_send_across_reconnect() {
     h.account("claude", "mine").await;
     let thread = h.thread().await;
 
-    let req =
-        Request::Send { thread: thread.clone(), text: "only send once".into(), attachments: Vec::new() };
+    let req = Request::Send {
+        thread: thread.clone(),
+        text: "only send once".into(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    };
     let request_id = "send-dedup-test-id-1";
 
     // First send succeeds and runs one turn.

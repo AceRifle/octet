@@ -200,6 +200,7 @@ mod tests {
             attachments: Vec::new(),
             by_octet: false,
             queued_at: None,
+            wait_for_helpers: false,
         }
     }
 

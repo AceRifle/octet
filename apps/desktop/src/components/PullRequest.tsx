@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { failedRunIds, failingChecks, formatPrCommentsForChat } from "../lib/prformat";
 import { prLabel, prNumber, prShown, prTitle, prTone } from "../lib/pullrequests";
-import { loadPullRequestDetails, openLink, rerunFailedChecks, toast } from "../lib/store";
+import { canPrCheckLogs, loadPrCheckLog, loadPullRequestDetails, openLink, rerunFailedChecks, toast, useStore } from "../lib/store";
 import type { PrCheck, PrComment, PullRequestDetails, PullRequestInfo, PullRequestState } from "../lib/types";
 import { addToUnsent } from "../lib/unsent";
 import { Icon, IconButton, Spinner, type IconName } from "./ui";
@@ -89,12 +89,17 @@ export function PullRequestExtras({
   mayAct: boolean;
   canInsert: boolean;
 }) {
+  const canLogs = useStore((state) => canPrCheckLogs(state, threadId));
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rerunning, setRerunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [details, setDetails] = useState<PullRequestDetails | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [openLogs, setOpenLogs] = useState<Record<string, boolean>>({});
+  const [logLoading, setLogLoading] = useState<Record<string, boolean>>({});
+  const [logData, setLogData] = useState<Record<string, { log: string; truncated: boolean }>>({});
+  const [logError, setLogError] = useState<Record<string, string>>({});
   const reqIdRef = useRef(0);
 
   // Reset when thread or PR number changes and invalidate any in-flight load.
@@ -106,6 +111,10 @@ export function PullRequestExtras({
     setDetails(null);
     setError(null);
     setSelected({});
+    setOpenLogs({});
+    setLogLoading({});
+    setLogData({});
+    setLogError({});
   }, [threadId, pr.number]);
 
   const refresh = useCallback(async () => {
@@ -177,6 +186,44 @@ export function PullRequestExtras({
       "info",
       list.length === 1 ? "Inserted review comment into message." : `Inserted ${list.length} review comments into message.`,
     );
+  };
+
+  const toggleCheckLog = async (checkKey: string, runIdStr: string) => {
+    const nextOpen = !openLogs[checkKey];
+    setOpenLogs((prev) => ({ ...prev, [checkKey]: nextOpen }));
+    if (!nextOpen || logData[checkKey] !== undefined || logLoading[checkKey]) return;
+    const runId = Number(runIdStr);
+    if (!Number.isSafeInteger(runId) || runId <= 0) return;
+    const reqId = reqIdRef.current;
+    setLogLoading((prev) => ({ ...prev, [checkKey]: true }));
+    setLogError((prev) => {
+      const copy = { ...prev };
+      delete copy[checkKey];
+      return copy;
+    });
+    try {
+      const result = await loadPrCheckLog(threadId, runId);
+      if (reqId !== reqIdRef.current) return;
+      setLogData((prev) => ({ ...prev, [checkKey]: result }));
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setLogError((prev) => ({
+        ...prev,
+        [checkKey]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      if (reqId === reqIdRef.current) {
+        setLogLoading((prev) => ({ ...prev, [checkKey]: false }));
+      }
+    }
+  };
+
+  const sendLogToChat = (check: PrCheck, log: string) => {
+    const heading = check.workflow ? `${check.workflow} / ${check.name}` : check.name;
+    const snippet = `Failing CI check: ${heading}\n\`\`\`\n${log.trimEnd()}\n\`\`\``;
+    addToUnsent(threadId, snippet);
+    focusComposer();
+    toast("info", "Added failing check log to message.");
   };
 
   const panelId = `pr-extras-${threadId}`;
@@ -251,20 +298,70 @@ export function PullRequestExtras({
                   <ul className="pr-checks-list" aria-label="Pull request checks">
                     {activeChecks.map((check) => {
                       const tone = checkTone(check);
+                      const checkKey = `${check.workflow ?? ""}-${check.name}`;
+                      const hasLog = canLogs && tone === "fail" && Boolean(check.run_id && /^\d+$/.test(check.run_id));
+                      const isLogOpen = openLogs[checkKey] === true;
+                      const isLogLoading = logLoading[checkKey] === true;
+                      const loadedLog = logData[checkKey];
+                      const loadedErr = logError[checkKey];
                       return (
-                        <li key={`${check.workflow ?? ""}-${check.name}`} className="pr-check-item">
-                          <span className={`pr-check-badge pr-check-${tone}`}>{check.bucket || check.state}</span>
-                          <span className="pr-check-name" title={check.workflow ? `${check.workflow}: ${check.name}` : check.name}>
-                            {check.name}
-                          </span>
-                          {check.link && (
-                            <button
-                              type="button"
-                              className="button button-quiet pr-check-link"
-                              onClick={() => void openLink(check.link!)}
-                            >
-                              Open
-                            </button>
+                        <li key={checkKey} className="pr-check-item pr-check-item-col">
+                          <div className="pr-check-row">
+                            <span className={`pr-check-badge pr-check-${tone}`}>{check.bucket || check.state}</span>
+                            <span className="pr-check-name" title={check.workflow ? `${check.workflow}: ${check.name}` : check.name}>
+                              {check.name}
+                            </span>
+                            {hasLog && (
+                              <button
+                                type="button"
+                                className="button button-quiet pr-check-link"
+                                aria-expanded={isLogOpen}
+                                onClick={() => void toggleCheckLog(checkKey, check.run_id!)}
+                              >
+                                {isLogOpen ? "Hide log" : "View log"}
+                              </button>
+                            )}
+                            {check.link && (
+                              <button
+                                type="button"
+                                className="button button-quiet pr-check-link"
+                                onClick={() => void openLink(check.link!)}
+                              >
+                                Open
+                              </button>
+                            )}
+                          </div>
+                          {isLogOpen && (
+                            <div className="pr-check-log-box">
+                              {isLogLoading && (
+                                <div className="pr-extras-loading">
+                                  <Spinner size={12} />
+                                  <span>Loading failed check log…</span>
+                                </div>
+                              )}
+                              {loadedErr && <p className="pr-extras-error">{loadedErr}</p>}
+                              {loadedLog && (
+                                <>
+                                  <div className="pr-check-log-bar">
+                                    <span className="pr-check-log-meta">
+                                      {loadedLog.truncated ? "Last 200 lines / 32 KiB" : "Failed check log"}
+                                    </span>
+                                    {canInsert && loadedLog.log.trim() !== "" && (
+                                      <button
+                                        type="button"
+                                        className="button button-quiet pr-check-link"
+                                        onClick={() => sendLogToChat(check, loadedLog.log)}
+                                      >
+                                        Send log to chat
+                                      </button>
+                                    )}
+                                  </div>
+                                  <pre className="pr-check-log-pre">
+                                    {loadedLog.log.trim() === "" ? "(No failed log output returned.)" : loadedLog.log}
+                                  </pre>
+                                </>
+                              )}
+                            </div>
                           )}
                         </li>
                       );

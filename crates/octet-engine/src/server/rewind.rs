@@ -334,6 +334,8 @@ impl Engine {
                     side_of: None,
                     side_history_seq: None,
                     muted: false,
+                    failed_over_from: None,
+                    last_turn_completed_at: None,
                 };
                 engine.threads.insert(
                     fork.clone(),
@@ -463,6 +465,8 @@ impl Engine {
                     side_of: Some(source.id),
                     side_history_seq: Some(copied_last_seq),
                     muted: false,
+                    failed_over_from: None,
+                    last_turn_completed_at: None,
                 };
                 engine.threads.insert(
                     side.clone(),

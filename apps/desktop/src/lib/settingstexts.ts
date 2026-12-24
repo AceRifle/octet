@@ -15,7 +15,13 @@ import { GUARD_ABOUT, GUARD_TITLE } from "./guard";
 import { KEEPS_ABOUT, KEEPS_MEMORY, KEEPS_TITLE } from "./keepsmemory";
 import { LIBRARY_EDIT } from "./libraryedit";
 import { STAY_CONNECTED, STAY_CONNECTED_ABOUT } from "./phone";
-import { PROVIDER_UPDATES, PROVIDER_UPDATES_ABOUT, PROVIDER_UPDATES_TITLE } from "./providerupdates";
+import {
+  AUTO_UPDATE_PROVIDERS_ABOUT,
+  AUTO_UPDATE_PROVIDERS_TITLE,
+  PROVIDER_UPDATES,
+  PROVIDER_UPDATES_ABOUT,
+  PROVIDER_UPDATES_TITLE,
+} from "./providerupdates";
 import {
   AUTO_UPDATE_ABOUT,
   AUTO_UPDATE_TITLE,
@@ -93,11 +99,23 @@ export const GENERAL = table("general", {
     about:
       "When the account in use runs out of usage, a thread continues on your next account of the same provider instead of stopping.",
   },
+  failoverReturn: {
+    title: "Return to primary model after limit reset",
+    about:
+      "When a Model Profile thread failed over to a backup row, return to its primary row once the primary account's limit has reset.",
+    words: "failover primary return profile reset limit",
+  },
   wait: { title: WAIT_TITLE, about: WAIT_ABOUT, needs: CARRY_ON },
   longest: { title: LONGEST_TITLE, about: LONGEST_ABOUT, needs: CARRY_ON },
   notifications: {
     title: "Notifications",
     about: "Tell me when a thread finishes, needs an answer, or has run out of usage.",
+  },
+  alertPreset: {
+    title: "Notification preset",
+    about: "Choose a quick preset or customize individual alerts below.",
+    needs: ALERT_CONTROLS,
+    words: "notifications alerts preset all needs you off",
   },
   alertQuietAtDesktop: {
     title: "Pause phone alerts while active at this computer",
@@ -143,6 +161,15 @@ export const GENERAL = table("general", {
     },
     words: "sleep",
   },
+  awakeOnAcOnly: {
+    title: "Only while plugged into power",
+    about: "Let the computer sleep normally when running on battery.",
+    phone: {
+      title: "Only while this computer is plugged into power",
+      about: "Let this computer sleep normally when running on battery.",
+    },
+    words: "sleep battery ac power laptop",
+  },
   subAgents: {
     title: "Sub-agents",
     about: "Let a thread start helpers on other models.",
@@ -158,6 +185,13 @@ export const GENERAL = table("general", {
   keepsMemory: { title: KEEPS_TITLE, about: KEEPS_ABOUT, needs: KEEPS_MEMORY },
   codexShared: { title: CODEX_SHARED_TITLE, about: CODEX_SHARED_ABOUT, needs: CODEX_SHARED },
   programUpdates: { title: PROVIDER_UPDATES_TITLE, about: PROVIDER_UPDATES_ABOUT, needs: PROVIDER_UPDATES, only: "computer" },
+  autoProgramUpdates: {
+    title: AUTO_UPDATE_PROVIDERS_TITLE,
+    about: AUTO_UPDATE_PROVIDERS_ABOUT,
+    needs: PROVIDER_UPDATES,
+    only: "computer",
+    words: "automatic provider cli update 24 hours soak claude codex",
+  },
   guard: { title: GUARD_TITLE, about: GUARD_ABOUT, needs: "guard" },
   stayOn: {
     title: "Keep Octet running in the background",
@@ -165,8 +199,26 @@ export const GENERAL = table("general", {
       "Octet's background part normally leaves after half an hour with nothing to do and comes back when it is needed. Switched on, it stays, so this computer can take work at any time.",
     needs: "stay_on",
   },
-  onThisDevice: { title: "On this device", about: "", heading: true },
   enterSteers: { title: ENTER_STEERS_TITLE, about: ENTER_STEERS_ABOUT },
+  fastSteer: {
+    title: "Fast steer interrupts running tools",
+    about:
+      "When steering a running Claude Code turn, interrupt active tools right away instead of waiting for the current step to finish.",
+    words: "steer interrupt redirect fast claude tools",
+  },
+  sideQuestionModel: {
+    title: "Default model for side questions",
+    about:
+      "The model and effort used when you open a new side question. Leave on “Follow thread” to use the parent thread's model.",
+    needs: "side_question",
+    words: "side question model effort default target",
+  },
+  resizeImages: {
+    title: "Resize large pasted images",
+    about:
+      "Scale pasted or dropped images larger than 2048 px on the longest edge before attaching them to a message.",
+    words: "image resize scale compress paste drop attachment 2048",
+  },
   thisPhone: { title: "This phone", about: "", heading: true, only: "phone" },
   stayConnected: { title: STAY_CONNECTED, about: STAY_CONNECTED_ABOUT, only: "phone" },
 });
@@ -174,7 +226,7 @@ export const GENERAL = table("general", {
 export const SHORTCUTS = table("shortcuts", {
   keyboard: {
     title: "Keyboard shortcuts",
-    about: "Change or unassign keyboard shortcuts on this device.",
+    about: "Change or unassign keyboard shortcuts.",
     words:
       "shortcuts keybinds keys hotkeys Ctrl+Tab recent threads send and go next thread jump back to my last message new thread command palette search sidebar settings terminal browser dictation put message aside",
   },
@@ -218,7 +270,7 @@ export const ACCOUNTS = table("accounts", {
     about: "",
     heading: true,
     needs: "github_accounts",
-    words: "github account accounts token gh login push pull repository repositories git",
+    words: "github account accounts token gh login push pull repository repositories git owner org rules automatic",
   },
 });
 
@@ -263,6 +315,11 @@ export const AGENTS = table("agents", {
     about: "Write a helper of your own: what it does, its instructions and its model.",
     needs: LIBRARY_EDIT,
     words: "add create write sub-agent",
+  },
+  routerTiers: {
+    title: "Model router tiers",
+    about: "Named model tiers (for example fast or reasoning) that sub-agents can request as tier/<name>.",
+    words: "router tiers sub-agent model alias delegate",
   },
 });
 

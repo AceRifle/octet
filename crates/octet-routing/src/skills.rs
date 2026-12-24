@@ -62,8 +62,10 @@ pub(crate) const BUILTIN_SKILLS: [(&str, &str); 10] = [
     ("verify", include_str!("../../../builtin/skills/verify/SKILL.md")),
 ];
 
-pub(crate) const BUILTIN_COMMANDS: [(&str, &str); 1] =
-    [("init", include_str!("../../../builtin/commands/init.md"))];
+pub(crate) const BUILTIN_COMMANDS: [(&str, &str); 2] = [
+    ("init", include_str!("../../../builtin/commands/init.md")),
+    ("swarm", include_str!("../../../builtin/commands/swarm.md")),
+];
 
 /// The working rules every AI is given unless the user wrote their own.
 pub const HOUSE_RULES: &str = include_str!("../../../builtin/house-rules.md");
@@ -162,15 +164,50 @@ fn read_skills(dir: &Path, source: Source) -> Vec<Skill> {
     found
 }
 
-/// Every skill a thread in `project_dir` can use: the built-ins, then the
-/// user's own (`user_dir`, normally `~/.octet/skills`), then the project's
+/// Where Claude Code's org-synced skills live: `<claude_dir>/skills/synced`,
+/// where `<claude_dir>` is `OCTET_CLAUDE_SKILLS_DIR` when set, else
+/// `<home>/.claude`. Never written to by Octet.
+fn claude_synced_skills_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("OCTET_CLAUDE_SKILLS_DIR") {
+        let path = PathBuf::from(override_dir);
+        return (!path.as_os_str().is_empty()).then(|| path.join("skills").join("synced"));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        octet_core::paths::user_home().map(|home| home.join(".claude").join("skills").join("synced"))
+    }
+}
+
+/// Every skill a thread in `project_dir` can use: the built-ins, then org-synced
+/// Claude skills (`~/.claude/skills/synced`, read-only), then the user's own
+/// (`user_dir`, normally `~/.octet/skills`), then the project's
 /// (`.agents/skills`, `.claude/skills`, `.octet/skills`). A skill replaces
 /// an earlier one with the same name. Octet's own that the person removed
 /// (`removed`, by name) are left out.
 pub fn load(project_dir: Option<&Path>, user_dir: &Path, removed: &BTreeSet<String>) -> Vec<Skill> {
+    let synced_dir = claude_synced_skills_dir();
+    load_with_synced(project_dir, user_dir, synced_dir.as_deref(), removed)
+}
+
+/// Same as [`load`], with an explicit read-only Claude synced skills folder
+/// (`<claude_dir>/skills/synced`) for deterministic testing.
+pub fn load_with_synced(
+    project_dir: Option<&Path>,
+    user_dir: &Path,
+    claude_synced_dir: Option<&Path>,
+    removed: &BTreeSet<String>,
+) -> Vec<Skill> {
     let mut skills: Vec<Skill> =
         builtin_skills().into_iter().filter(|skill| !is_removed(removed, &skill.name)).collect();
-    let mut layers = vec![read_skills(user_dir, Source::User)];
+    let mut layers = Vec::new();
+    if let Some(synced) = claude_synced_dir {
+        layers.push(read_skills(synced, Source::User));
+    }
+    layers.push(read_skills(user_dir, Source::User));
     if let Some(project) = project_dir {
         for folder in [".agents", ".claude", ".octet"] {
             layers.push(read_skills(&project.join(folder).join("skills"), Source::Project));
@@ -518,14 +555,16 @@ mod tests {
             assert!(!skill.body.starts_with("---"), "{} still has its header", skill.name);
         }
         let commands = builtin_commands();
-        assert_eq!(commands.len(), 1);
+        assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].name, "init");
         assert_eq!(commands[0].description, "Study this project and write its AGENTS.md");
         let words = commands[0].body.split_whitespace().count();
         assert!((150..=250).contains(&words), "init is {words} words long");
+        assert_eq!(commands[1].name, "swarm");
+        assert!(commands[1].description.contains("sub-agent"));
         assert!(HOUSE_RULES.contains("House rules"));
         assert!(is_builtin_skill("Create_Skill") && !is_builtin_skill("poem"));
-        assert!(is_builtin_command("init") && !is_builtin_command("debug"));
+        assert!(is_builtin_command("init") && is_builtin_command("swarm") && !is_builtin_command("debug"));
     }
 
     #[test]
@@ -642,7 +681,7 @@ mod tests {
         let none = BTreeSet::new();
         let commands = load_commands(Some(&project), &octet, Some(&home), &none);
         let names: Vec<&str> = commands.iter().map(|command| command.name.as_str()).collect();
-        assert_eq!(names, ["init", "explain", "fix"]);
+        assert_eq!(names, ["init", "swarm", "explain", "fix"]);
         let fix = find_command(&commands, "FIX").unwrap();
         assert_eq!((fix.source, fix.body.as_str()), (Source::Project, "Claude fix."));
         let init = find_command(&commands, "init").unwrap();
@@ -839,5 +878,66 @@ mod tests {
 
         let rules_only = Standing { house_rules: Some("Rules."), ..Default::default() }.text().unwrap();
         assert_eq!(rules_only, "Rules.");
+    }
+
+    #[test]
+    fn synced_claude_skills_are_discovered_read_only_and_overridden_by_user_and_project() {
+        let dir = scratch("synced-skills");
+        let synced = dir.join("claude").join("skills").join("synced");
+        let user = dir.join("user");
+        let project = dir.join("project");
+
+        write(synced.join("org-only/SKILL.md"), "---\ndescription: Org synced\n---\nOrg body.");
+        write(synced.join("shared/SKILL.md"), "---\ndescription: Synced shared\n---\nSynced body.");
+        write(synced.join("proj-override/SKILL.md"), "Synced proj body.");
+        write(user.join("shared/SKILL.md"), "---\ndescription: User shared\n---\nUser body.");
+        write(project.join(".octet/skills/proj-override/SKILL.md"), "Project body.");
+
+        let none = BTreeSet::new();
+        let skills = load_with_synced(Some(&project), &user, Some(&synced), &none);
+
+        // Org-only synced skill is discovered at Source::User.
+        let org = find(&skills, "org-only").expect("org-only synced skill");
+        assert_eq!(
+            (org.source, org.description.as_str(), org.body.as_str()),
+            (Source::User, "Org synced", "Org body.")
+        );
+        assert_eq!(org.path.as_deref(), Some(synced.join("org-only/SKILL.md").as_path()));
+
+        // User's own ~/.octet/skills overrides same-named synced skill.
+        let shared = find(&skills, "shared").expect("shared skill");
+        assert_eq!(
+            (shared.source, shared.description.as_str(), shared.body.as_str()),
+            (Source::User, "User shared", "User body.")
+        );
+        assert_eq!(shared.path.as_deref(), Some(user.join("shared/SKILL.md").as_path()));
+
+        // Project skill overrides synced skill too.
+        let proj = find(&skills, "proj-override").expect("proj-override skill");
+        assert_eq!((proj.source, proj.body.as_str()), (Source::Project, "Project body."));
+
+        // Missing synced directory does not error and is never created.
+        let missing = dir.join("nonexistent-claude").join("skills").join("synced");
+        let without = load_with_synced(None, &user, Some(&missing), &none);
+        assert!(!missing.exists(), "load must never create the synced skills directory");
+        assert!(find(&without, "org-only").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_swarm_command_is_loaded_and_removable() {
+        assert!(BUILTIN_COMMANDS.iter().any(|(name, _)| *name == "swarm"));
+        let dir = scratch("swarm-cmd");
+        let commands = load_commands(None, &dir, None, &BTreeSet::new());
+        let swarm = commands.iter().find(|c| c.name == "swarm").expect("built-in swarm command");
+        assert_eq!(swarm.source, Source::BuiltIn);
+        assert!(swarm.description.contains("sub-agent"));
+        assert!(swarm.body.contains("$ARGUMENTS"));
+
+        let removed = BTreeSet::from(["swarm".to_string()]);
+        let after = load_commands(None, &dir, None, &removed);
+        assert!(after.iter().all(|c| c.name != "swarm"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

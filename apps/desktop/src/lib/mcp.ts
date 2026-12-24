@@ -102,6 +102,8 @@ export interface ServerForm {
   url: string;
   /** Environment values (a program) or headers (a web address). */
   pairs: readonly Pair[];
+  /** Start immediately instead of waiting for the first tool call (stdio only). */
+  eager?: boolean;
 }
 
 /** What is handed to the program around the page to be written down. */
@@ -110,6 +112,7 @@ export interface ServerInput {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  eager?: boolean;
   url?: string;
   headers?: Record<string, string>;
 }
@@ -129,7 +132,7 @@ export function serverInput(form: ServerForm, taken: readonly string[] = []): { 
     if (command === undefined || command === "") return { problem: "Enter the command that starts the program." };
     const env = pairsOf(form.pairs, "environment value");
     if ("problem" in env) return env;
-    return { input: { name, command, args, env: env.values } };
+    return { input: { name, command, args, env: env.values, ...(form.eager === true ? { eager: true } : {}) } };
   }
   const url = form.url.trim();
   if (url === "") return { problem: "Enter the tool server's web address." };
@@ -163,6 +166,7 @@ export function serversOf(value: unknown): McpServerInfo[] {
         env_keys: Array.isArray(raw.env_keys) ? raw.env_keys.filter((key): key is string => typeof key === "string") : [],
         enabled: raw.enabled !== false,
         needs_trust: raw.needs_trust === true,
+        ...(raw.eager === true ? { eager: true } : {}),
       },
     ];
   });

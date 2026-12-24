@@ -26,12 +26,15 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Octet's own message (carrying on by itself), not the user's.
     pub by_octet: bool,
+    /// Hold in the queue until both the main thread and all active child
+    /// sub-agents finish (Hard Queue).
+    pub wait_for_helpers: bool,
 }
 
 impl Message {
     #[cfg(test)]
     pub fn plain(text: String) -> Self {
-        Self { text, prompt: None, attachments: Vec::new(), by_octet: false }
+        Self { text, prompt: None, attachments: Vec::new(), by_octet: false, wait_for_helpers: false }
     }
 
     /// What the AI is given.
@@ -47,6 +50,7 @@ impl From<QueuedMessage> for Message {
             prompt: queued.prompt,
             attachments: queued.attachments,
             by_octet: queued.by_octet,
+            wait_for_helpers: queued.wait_for_helpers,
         }
     }
 }
@@ -69,6 +73,12 @@ impl Queue {
         self.stored.items.is_empty()
     }
 
+    /// Whether the front queued message is a Hard Queue message waiting for
+    /// active child sub-agents to finish.
+    pub fn front_waits_for_helpers(&self) -> bool {
+        self.stored.items.front().is_some_and(|message| message.wait_for_helpers)
+    }
+
     pub fn items(&self) -> Vec<QueuedMessage> {
         self.stored.items.iter().cloned().collect()
     }
@@ -82,6 +92,7 @@ impl Queue {
             attachments: message.attachments,
             by_octet: message.by_octet,
             queued_at: Some(QueuedMessage::now()),
+            wait_for_helpers: message.wait_for_helpers,
         }
     }
 
@@ -150,6 +161,7 @@ mod tests {
             prompt: Some("Fix it properly.".into()),
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
+            wait_for_helpers: false,
         };
         queue.push(written_out.clone());
         assert_eq!(written_out.for_ai(), "Fix it properly.");
@@ -184,6 +196,7 @@ mod tests {
             prompt: Some("Fix it properly.".into()),
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
+            wait_for_helpers: false,
         });
         assert!(queue.edit(2, "use the blue one".into(), None));
         assert!(!queue.edit(9, "nothing here".into(), None), "only a message that is queued");

@@ -366,6 +366,8 @@ mod tests {
                 side_of: None,
                 side_history_seq: None,
                 muted: false,
+                failed_over_from: None,
+                last_turn_completed_at: None,
             },
             queue: Vec::new(),
             usage: None,

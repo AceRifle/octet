@@ -34,6 +34,7 @@ import {
   canExtraDirs,
   canPrExtras,
   canProjectRelocate,
+  canPromoteWorktree,
   getState,
   openAutomations,
   openChangesAt,
@@ -41,6 +42,7 @@ import {
   openLink,
   openMoveThread,
   pickExtraFolder,
+  promoteWorktree,
   removeProjectExtraDir,
   removeThreadExtraDir,
   selectThread,
@@ -132,6 +134,27 @@ export function DetailsCard({
   const context = contextRow(thread.usage);
   const card = useRef<HTMLElement>(null);
   const busy = meta.status === "running" || meta.status === "waiting_approval";
+  const [promoting, setPromoting] = useState(false);
+  const showPromoteWorktree =
+    !isReadOnlyCopy &&
+    connect?.rights !== "look" &&
+    !busy &&
+    !meta.archived &&
+    meta.no_project !== true &&
+    meta.parent === null &&
+    (meta.side_of ?? null) === null &&
+    meta.workspace === null &&
+    canPromoteWorktree(getState(), meta.id);
+
+  const onPromoteWorktree = async () => {
+    if (promoting) return;
+    setPromoting(true);
+    try {
+      await promoteWorktree(meta.id);
+    } finally {
+      setPromoting(false);
+    }
+  };
 
   // Over the conversation: a click elsewhere or Escape closes it (the Details button toggles it itself).
   useEffect(() => {
@@ -176,6 +199,9 @@ export function DetailsCard({
           busy={busy}
           diff={diff}
           problem={problem}
+          showPromoteWorktree={showPromoteWorktree}
+          promoting={promoting}
+          onPromoteWorktree={() => void onPromoteWorktree()}
           onPick={pick}
           onOpenChanges={() => {
             if (mode === "over") onClose();
@@ -513,6 +539,9 @@ function Row({
   busy,
   diff,
   problem,
+  showPromoteWorktree,
+  promoting,
+  onPromoteWorktree,
   onPick,
   onOpenChanges,
 }: {
@@ -521,6 +550,9 @@ function Row({
   busy: boolean;
   diff: DiffView | null;
   problem: string | null;
+  showPromoteWorktree: boolean;
+  promoting: boolean;
+  onPromoteWorktree: () => void;
   onPick: (action: GitAction) => void;
   onOpenChanges: () => void;
 }) {
@@ -549,7 +581,22 @@ function Row({
       );
     case "works_in":
       return (
-        <Line icon={row.words === "Its own copy" ? "copy" : "folder"} title={row.title}>
+        <Line
+          icon={row.words === "Its own copy" ? "copy" : "folder"}
+          title={row.title}
+          end={
+            showPromoteWorktree ? (
+              <button
+                type="button"
+                className="button button-quiet button-small"
+                disabled={promoting}
+                onClick={onPromoteWorktree}
+              >
+                {promoting ? "Moving…" : "Move to its own copy"}
+              </button>
+            ) : undefined
+          }
+        >
           {row.words}
         </Line>
       );

@@ -28,9 +28,12 @@ const names = (entries: MenuEntry[]) => entries.map((entry) => entry.name);
 
 describe("what the menu offers", () => {
   it("lists what the engine gave, then Octet's own commands that apply", () => {
-    const entries = menuEntries(listed, { compact: true, remember: true });
-    expect(names(entries)).toEqual(["brainstorm", "plan", "debug", "create-skill", "standup", "compact", "remember"]);
-    expect(entries.map((entry) => entry.kind)).toEqual(["skill", "skill", "skill", "skill", "command", "octet", "octet"]);
+    const entries = menuEntries(listed, { compact: true, remember: true, fork: true });
+    expect(names(entries)).toEqual(["brainstorm", "plan", "debug", "create-skill", "standup", "compact", "fork", "remember"]);
+    expect(entries.map((entry) => entry.kind)).toEqual(["skill", "skill", "skill", "skill", "command", "octet", "octet", "octet"]);
+    expect(entries.find((entry) => entry.name === "fork")?.description).toBe(
+      "Branch a new thread from this point in the conversation",
+    );
   });
 
   it("leaves out Octet's own commands when they do not apply", () => {
@@ -242,6 +245,12 @@ describe("Octet's own commands", () => {
     expect(appCommand("/compact")).toEqual({ kind: "compact" });
     expect(appCommand("  /compact  ")).toEqual({ kind: "compact" });
     expect(appCommand("/Compact now")).toEqual({ kind: "compact" });
+  });
+
+  it("knows /fork when given alone", () => {
+    expect(appCommand("/fork")).toEqual({ kind: "fork" });
+    expect(appCommand("  /FORK  ")).toEqual({ kind: "fork" });
+    expect(appCommand("/fork extra")).toBeNull();
   });
 
   it("knows /remember and what to remember", () => {

@@ -27,7 +27,7 @@ use crate::process::{find_program, provider_env, ChildJob};
 use crate::provider::PI;
 use crate::{
     collect_stderr, looks_busy, looks_like_limit, looks_like_spending, looks_offline, stderr_text, Backend,
-    BackendOut, OutTx, SessionConfig, SteerOutcome,
+    BackendOut, CompactOutcome, OutTx, SessionConfig, SteerOutcome,
 };
 
 /// The model entry that leaves the choice to Pi itself.
@@ -76,6 +76,14 @@ pub fn abort_command(id: u64) -> Value {
     json!({
         "id": id.to_string(),
         "type": "abort",
+    })
+}
+
+/// Serialize a `compact` command for Pi's `--mode rpc` stdin.
+pub fn compact_command(id: u64) -> Value {
+    json!({
+        "id": id.to_string(),
+        "type": "compact",
     })
 }
 
@@ -232,6 +240,18 @@ impl Backend for PiBackend {
         Ok(SteerOutcome::Injected)
     }
 
+    async fn compact(&mut self) -> Result<CompactOutcome> {
+        if self.stdin.is_none() {
+            return Ok(CompactOutcome::Unsupported);
+        }
+        let id = self.alloc_id();
+        let cmd = compact_command(id);
+        match self.write_command(&cmd).await {
+            Ok(()) => Ok(CompactOutcome::Started),
+            Err(_) => Ok(CompactOutcome::Unsupported),
+        }
+    }
+
     async fn interrupt(&mut self) -> Result<()> {
         self.shared.lock().unwrap().interrupted = true;
         let id = self.alloc_id();
@@ -294,7 +314,7 @@ impl Parser {
 
         let kind = msg["type"].as_str().unwrap_or_default();
         match kind {
-            "response" => self.handle_response(msg, &mut events),
+            "response" => self.handle_response(msg, interrupted, &mut events),
             "agent_start" => {
                 self.turn_active = true;
                 self.accumulated_text.clear();
@@ -317,20 +337,41 @@ impl Parser {
         events
     }
 
-    fn handle_response(&mut self, msg: &Value, events: &mut Vec<EventKind>) {
+    fn handle_response(&mut self, msg: &Value, interrupted: bool, events: &mut Vec<EventKind>) {
+        let is_turn_cmd = matches!(msg["command"].as_str(), Some("prompt" | "compact"));
         if msg["success"].as_bool() == Some(false) {
+            if interrupted && is_turn_cmd && !self.turn_active {
+                events.push(EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None });
+                return;
+            }
             let raw =
                 msg["error"].as_str().or_else(|| msg["message"].as_str()).unwrap_or("Pi request failed");
             let (kind, lasting, message) = classify_error(raw);
             events.push(EventKind::Error { message, kind, lasting });
             self.had_error = true;
-            if msg["command"].as_str() == Some("prompt") && !self.turn_active {
+            if is_turn_cmd && !self.turn_active {
                 events.push(EventKind::TurnCompleted { stop: StopReason::Failed, usage: None });
             }
             return;
         }
-        if msg["command"].as_str() == Some("abort") {
-            self.aborted = true;
+        match msg["command"].as_str() {
+            Some("abort") => self.aborted = true,
+            Some("compact") => {
+                let summary = msg["data"]["summary"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_string();
+                events.push(EventKind::Compacted { summary });
+                events.push(EventKind::Info {
+                    text: "The conversation was compacted to free up memory.".into(),
+                });
+                if !self.turn_active {
+                    events.push(EventKind::TurnCompleted { stop: StopReason::Completed, usage: None });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -751,5 +792,72 @@ mod tests {
         let mut parser = Parser::default();
         let evs = parser.parse(&json!({ "type": "future_pi_event_v9", "payload": 123 }), false);
         assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn compact_command_and_response_and_startup_interrupt() {
+        assert_eq!(compact_command(7), json!({ "id": "7", "type": "compact" }));
+
+        let mut parser = Parser::default();
+        let compacted = parser.parse(
+            &json!({
+                "type": "response",
+                "command": "compact",
+                "success": true,
+                "data": { "summary": "Earlier turns summarized." }
+            }),
+            false,
+        );
+        assert_eq!(compacted.len(), 3);
+        assert_eq!(compacted[0], EventKind::Compacted { summary: "Earlier turns summarized.".into() });
+        assert!(matches!(compacted[1], EventKind::Info { .. }));
+        assert_eq!(compacted[2], EventKind::TurnCompleted { stop: StopReason::Completed, usage: None });
+
+        let mut parser = Parser::default();
+        let compact_failed = parser.parse(
+            &json!({
+                "type": "response",
+                "command": "compact",
+                "success": false,
+                "error": "nothing to compact"
+            }),
+            false,
+        );
+        assert_eq!(compact_failed.len(), 2);
+        assert!(matches!(compact_failed[0], EventKind::Error { kind: ErrorKind::Backend, .. }));
+        assert_eq!(compact_failed[1], EventKind::TurnCompleted { stop: StopReason::Failed, usage: None });
+
+        let mut parser = Parser::default();
+        let compact_interrupted = parser.parse(
+            &json!({
+                "type": "response",
+                "command": "compact",
+                "success": false,
+                "error": "aborted"
+            }),
+            true,
+        );
+        assert_eq!(
+            compact_interrupted,
+            vec![EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None }]
+        );
+
+        // Startup interrupt: if interrupted before agent_start arrives and prompt
+        // response fails, end cleanly with StopReason::Interrupted (not Failed).
+        let mut parser = Parser::default();
+        let interrupted = parser.parse(
+            &json!({ "type": "response", "command": "prompt", "success": false, "error": "aborted" }),
+            true,
+        );
+        assert_eq!(
+            interrupted,
+            vec![EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None }]
+        );
+
+        // If agent_start and agent_end arrive while interrupted is set, StopReason::Interrupted.
+        let mut parser = Parser::default();
+        parser.parse(&json!({ "type": "agent_start" }), true);
+        let ended = parser.parse(&json!({ "type": "agent_end" }), true);
+        assert_eq!(ended, vec![EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None }]);
     }
 }

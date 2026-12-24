@@ -415,6 +415,25 @@ impl Projects {
     pub(super) fn repository_of(&self, key: &str) -> Option<GithubRepository> {
         self.record(key).and_then(|index| self.records[index].repository.clone())
     }
+
+    #[cfg(test)]
+    pub(super) fn set_github_for_test(
+        &mut self,
+        dir: &Path,
+        repository: Option<GithubRepository>,
+        github_account: Option<String>,
+    ) {
+        let project_key = self::key(dir);
+        if let Some(index) = self.record(&project_key) {
+            self.records[index].repository = repository;
+            self.records[index].github_account = github_account;
+        } else {
+            let mut rec = Record::new(dir.to_path_buf());
+            rec.repository = repository;
+            rec.github_account = github_account;
+            self.records.push(rec);
+        }
+    }
 }
 
 impl Engine {

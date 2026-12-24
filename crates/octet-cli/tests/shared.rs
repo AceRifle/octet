@@ -165,7 +165,7 @@ async fn furnished(name: &str) -> Harness {
     settings.agent_models.insert("helper".into(), "profile/coder".into());
     settings.voice.words = vec!["Octet".into(), "Codex".into()];
     // Not shared: this stays with the machine.
-    settings.keep_awake = false;
+    settings.stay_on = true;
     h.client.set_settings(settings).await.unwrap();
     h.client.set_house_rules(Some("# My rules\r\n\r\nAlways measure twice.")).await.unwrap();
 
@@ -246,7 +246,7 @@ async fn what_one_machine_has_arrives_whole_on_the_other() {
     assert_eq!(there.disabled_skills, here.disabled_skills);
     assert_eq!(there.agent_models, here.agent_models);
     assert_eq!(there.voice.words, ["Octet", "Codex"]);
-    assert!(there.keep_awake, "what is not shared stayed as it was");
+    assert!(!there.stay_on, "what is not shared stayed as it was");
     assert_eq!(b.client.house_rules().await.unwrap(), a.client.house_rules().await.unwrap());
 
     // A thread there can use them.
@@ -416,11 +416,11 @@ async fn a_change_made_here_is_announced_for_the_link() {
     assert_eq!(get(&h, &[("setting", "failover")]).await[0].content, Some(json!(true)));
 
     // One that is not: the settings are told, but there is nothing to carry.
-    settings.keep_awake = false;
+    settings.stay_on = true;
     h.client.set_settings(settings.clone()).await.unwrap();
     let kept = told(&mut h).await;
     assert_eq!(count(&kept, |notice| matches!(notice, Notification::Settings(_))), 1);
-    assert_eq!(count(&kept, carried), 0, "keep_awake stays with this machine");
+    assert_eq!(count(&kept, carried), 0, "stay_on stays with this machine");
     // Nor when the same settings are stored again.
     h.client.set_settings(settings.clone()).await.unwrap();
     assert_eq!(count(&told(&mut h).await, carried), 0);
@@ -449,9 +449,9 @@ async fn what_stays_with_a_machine_is_never_taken_from_another() {
     let h = Harness::start("shared-never").await;
     let mut settings = h.client.settings().await.unwrap();
     settings.stay_on = true;
-    settings.keep_awake = false;
+    settings.projects_dir = Some(h.paths.root().join("local-projects"));
     let own = h.client.set_settings(settings).await.unwrap();
-    assert!(own.stay_on && !own.keep_awake && !own.start_with_computer);
+    assert!(own.stay_on && !own.start_with_computer);
     assert_eq!(own.connect, ConnectAccess::Everything);
 
     let failed = apply(
@@ -460,12 +460,14 @@ async fn what_stays_with_a_machine_is_never_taken_from_another() {
             item("setting", "stay_on", json!(false)),
             item("setting", "connect", json!("look")),
             item("setting", "start_with_computer", json!(true)),
-            item("setting", "keep_awake", json!(true)),
             gone("setting", "stay_on"),
             item("setting", "trusted_mcp_projects", json!(["/somewhere"])),
+            item("setting", "local_mcp_servers", json!(["other"])),
             item("setting", "voice", json!({ "model": "tiny", "language": "sv", "words": ["x"] })),
             item("setting", "disabled_skills", json!(["tdd"])),
-            // A thing to try on one computer.
+            item("setting", "finish_sound", json!(false)),
+            item("setting", "enter_steers", json!(true)),
+            item("setting", "shortcuts", json!({ "new_thread": "Alt+N" })),
             item("setting", "claude_keeps_memory", json!(true)),
         ],
     )
@@ -477,11 +479,10 @@ async fn what_stays_with_a_machine_is_never_taken_from_another() {
             "stay_on",
             "connect",
             "start_with_computer",
-            "keep_awake",
             "stay_on",
             "trusted_mcp_projects",
-            "voice",
-            "claude_keeps_memory"
+            "local_mcp_servers",
+            "voice"
         ]
     );
     for failure in &failed {
@@ -491,12 +492,30 @@ async fn what_stays_with_a_machine_is_never_taken_from_another() {
         );
     }
     let after = h.client.settings().await.unwrap();
-    assert!(after.disabled_skills.contains("tdd"), "the one that is shared was taken");
+    assert!(after.disabled_skills.contains("tdd"), "the shared settings were taken");
+    assert!(!after.finish_sound);
+    assert!(after.enter_steers);
+    assert_eq!(after.shortcuts.get("new_thread"), Some(&Some("Alt+N".to_string())));
+    assert!(after.claude_keeps_memory);
     let mut expected = own.clone();
     expected.disabled_skills.insert("tdd".into());
+    expected.finish_sound = false;
+    expected.enter_steers = true;
+    expected.shortcuts.insert("new_thread".into(), Some("Alt+N".into()));
+    expected.claude_keeps_memory = true;
     assert_eq!(after, expected, "and nothing else was disturbed");
-    assert_eq!(names(&h).await, ["setting/disabled_skills"], "what stays here is not listed either");
-    for name in ["stay_on", "connect", "keep_awake", "start_with_computer", "claude_keeps_memory"] {
+    assert_eq!(
+        names(&h).await,
+        [
+            "setting/claude_keeps_memory",
+            "setting/disabled_skills",
+            "setting/enter_steers",
+            "setting/finish_sound",
+            "setting/shortcuts",
+        ],
+        "what stays here is not listed either"
+    );
+    for name in ["stay_on", "connect", "start_with_computer", "local_mcp_servers"] {
         assert_eq!(get(&h, &[("setting", name)]).await[0].content, None, "{name} is not handed out");
     }
 

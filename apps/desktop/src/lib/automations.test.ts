@@ -186,6 +186,10 @@ describe("the automation editor", () => {
     schedule: { ...NEW_SCHEDULE, kind: "daily", time: "09:00", days: [1, 2, 3, 4, 5] },
     reuseThread: false,
     effort: "",
+    gateCommand: "",
+    quietIfUnchanged: false,
+    singlePin: false,
+    followModel: false,
   };
 
   it("says what is missing, one thing at a time", () => {
@@ -212,6 +216,10 @@ describe("the automation editor", () => {
       reuse_thread: false,
       thread_id: null,
       effort: null,
+      gate_command: null,
+      quiet_if_unchanged: false,
+      single_pin: false,
+      follow_model: false,
     });
   });
 
@@ -239,6 +247,10 @@ describe("the automation editor", () => {
       reuse_thread: false,
       thread_id: null,
       effort: null,
+      gate_command: null,
+      quiet_if_unchanged: false,
+      single_pin: false,
+      follow_model: false,
     });
   });
 

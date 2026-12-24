@@ -25,7 +25,12 @@ fn welcome(capabilities: &[&str]) -> Welcome {
 }
 
 fn send(text: &str) -> Request {
-    Request::Send { thread: "t-1".into(), text: text.into(), attachments: Vec::new() }
+    Request::Send {
+        thread: "t-1".into(),
+        text: text.into(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    }
 }
 
 /// The machine takes the next window that comes in.

@@ -122,7 +122,7 @@ import { Questions, type Answer, type Asked, type Question } from "./confirm";
 import { opensAsking, USAGE_CHECK } from "./usagecard";
 import { OPENED_KEY, openedNow } from "./palette";
 import { pruneVisits, recordVisit } from "./recentthreads";
-import { pastedFileName } from "./paste";
+import { lineCount, pastedFileName } from "./paste";
 import { draftFolder, NO_PROJECT_CAPABILITY, NO_PROJECT_KEY, type DraftFolder } from "./noproject";
 import {
   cloneRequest,
@@ -185,7 +185,9 @@ import {
   type SecretsChoice,
 } from "./secrets";
 import { addToUnsent, applyRemoteDraft, deleteUnsent, moveUnsent } from "./unsent";
-import { finishSoundEnabled, playFinishSound } from "./sound";
+import { applySyncedShortcuts, getShortcutOverrides, setShortcutsChangeHook } from "./shortcuts";
+import { FINISH_SOUND_KEY, finishSoundEnabled, playFinishSound, setFinishSoundEnabled } from "./sound";
+import { arrangeKept, keepArrange, listArrange, type Arrange } from "./threadlist";
 import { ENTER_STEERS_KEY, QUEUE_HELD, type QueueRefusal } from "./queue";
 import { STEP_CHANGES } from "./steps";
 import type { GitAction } from "./gitactions";
@@ -376,6 +378,8 @@ export interface VoiceState {
    * when nothing was tried. Shown there and kept nowhere else.
    */
   tried: string | null;
+  /** Last failed transcription that can still be retried from memory. */
+  failedDictation: { key: string; message: string } | null;
 }
 
 export interface State {
@@ -479,6 +483,10 @@ export interface State {
   /** Threads whose first message is waiting for their own copy to be made. */
   preparing: Readonly<Record<string, true>>;
   diffLayout: DiffLayout;
+  /** Whether archived threads are shown in the sidebar (synced across Connect). */
+  showArchived: boolean;
+  /** Whether thread search includes archived threads (synced across Connect). */
+  searchArchived: boolean;
   /**
    * What can be typed as `/name`, per project folder (see `projectKey`). A
    * folder is missing until the engine has answered for it.
@@ -752,6 +760,8 @@ let state: State = {
   recentProjects: rememberedList("octet.projects"),
   preparing: {},
   diffLayout: remembered("octet.diffLayout") === "split" ? "split" : "inline",
+  showArchived: remembered("octet.showArchived") === "1",
+  searchArchived: remembered("octet.searchArchived") === "1",
   commands: {},
   focus: null,
   recentThreads: [],
@@ -780,6 +790,7 @@ let state: State = {
     spoken: languagesFrom(remembered(LANGUAGES_KEY), computerLanguages()),
     settingUp: false,
     tried: null,
+    failedDictation: null,
   },
   connect: null,
   machines: {},
@@ -1231,6 +1242,7 @@ function refresh(): Promise<void> {
       if (has(profiles, "profiles")) patch.profiles = profiles.profiles;
       if (has(settings, "settings")) patch.settings = settings.settings;
       set(patch);
+      if (has(settings, "settings")) syncWindowSettings(settings.settings, capabilities, true);
       if (has(defaults, "defaults")) adoptDefaults(defaults.defaults);
       if (state.selected !== null && !(state.selected in state.threads)) set({ selected: null });
       // Opening the app (also after an update) shows the thread it was on.
@@ -1432,6 +1444,7 @@ function takeIn(): void {
   const events = new Map<string, OctetEvent[]>();
   /** The threads that were deleted. */
   const deleted = new Set<string>();
+  let incomingSettings: Settings | null = null;
   let defaultsMayHaveChanged = false;
   /** The other computers whose accounts or models changed. */
   const defaultsOf = new Set<string>();
@@ -1570,6 +1583,7 @@ function takeIn(): void {
       patch.profiles = note.profiles;
     } else if ("settings" in note) {
       patch.settings = note.settings;
+      incomingSettings = note.settings;
     } else if ("automations" in note) {
       patch.automations = automationsOf(note.automations);
       patch.automationsProblem = null;
@@ -1663,6 +1677,7 @@ function takeIn(): void {
     projectWork,
   });
   if (deleted.size > 0) forgetThreads([...deleted]);
+  if (incomingSettings !== null) syncWindowSettings(incomingSettings, state.capabilities, false);
   for (const key of projectsStale) void loadProjects(key === "" ? null : key);
   if (versionsHeard) noticeUpdateIfDue();
   for (const key of installed) browserInstallEnded(key === "" ? null : key);
@@ -2149,7 +2164,11 @@ export async function pickProject(): Promise<void> {
  * Send a message, with the files attached to it; the first one in a new
  * thread creates the thread.
  */
-export async function send(text: string, attachments: readonly Pending[] = []): Promise<boolean> {
+export async function send(
+  text: string,
+  attachments: readonly Pending[] = [],
+  waitForHelpers = false,
+): Promise<boolean> {
   try {
     let thread = state.selected;
     /** The computer the thread is on, or the new one will be on; `null`: this one. */
@@ -2199,7 +2218,7 @@ export async function send(text: string, attachments: readonly Pending[] = []): 
       if (folder.kind === "none" && draft.noProject !== true) chooseNoProject(machine);
       await follow(thread);
     }
-    await sendWaitingForCopy(thread, text, attachments);
+    await sendWaitingForCopy(thread, text, attachments, waitForHelpers);
     deleteUnsent(thread);
     return true;
   } catch (err) {
@@ -2281,8 +2300,20 @@ function carried(attachments: readonly Pending[]): { attachments?: string[] } {
  * Before the first message of a thread that gets its own copy is taken, the
  * copy is made, which can take seconds on a big project. Say so meanwhile.
  */
-async function sendWaitingForCopy(thread: string, text: string, attachments: readonly Pending[]): Promise<void> {
-  const request: Request = { send: { thread, text, ...carried(attachments) } };
+async function sendWaitingForCopy(
+  thread: string,
+  text: string,
+  attachments: readonly Pending[],
+  waitForHelpers = false,
+): Promise<void> {
+  const request: Request = {
+    send: {
+      thread,
+      text,
+      ...carried(attachments),
+      ...(waitForHelpers ? { wait_for_helpers: true } : {}),
+    },
+  };
   const requestId = sendIdFor(thread, "send", text, attachments.map(carriedPath));
   const meta = state.threads[thread]?.meta;
   const first = (state.transcripts[thread] ?? EMPTY).items.length === 0;
@@ -2438,6 +2469,47 @@ function readAsDataUrl(file: Blob): Promise<string> {
   });
 }
 
+const MAX_IMAGE_EDGE = 2048;
+
+/**
+ * When `Settings.resize_images` is enabled, downscale raster images larger than
+ * `2048px` on the longest edge via an offscreen canvas before base64-encoding.
+ * Falls back to the original file if decoding or canvas encoding is unavailable.
+ */
+async function maybeResizeImage(file: File, name: string): Promise<{ blob: Blob; size: number }> {
+  if (state.settings?.resize_images !== true) return { blob: file, size: file.size };
+  if (attachmentKind(name) !== "image") return { blob: file, size: file.size };
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "gif" || ext === "svg") return { blob: file, size: file.size };
+  if (typeof document === "undefined" || typeof createImageBitmap !== "function") {
+    return { blob: file, size: file.size };
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const longest = Math.max(bitmap.width, bitmap.height);
+      if (longest <= MAX_IMAGE_EDGE) return { blob: file, size: file.size };
+      const scale = MAX_IMAGE_EDGE / longest;
+      const width = Math.max(1, Math.round(bitmap.width * scale));
+      const height = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { blob: file, size: file.size };
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const mime = file.type === "image/jpeg" || file.type === "image/webp" ? file.type : "image/png";
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.9));
+      if (!blob || blob.size === 0) return { blob: file, size: file.size };
+      return { blob, size: blob.size };
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    return { blob: file, size: file.size };
+  }
+}
+
 /**
  * Attach data that has no file of its own (a picture pasted from the
  * clipboard, a file dropped without its path): the program saves it first,
@@ -2460,16 +2532,17 @@ export async function attachData(key: string, files: readonly File[]): Promise<v
     }
     try {
       api ??= await backend();
-      const data = base64Of(await readAsDataUrl(file));
+      const prepared = await maybeResizeImage(file, name);
+      const data = base64Of(await readAsDataUrl(prepared.blob));
       if (data === null) throw new Error(`${name} could not be read.`);
       if (target !== null) {
-        void attachDataTo(key, target, name, data, file.size);
+        void attachDataTo(key, target, name, data, prepared.size);
         continue;
       }
       const path = await api.saveAttachment(name, data);
       // It is on screen at once, without asking the program for it again.
       if (attachmentKind(path) === "image") keepImage(path, `data:${imageMime(path)};base64,${data}`);
-      attach(key, [{ ...pendingOf(path, file.size), name }]);
+      attach(key, [{ ...pendingOf(path, prepared.size), name }]);
     } catch (err) {
       toast("error", isUnknownCommand(err) ? ATTACH_NEEDS_NEWER : messageOf(err));
       if (isUnknownCommand(err)) return;
@@ -2730,10 +2803,42 @@ export function dismissQueueRefusal(thread: string): void {
   set({ queueRefusals: others });
 }
 
-/** "Enter steers" on or off, on this device. */
+/** "Enter steers" on or off (synced across Connect devices). */
 export function chooseEnterSteers(on: boolean): void {
   remember(ENTER_STEERS_KEY, on ? "1" : "");
   set({ enterSteers: on });
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ enter_steers: on });
+}
+
+/** Finish chime on or off (synced across Connect devices). */
+export function chooseFinishSound(on: boolean): void {
+  setFinishSoundEnabled(on);
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ finish_sound: on });
+}
+
+/** Sidebar thread list ordering (synced across Connect devices). */
+export function chooseListArrange(arrange: Arrange): void {
+  keepArrange(arrange);
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ list_arrange: arrange });
+}
+
+/** Whether archived threads are shown in the sidebar (synced across Connect devices). */
+export function chooseShowArchived(on: boolean): void {
+  remember("octet.showArchived", on ? "1" : "");
+  set({ showArchived: on });
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ show_archived: on });
+}
+
+/** Whether thread search includes archived threads (synced across Connect devices). */
+export function chooseSearchArchived(on: boolean): void {
+  remember("octet.searchArchived", on ? "1" : "");
+  set({ searchArchived: on });
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ search_archived: on });
+}
+
+/** Sync spoken dictation languages to engine settings when supported. */
+export function chooseVoiceLanguages(spoken: readonly string[]): void {
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ voice_languages: [...spoken] });
 }
 
 // ───────────────────────── a message put aside ─────────────────────────
@@ -2787,8 +2892,14 @@ let pastes = 0;
  */
 export async function attachPastedText(key: string, text: string, bytes: number): Promise<boolean> {
   const name = pastedFileName(++pastes);
+  const lines = lineCount(text);
   await attachData(key, [new File([text], name, { type: "text/plain" })]);
-  if (!(state.attached[key] ?? []).some((entry) => entry.name === name)) return false;
+  const list = state.attached[key] ?? [];
+  if (!list.some((entry) => entry.name === name)) return false;
+  setAttached(
+    key,
+    list.map((entry) => (entry.name === name ? { ...entry, lines } : entry)),
+  );
   set({ pasted: { ...state.pasted, [key]: { name, text, bytes } } });
   return true;
 }
@@ -3206,6 +3317,24 @@ export function canProjectRelocate(from: State, threadOrMachine?: string | null)
   return can(from, PROJECT_RELOCATE, threadOrMachine);
 }
 
+/**
+ * Whether the engine owning `threadOrMachine` supports moving an idle
+ * folder-mode thread into its own git worktree copy (`promote_worktree`).
+ */
+export function canPromoteWorktree(from: State, threadOrMachine?: string | null): boolean {
+  if (threadOrMachine === undefined || threadOrMachine === null) {
+    return can(from, "promote_worktree", null);
+  }
+  if (threadOrMachine in from.threads || threadOrMachine in from.home) {
+    return can(from, "promote_worktree", from.home[threadOrMachine] ?? null);
+  }
+  const archived = archivedEntryOf(from, threadOrMachine);
+  if (archived !== null) {
+    return can(from, "promote_worktree", archived.machine);
+  }
+  return can(from, "promote_worktree", threadOrMachine);
+}
+
 /** Open the "Move to project…" modal for a thread. */
 export function openMoveThread(thread: string): void {
   set({ movingThread: thread });
@@ -3242,6 +3371,24 @@ export async function askToRelocateProject(from: string, machine?: string | null
   if (!answer.yes) return false;
   const moved = await relocateProject(from, picked, targetMachine);
   return moved !== null;
+}
+
+/** Move an idle folder-mode thread into its own git worktree copy. */
+export async function promoteWorktree(thread: string): Promise<ThreadSnapshot | null> {
+  const machine = state.home[thread] ?? null;
+  try {
+    const answer = await ask({ thread_promote_worktree: { thread } }, machine);
+    if (typeof answer === "object" && answer !== null && "thread" in answer) {
+      const updated = answer.thread;
+      set({ threads: { ...state.threads, [thread]: updated } });
+      toast("info", "Moved thread to its own copy.");
+      return updated;
+    }
+    return null;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
 }
 
 /** Move an idle thread (without a git worktree copy) to another project folder. */
@@ -4066,9 +4213,79 @@ export function suggests(from: State, thread: string): boolean {
 export function chooseDiffLayout(layout: DiffLayout): void {
   remember("octet.diffLayout", layout);
   set({ diffLayout: layout });
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ diff_layout: layout });
 }
 
 // ───────────────────────── settings ─────────────────────────
+
+const SYNCED_APP_SETTINGS = "synced_app_settings";
+const SETTINGS_MIGRATED_KEY = "octet.settingsMigrated.v1";
+
+setShortcutsChangeHook((next) => {
+  if (can(state, SYNCED_APP_SETTINGS)) changeSettings({ shortcuts: { ...next } });
+});
+
+function syncWindowSettings(settings: Settings, capabilities: readonly string[] | null, mayMigrate: boolean): void {
+  if (capabilities === null || !capabilities.includes(SYNCED_APP_SETTINGS)) return;
+  let effective = settings;
+  if (mayMigrate && remembered(SETTINGS_MIGRATED_KEY) !== "1" && !onPhone() && state.connect?.rights !== "look") {
+    const migrate: Partial<Settings> = {};
+    if (settings.finish_sound !== false && remembered(FINISH_SOUND_KEY) === "off") migrate.finish_sound = false;
+    if (settings.enter_steers !== true && remembered(ENTER_STEERS_KEY) === "1") migrate.enter_steers = true;
+    const localShortcuts = getShortcutOverrides();
+    if (Object.keys(settings.shortcuts ?? {}).length === 0 && Object.keys(localShortcuts).length > 0) {
+      migrate.shortcuts = { ...localShortcuts };
+    }
+    if ((settings.diff_layout ?? "inline") === "inline" && remembered("octet.diffLayout") === "split") {
+      migrate.diff_layout = "split";
+    }
+    if ((settings.list_arrange ?? "latest") === "latest" && arrangeKept() === "project") {
+      migrate.list_arrange = "project";
+    }
+    if (settings.show_archived !== true && remembered("octet.showArchived") === "1") migrate.show_archived = true;
+    if (settings.search_archived !== true && remembered("octet.searchArchived") === "1") migrate.search_archived = true;
+    if ((settings.voice_languages?.length ?? 0) === 0 && remembered(LANGUAGES_KEY) !== null) {
+      const localLangs = languagesFrom(remembered(LANGUAGES_KEY), []);
+      if (localLangs.length > 0) migrate.voice_languages = localLangs;
+    }
+    remember(SETTINGS_MIGRATED_KEY, "1");
+    if (Object.keys(migrate).length > 0) {
+      effective = { ...settings, ...migrate };
+      changeSettings(migrate);
+    }
+  }
+  const finishSound = effective.finish_sound !== false;
+  if (finishSoundEnabled() !== finishSound) setFinishSoundEnabled(finishSound);
+  const arrange: Arrange = effective.list_arrange === "project" ? "project" : "latest";
+  if (listArrange.get() !== arrange) keepArrange(arrange);
+  applySyncedShortcuts(effective.shortcuts);
+
+  const patch: Partial<State> = {};
+  const enterSteers = effective.enter_steers === true;
+  remember(ENTER_STEERS_KEY, enterSteers ? "1" : "");
+  if (state.enterSteers !== enterSteers) patch.enterSteers = enterSteers;
+
+  const diffLayout: DiffLayout = effective.diff_layout === "split" ? "split" : "inline";
+  remember("octet.diffLayout", diffLayout);
+  if (state.diffLayout !== diffLayout) patch.diffLayout = diffLayout;
+
+  const showArchived = effective.show_archived === true;
+  remember("octet.showArchived", showArchived ? "1" : "");
+  if (state.showArchived !== showArchived) patch.showArchived = showArchived;
+
+  const searchArchived = effective.search_archived === true;
+  remember("octet.searchArchived", searchArchived ? "1" : "");
+  if (state.searchArchived !== searchArchived) patch.searchArchived = searchArchived;
+
+  if (Array.isArray(effective.voice_languages) && effective.voice_languages.length > 0) {
+    const langs = effective.voice_languages;
+    remember(LANGUAGES_KEY, langs);
+    if (langs.length !== state.voice.spoken.length || langs.some((code, i) => code !== state.voice.spoken[i])) {
+      patch.voice = { ...state.voice, spoken: langs };
+    }
+  }
+  if (Object.keys(patch).length > 0) set(patch);
+}
 
 export function changeSettings(patch: Partial<Settings>): void {
   if (state.settings === null) return;
@@ -4395,6 +4612,27 @@ export async function rerunFailedChecks(thread: string, runIds: readonly string[
     throw new Error("The engine returned an unexpected answer when re-running checks.");
   }
   return response.pull_request_rerun.count ?? 0;
+}
+
+/** Whether the engine for `thread` supports fetching bounded failing PR check logs (`pr_check_logs`). */
+export function canPrCheckLogs(from: State, thread: string): boolean {
+  return can(from, "pr_check_logs", from.home[thread] ?? null);
+}
+
+/** Fetch bounded failing CI check log output for GitHub Actions workflow `runId`. */
+export async function loadPrCheckLog(
+  thread: string,
+  runId: number,
+): Promise<{ log: string; truncated: boolean }> {
+  const machine = state.home[thread] ?? null;
+  const response = await ask({ pr_check_log: { thread, run_id: runId } }, machine);
+  if (!has(response, "pr_check_log")) {
+    throw new Error("The engine returned an unexpected answer for the check log.");
+  }
+  return {
+    log: response.pr_check_log.log ?? "",
+    truncated: response.pr_check_log.truncated === true,
+  };
 }
 
 type SignInEnd = { id: string; account?: Account | null; error?: string | null; note?: string | null };
@@ -7994,6 +8232,31 @@ export async function refreshCatalog(machine: string | null = machineOnScreen(st
     }
   } catch (err) {
     toast("error", messageOf(err));
+  }
+}
+
+/**
+ * Quietly ask a computer's engine to check whether its cached model list is
+ * stale or its CLI binary updated, refreshing in the background if needed.
+ */
+export async function checkCatalog(machine: string | null = machineOnScreen(state)): Promise<void> {
+  if (machine !== null) {
+    const known = state.machines[machine];
+    if (known === undefined || readsCopy(known)) return;
+  }
+  try {
+    const response = await ask({ catalog: { refresh: false } }, machine);
+    if (!has(response, "catalog")) return;
+    if (machine === null) {
+      set({ catalog: response.catalog });
+    } else {
+      const known = state.machines[machine];
+      if (known !== undefined) {
+        set({ machines: { ...state.machines, [machine]: { ...known, catalog: response.catalog } } });
+      }
+    }
+  } catch {
+    // Opening the model picker must stay quiet if the engine is unreachable.
   }
 }
 

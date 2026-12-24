@@ -109,7 +109,10 @@ struct Tool {
 
 pub(crate) use crate::antigravity::antigravity_trouble;
 #[cfg(test)]
-use crate::antigravity::{AGY_ACCOUNT_PAUSED, AGY_OUT_OF_CAPACITY, AGY_SUBSCRIPTION_REQUIRED};
+use crate::antigravity::{
+    AGY_ACCOUNT_PAUSED, AGY_EXECUTOR_ERROR, AGY_INLINE_MEDIA_EXCEEDED, AGY_NOT_FOUND, AGY_OUT_OF_CAPACITY,
+    AGY_SUBSCRIPTION_REQUIRED, AGY_VERIFICATION_REQUIRED,
+};
 
 /// Whether the whole short answer `text` is one of Antigravity's own trouble
 /// messages sent as an assistant chunk rather than a normal answer.
@@ -125,7 +128,7 @@ fn is_trouble_message(text: &str) -> Option<(ErrorKind, bool, &'static str)> {
         return Some(trouble);
     }
     let lower = stripped.to_lowercase();
-    const ERROR_OPENINGS: [&str; 17] = [
+    const ERROR_OPENINGS: [&str; 24] = [
         "error ",
         "error:",
         "model_capacity_exhausted",
@@ -133,6 +136,13 @@ fn is_trouble_message(text: &str) -> Option<(ErrorKind, bool, &'static str)> {
         "resource_exhausted",
         "unavailable",
         "permission_denied",
+        "not_found",
+        "verification required",
+        "agent executor error:",
+        "request inline media budget",
+        "inline media budget",
+        "http 401",
+        "status: 401",
         "account suspended",
         "account has been suspended",
         "account is suspended",
@@ -500,11 +510,17 @@ impl Translator {
     fn take_usage(&mut self, usage: &Value) {
         if usage.is_object() {
             self.has_usage = true;
-            self.usage.input_tokens =
-                usage["inputTokens"].as_u64().unwrap_or(0) + usage["cachedReadTokens"].as_u64().unwrap_or(0);
+            self.usage.input_tokens = usage["inputTokens"].as_u64().unwrap_or(0)
+                + usage["cachedReadTokens"].as_u64().unwrap_or(0)
+                + usage["cachedWriteTokens"].as_u64().unwrap_or(0);
             // `thoughtTokens` is a part of `outputTokens`, not more
             // (Antigravity 1.5.17: total = input + output).
             self.usage.output_tokens = usage["outputTokens"].as_u64().unwrap_or(0);
+            if self.usage.context_used.is_none() {
+                if let Some(total) = usage["totalTokens"].as_u64() {
+                    self.usage.context_used = Some(total);
+                }
+            }
         }
     }
 }
@@ -580,6 +596,11 @@ pub(crate) fn is_auth(error: &RpcError) -> bool {
             "not signed in",
             "not logged in",
             "no browser is available here",
+            "verification required",
+            "status: 401",
+            "(code 401)",
+            "http 401",
+            "error 401",
         ]
         .iter()
         .any(|needle| said.contains(needle))
@@ -1095,5 +1116,78 @@ mod tests {
         ));
         assert!(events.iter().any(|e| matches!(e, EventKind::AssistantMessage { text } if text == normal)));
         assert!(matches!(events.last(), Some(EventKind::TurnCompleted { stop: StopReason::Completed, .. })));
+    }
+
+    #[test]
+    fn antigravity_silent_plain_text_errors_and_inline_media_budget_are_caught() {
+        for (said, expected_kind, expected_msg) in [
+            ("⚠ NOT_FOUND (code 404): model not found", ErrorKind::Backend, AGY_NOT_FOUND),
+            (
+                "⚠ Verification Required: please verify your account",
+                ErrorKind::Auth,
+                AGY_VERIFICATION_REQUIRED,
+            ),
+            ("⚠ agent executor error: stream closed", ErrorKind::Backend, AGY_EXECUTOR_ERROR),
+            ("⚠ Error (code 401): unauthorized", ErrorKind::Auth, AGY_VERIFICATION_REQUIRED),
+            ("⚠ request inline media budget exceeded (24MB)", ErrorKind::Backend, AGY_INLINE_MEDIA_EXCEEDED),
+        ] {
+            let mut translator = Translator::reading_limits();
+            run(&mut translator, &[chunk(said)]);
+            let events = translator.finish(
+                &done(json!({"stopReason":"end_turn"})),
+                false,
+                "Antigravity",
+                "antigravity",
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, EventKind::AssistantMessage { .. })),
+                "must not emit AssistantMessage for {said:?}: {events:?}"
+            );
+            assert!(
+                matches!(
+                    &events[0],
+                    EventKind::Error { kind, message, .. }
+                    if *kind == expected_kind && message == expected_msg
+                ),
+                "unexpected for {said:?}: {events:?}"
+            );
+            assert!(matches!(events.last(), Some(EventKind::TurnCompleted { stop: StopReason::Failed, .. })));
+        }
+
+        // `is_auth` also catches Verification Required and 401 RPC errors.
+        assert!(is_auth(&RpcError {
+            code: Some(-32603),
+            message: "Verification Required".into(),
+            data: Value::Null
+        }));
+        assert!(is_auth(&RpcError {
+            code: Some(-32603),
+            message: "Request failed (code 401)".into(),
+            data: Value::Null
+        }));
+        assert!(is_auth(&RpcError { code: Some(-32603), message: "status: 401".into(), data: Value::Null }));
+    }
+
+    #[test]
+    fn take_usage_folds_cached_write_tokens_and_total_tokens() {
+        let usage = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 1000,
+                "cachedReadTokens": 250,
+                "cachedWriteTokens": 150,
+                "outputTokens": 80,
+                "totalTokens": 1480
+            }
+        });
+        let events = Translator::default().finish(&done(usage), false, "OpenCode", "opencode");
+        match &events[0] {
+            EventKind::TurnCompleted { usage: Some(u), .. } => {
+                assert_eq!(u.input_tokens, 1400);
+                assert_eq!(u.output_tokens, 80);
+                assert_eq!(u.context_used, Some(1480));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

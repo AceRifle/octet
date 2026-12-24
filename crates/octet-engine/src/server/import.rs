@@ -22,9 +22,22 @@ use super::*;
 
 pub(super) const CLAUDE: &str = "claude";
 pub(super) const CODEX: &str = "codex";
+pub(super) const CURSOR: &str = "cursor";
+pub(super) const OPENCODE: &str = "opencode";
+pub(super) const ANTIGRAVITY: &str = "antigravity";
+pub(super) const PI: &str = "pi";
+pub(super) const T3CODE: &str = "t3code";
+
+pub(super) const ALL_SOURCES: [&str; 7] = [CLAUDE, CODEX, CURSOR, OPENCODE, ANTIGRAVITY, PI, T3CODE];
+
 /// Tests (and anyone who keeps these folders elsewhere) say where they are.
 const CLAUDE_DIR: &str = "OCTET_IMPORT_CLAUDE_DIR";
 const CODEX_DIR: &str = "OCTET_IMPORT_CODEX_DIR";
+const CURSOR_DIR: &str = "OCTET_IMPORT_CURSOR_DIR";
+const OPENCODE_DIR: &str = "OCTET_IMPORT_OPENCODE_DIR";
+const ANTIGRAVITY_DIR: &str = "OCTET_IMPORT_ANTIGRAVITY_DIR";
+const PI_DIR: &str = "OCTET_IMPORT_PI_DIR";
+const T3CODE_DIR: &str = "OCTET_IMPORT_T3CODE_DIR";
 
 /// The most chats listed.
 const LISTED: usize = 200;
@@ -45,10 +58,14 @@ const CLAUDE_NOT_TYPED: [&str; 6] = [
 const CODEX_NOT_TYPED: [&str; 2] = ["<environment_context>", "<user_instructions>"];
 
 fn source_name(source: &str) -> &'static str {
-    if source == CODEX {
-        "Codex"
-    } else {
-        "Claude Code"
+    match source {
+        CODEX => "Codex",
+        CURSOR => "Cursor",
+        OPENCODE => "OpenCode",
+        ANTIGRAVITY => "Antigravity",
+        PI => "Pi",
+        T3CODE => "T3 Code",
+        _ => "Claude Code",
     }
 }
 
@@ -109,6 +126,227 @@ fn title_line(text: &str) -> Option<String> {
 
 fn moment(value: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value.as_str()?).ok().map(|ts| ts.with_timezone(&Utc))
+}
+
+/// Parse an RFC3339 string or a Unix epoch timestamp (seconds or milliseconds).
+fn moment_any(value: &Value) -> Option<DateTime<Utc>> {
+    if let Some(ts) = moment(value) {
+        return Some(ts);
+    }
+    let raw = value.as_i64().or_else(|| value.as_f64().map(|n| n as i64))?;
+    if raw <= 0 {
+        return None;
+    }
+    // Values >= 10^12 are treated as milliseconds; smaller values as seconds.
+    if raw >= 1_000_000_000_000 {
+        DateTime::from_timestamp_millis(raw)
+    } else {
+        DateTime::from_timestamp(raw, 0)
+    }
+}
+
+/// Extract plain text from a message content value (string or array of content blocks).
+fn loose_text(content: &Value) -> Option<String> {
+    text_of(content, &["text", "input_text", "output_text", "markdown"], &[]).or_else(|| {
+        let blocks = content.as_array()?;
+        let parts: Vec<String> = blocks
+            .iter()
+            .filter_map(|block| {
+                block
+                    .as_str()
+                    .or_else(|| block["text"].as_str())
+                    .or_else(|| block["content"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    })
+}
+
+fn first_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn first_ts(value: &Value, keys: &[&str]) -> Option<DateTime<Utc>> {
+    keys.iter().find_map(|key| value.get(*key).and_then(moment_any))
+}
+
+fn role_is_user(role: &str) -> Option<bool> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" | "human" => Some(true),
+        "assistant" | "model" | "ai" | "agent" => Some(false),
+        _ => None,
+    }
+}
+
+fn note_metadata(chat: &mut Chat, obj: &Value) {
+    if chat.id.is_none() {
+        chat.id =
+            first_str(obj, &["sessionId", "session_id", "threadId", "thread_id", "id"]).map(str::to_string);
+    }
+    if chat.summary.is_none() {
+        chat.summary = first_str(obj, &["title", "summary", "name"]).map(str::to_string);
+    }
+    if chat.project_dir.is_none() {
+        chat.project_dir =
+            first_str(obj, &["cwd", "project_dir", "projectDir", "directory", "workspace", "workspacePath"])
+                .map(PathBuf::from);
+    }
+    let ts = first_ts(obj, &["updatedAt", "updated_at", "timestamp", "ts", "createdAt", "created_at"])
+        .or_else(|| obj.get("time").and_then(|t| first_ts(t, &["updated", "created"])));
+    if ts > chat.latest {
+        chat.latest = ts;
+    }
+}
+
+/// Parse one generic message object (used by Cursor, OpenCode, Antigravity, Pi, T3 Code).
+fn generic_message(chat: &mut Chat, obj: &Value, keep: bool) {
+    let ts = first_ts(obj, &["timestamp", "ts", "createdAt", "created_at", "updatedAt"])
+        .or_else(|| obj.get("time").and_then(|t| first_ts(t, &["created", "updated"])));
+    if ts > chat.latest {
+        chat.latest = ts;
+    }
+    // Pi / Claude-like wrapper: `{ type: "message", message: { role, content } }`
+    let inner = obj.get("message").filter(|m| m.is_object()).unwrap_or(obj);
+    let role = first_str(inner, &["role", "sender", "author"]).or_else(|| {
+        // Sometimes `type` itself is `"user"` or `"assistant"`.
+        first_str(obj, &["type"]).filter(|t| role_is_user(t).is_some())
+    });
+    let Some(user) = role.and_then(role_is_user) else { return };
+    let text = inner
+        .get("content")
+        .and_then(loose_text)
+        .or_else(|| inner.get("parts").and_then(loose_text))
+        .or_else(|| first_str(inner, &["text", "body"]).map(str::to_string))
+        .or_else(|| obj.get("content").and_then(loose_text))
+        .or_else(|| first_str(obj, &["text"]).map(str::to_string));
+    if let Some(text) = text {
+        chat.note(Said { user, text, ts }, keep);
+    }
+}
+
+/// One line of a Cursor, OpenCode, Antigravity, Pi, or T3 Code JSONL transcript.
+fn generic_jsonl_line(chat: &mut Chat, line: &Value, keep: bool) {
+    if !line.is_object() {
+        return;
+    }
+    note_metadata(chat, line);
+    if let Some(meta) = line.get("metadata").or_else(|| line.get("session")).filter(|v| v.is_object()) {
+        note_metadata(chat, meta);
+    }
+    generic_message(chat, line, keep);
+}
+
+/// Parse a standalone JSON chat document (Cursor, T3 Code, or inline OpenCode export).
+fn parse_json_doc(value: &Value, keep: bool) -> Chat {
+    let mut chat = Chat::default();
+    if let Some(arr) = value.as_array() {
+        for item in arr {
+            generic_jsonl_line(&mut chat, item, keep);
+        }
+        return chat;
+    }
+    note_metadata(&mut chat, value);
+    let list = value
+        .get("messages")
+        .or_else(|| value.get("conversation"))
+        .or_else(|| value.get("turns"))
+        .or_else(|| value.get("items"))
+        .or_else(|| value.get("entries"))
+        .and_then(Value::as_array);
+    if let Some(items) = list {
+        for item in items {
+            generic_message(&mut chat, item, keep);
+        }
+    }
+    chat
+}
+
+/// Parse an OpenCode storage session JSON file, loading messages from
+/// `<storage>/message/<session_id>/*.json` (and optional `part/<message_id>/*.json`)
+/// when the session file does not embed `messages` directly.
+fn parse_opencode_json(path: &Path, value: &Value, keep: bool) -> Chat {
+    let mut chat = parse_json_doc(value, keep);
+    if chat.count > 0 {
+        return chat;
+    }
+    let Some(session_id) =
+        chat.id.clone().or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+    else {
+        return chat;
+    };
+    // Locate the `storage` ancestor directory (e.g. `.../storage/session/<project>/<id>.json`).
+    let storage_dir = path.ancestors().find(|ancestor| {
+        ancestor.file_name().is_some_and(|name| name == "storage") && ancestor.join("message").is_dir()
+    });
+    let Some(storage_dir) = storage_dir else {
+        return chat;
+    };
+    let msg_dir = storage_dir.join("message").join(&session_id);
+    if !msg_dir.is_dir() {
+        return chat;
+    }
+    let mut msg_files: Vec<PathBuf> = entries(&msg_dir).into_iter().filter(|p| is_json(p)).collect();
+    msg_files.sort();
+    let part_root = storage_dir.join("part");
+    let mut parsed_msgs: Vec<(Option<DateTime<Utc>>, String, Value)> = Vec::new();
+    for msg_file in msg_files {
+        let Ok(meta) = std::fs::metadata(&msg_file) else { continue };
+        if meta.len() > READ_UP_TO {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&msg_file) else { continue };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        let ts = first_ts(&val, &["createdAt", "created_at", "timestamp", "ts"])
+            .or_else(|| val.get("time").and_then(|t| first_ts(t, &["created", "updated"])));
+        let name = msg_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        parsed_msgs.push((ts, name, val));
+    }
+    parsed_msgs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (ts, _, msg_val) in parsed_msgs {
+        if ts > chat.latest {
+            chat.latest = ts;
+        }
+        let Some(user) = first_str(&msg_val, &["role", "sender"]).and_then(role_is_user) else {
+            continue;
+        };
+        let mut text = msg_val
+            .get("content")
+            .and_then(loose_text)
+            .or_else(|| msg_val.get("parts").and_then(loose_text))
+            .or_else(|| first_str(&msg_val, &["text"]).map(str::to_string));
+        if text.is_none() {
+            if let Some(msg_id) = first_str(&msg_val, &["id"]) {
+                let pdir = part_root.join(msg_id);
+                if pdir.is_dir() {
+                    let mut pfiles: Vec<PathBuf> =
+                        entries(&pdir).into_iter().filter(|p| is_json(p)).collect();
+                    pfiles.sort();
+                    let mut parts_text = Vec::new();
+                    for pfile in pfiles {
+                        let Ok(pbytes) = std::fs::read(&pfile) else { continue };
+                        let Ok(pval) = serde_json::from_slice::<Value>(&pbytes) else { continue };
+                        if pval["type"].as_str().is_none_or(|t| t == "text") {
+                            if let Some(t) = first_str(&pval, &["text", "content"]) {
+                                parts_text.push(t.to_string());
+                            }
+                        }
+                    }
+                    if !parts_text.is_empty() {
+                        text = Some(parts_text.join("\n\n"));
+                    }
+                }
+            }
+        }
+        if let Some(text) = text {
+            chat.note(Said { user, text, ts }, keep);
+        }
+    }
+    chat
 }
 
 /// The text of a message: a plain string, or the pieces of kind `kinds` of
@@ -212,13 +450,32 @@ fn read_chat(source: &str, lines: impl BufRead, keep: bool) -> Chat {
         // Up to the first thing that cannot be read at all.
         let Ok(line) = line else { break };
         let Ok(line) = serde_json::from_slice::<Value>(&line) else { continue };
-        if source == CODEX {
-            codex_line(&mut chat, &line, keep);
-        } else {
-            claude_line(&mut chat, &line, keep);
+        match source {
+            CLAUDE => claude_line(&mut chat, &line, keep),
+            CODEX => codex_line(&mut chat, &line, keep),
+            _ => generic_jsonl_line(&mut chat, &line, keep),
         }
     }
     chat
+}
+
+/// Read a chat from a file on disk (either `.jsonl` or `.json`), bounded by `READ_UP_TO`.
+fn read_chat_file(source: &str, path: &Path, keep: bool) -> Option<Chat> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > READ_UP_TO {
+        return None;
+    }
+    if is_json(path) && source != CLAUDE && source != CODEX {
+        let bytes = std::fs::read(path).ok()?;
+        let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+        return Some(if source == OPENCODE {
+            parse_opencode_json(path, &value, keep)
+        } else {
+            parse_json_doc(&value, keep)
+        });
+    }
+    let file = std::fs::File::open(path).ok()?;
+    Some(read_chat(source, BufReader::new(file), keep))
 }
 
 /// A file that holds a chat.
@@ -245,6 +502,104 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 
 fn is_jsonl(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "jsonl")
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "json")
+}
+
+fn walk_matching(
+    dir: &Path,
+    deeper: u8,
+    source: &'static str,
+    match_file: &dyn Fn(&Path) -> bool,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    out: &mut Vec<Found>,
+) {
+    for path in entries(dir) {
+        if path.is_dir() {
+            if deeper > 0 && !skip_dir(&path) {
+                walk_matching(&path, deeper - 1, source, match_file, skip_dir, out);
+            }
+        } else if match_file(&path) {
+            out.extend(found(source, path));
+        }
+    }
+}
+
+/// Cursor transcripts (`.jsonl` or `.json` under `<root>`).
+fn cursor_files(root: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    walk_matching(root, 4, CURSOR, &|p| is_jsonl(p) || is_json(p), &|_| false, &mut out);
+    out
+}
+
+/// OpenCode sessions (`storage/session/**/*.json` or `.jsonl`/`.json` under `<root>`).
+fn opencode_files(root: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    let sessions_dir = root.join("storage").join("session");
+    if sessions_dir.is_dir() {
+        walk_matching(&sessions_dir, 4, OPENCODE, &|p| is_json(p) || is_jsonl(p), &|_| false, &mut out);
+    }
+    walk_matching(
+        root,
+        2,
+        OPENCODE,
+        &|p| is_jsonl(p) || is_json(p),
+        &|d| d.file_name().is_some_and(|n| n == "storage" || n == "message" || n == "part"),
+        &mut out,
+    );
+    out
+}
+
+/// Antigravity transcripts (`conversations/*.jsonl`, `brain/*/transcript*.jsonl`, or `.jsonl` under `<root>`).
+fn antigravity_files(root: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    let conv_dir = root.join("conversations");
+    let brain_dir = root.join("brain");
+    if conv_dir.is_dir() {
+        walk_matching(&conv_dir, 2, ANTIGRAVITY, &is_jsonl, &|_| false, &mut out);
+    }
+    if brain_dir.is_dir() {
+        walk_matching(
+            &brain_dir,
+            2,
+            ANTIGRAVITY,
+            &|p| {
+                is_jsonl(p)
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("transcript"))
+            },
+            &|_| false,
+            &mut out,
+        );
+    }
+    if !conv_dir.is_dir() && !brain_dir.is_dir() {
+        walk_matching(root, 3, ANTIGRAVITY, &is_jsonl, &|_| false, &mut out);
+    }
+    out
+}
+
+/// Pi RPC/JSONL sessions (`agent/sessions/**/*.jsonl`, `sessions/**/*.jsonl`, or `.jsonl` under `<root>`).
+fn pi_files(root: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    let agent_sessions = root.join("agent").join("sessions");
+    let direct_sessions = root.join("sessions");
+    if agent_sessions.is_dir() {
+        walk_matching(&agent_sessions, 4, PI, &is_jsonl, &|_| false, &mut out);
+    } else if direct_sessions.is_dir() {
+        walk_matching(&direct_sessions, 4, PI, &is_jsonl, &|_| false, &mut out);
+    } else {
+        walk_matching(root, 4, PI, &is_jsonl, &|_| false, &mut out);
+    }
+    out
+}
+
+/// T3 Code JSON/JSONL session transcripts under `<root>`.
+fn t3code_files(root: &Path) -> Vec<Found> {
+    let mut out = Vec::new();
+    walk_matching(root, 4, T3CODE, &|p| is_jsonl(p) || is_json(p), &|_| false, &mut out);
+    out
 }
 
 /// `<root>/projects/<folder>/<session id>.jsonl`.
@@ -276,20 +631,38 @@ fn codex_files(root: &Path) -> Vec<Found> {
     out
 }
 
-/// Where the two programs keep their chats on this computer.
-#[derive(Clone)]
+/// Where the supported programs keep their chats on this computer.
+#[derive(Clone, Default)]
 struct Roots {
     claude: Option<PathBuf>,
     codex: Option<PathBuf>,
+    cursor: Option<PathBuf>,
+    opencode: Option<PathBuf>,
+    antigravity: Option<PathBuf>,
+    pi: Option<PathBuf>,
+    t3code: Option<PathBuf>,
 }
 
 impl Roots {
     fn here() -> Self {
-        let root = |variable: &str, folder: &str| match std::env::var_os(variable) {
+        let root = |variable: &str, parts: &[&str]| match std::env::var_os(variable) {
             Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-            _ => octet_core::paths::user_home().map(|home| home.join(folder)),
+            _ => octet_core::paths::user_home().map(|mut home| {
+                for part in parts {
+                    home.push(part);
+                }
+                home
+            }),
         };
-        Self { claude: root(CLAUDE_DIR, ".claude"), codex: root(CODEX_DIR, ".codex") }
+        Self {
+            claude: root(CLAUDE_DIR, &[".claude"]),
+            codex: root(CODEX_DIR, &[".codex"]),
+            cursor: root(CURSOR_DIR, &[".cursor"]),
+            opencode: root(OPENCODE_DIR, &[".local", "share", "opencode"]),
+            antigravity: root(ANTIGRAVITY_DIR, &[".gemini", "antigravity"]),
+            pi: root(PI_DIR, &[".pi"]),
+            t3code: root(T3CODE_DIR, &[".t3code"]),
+        }
     }
 
     /// The chats of `source` (of both when `None`), newest first, each with
@@ -306,14 +679,30 @@ impl Roots {
 }
 
 impl Roots {
-    /// Every file of `source` (of both when `None`) that may hold a chat.
+    /// Every file of `source` (of all supported sources when `None`) that may hold a chat.
     fn files(&self, source: Option<&str>) -> Vec<Found> {
         let mut files = Vec::new();
-        if let Some(root) = self.claude.as_ref().filter(|_| source != Some(CODEX)) {
+        let want = |name: &str| source.is_none() || source == Some(name);
+        if let Some(root) = self.claude.as_ref().filter(|_| want(CLAUDE)) {
             files.extend(claude_files(root));
         }
-        if let Some(root) = self.codex.as_ref().filter(|_| source != Some(CLAUDE)) {
+        if let Some(root) = self.codex.as_ref().filter(|_| want(CODEX)) {
             files.extend(codex_files(root));
+        }
+        if let Some(root) = self.cursor.as_ref().filter(|_| want(CURSOR)) {
+            files.extend(cursor_files(root));
+        }
+        if let Some(root) = self.opencode.as_ref().filter(|_| want(OPENCODE)) {
+            files.extend(opencode_files(root));
+        }
+        if let Some(root) = self.antigravity.as_ref().filter(|_| want(ANTIGRAVITY)) {
+            files.extend(antigravity_files(root));
+        }
+        if let Some(root) = self.pi.as_ref().filter(|_| want(PI)) {
+            files.extend(pi_files(root));
+        }
+        if let Some(root) = self.t3code.as_ref().filter(|_| want(T3CODE)) {
+            files.extend(t3code_files(root));
         }
         files
     }
@@ -363,16 +752,17 @@ fn listed(file: &Found) -> Option<ImportableChat> {
             messages: 0,
         });
     }
-    let chat = read_chat(file.source, BufReader::new(std::fs::File::open(&file.path).ok()?), false);
+    let chat = read_chat_file(file.source, &file.path, false)?;
     if chat.count == 0 {
         return None;
     }
     Some(ImportableChat {
         source: file.source.to_string(),
-        // Claude Code names the file after the conversation; Codex says
-        // the conversation's id inside.
+        // Claude Code names the file after the conversation; other tools may
+        // carry the conversation's id inside.
         id: match (file.source, &chat.id) {
-            (CODEX, Some(id)) => id.clone(),
+            (CLAUDE, _) => name.clone(),
+            (_, Some(id)) => id.clone(),
             _ => name.clone(),
         },
         title: chat.title().unwrap_or(name),
@@ -433,7 +823,9 @@ fn stage(roots: &Roots, source: &str, id: &str, dir: PathBuf) -> Result<Staged> 
         bail!("There is no such {} chat on this computer any more.", source_name(source));
     };
     let modified = std::fs::metadata(&file).and_then(|about| about.modified()).map(DateTime::<Utc>::from);
-    let chat = read_chat(source, BufReader::new(std::fs::File::open(&file)?), true);
+    let Some(chat) = read_chat_file(source, &file, true) else {
+        bail!("That chat is too large or could not be read.");
+    };
     if chat.said.is_empty() {
         bail!("That chat has no messages to bring in.");
     }
@@ -586,8 +978,11 @@ fn take_staged(engine: &mut Engine, conn: u64, staged: Result<Staged>) -> Result
 }
 
 fn known(source: &str) -> Result<()> {
-    if source != CLAUDE && source != CODEX {
-        bail!("Octet can bring in chats from Claude Code (`claude`) and from Codex (`codex`), not from `{source}`.");
+    if !ALL_SOURCES.contains(&source) {
+        bail!(
+            "Octet can bring in chats from Claude Code (`claude`), Codex (`codex`), Cursor (`cursor`), \
+             OpenCode (`opencode`), Antigravity (`antigravity`), Pi (`pi`), and T3 Code (`t3code`), not from `{source}`."
+        );
     }
     Ok(())
 }
@@ -903,7 +1298,7 @@ mod tests {
         std::fs::write(day.join("rollout-2026-03-02T08-00-00-0199-abc.jsonl"), codex_chat()).unwrap();
         std::fs::write(day.join("other.jsonl"), codex_chat()).unwrap();
 
-        let roots = Roots { claude: Some(claude), codex: Some(codex) };
+        let roots = Roots { claude: Some(claude), codex: Some(codex), ..Roots::default() };
         let all = roots.chats(None);
         let brief: Vec<(&str, &str, &str, u32)> = all
             .iter()
@@ -919,7 +1314,7 @@ mod tests {
         assert_eq!(roots.chats(Some(CLAUDE)).len(), 1);
         assert_eq!(roots.chats(Some(CODEX))[0].0.id, "0199-abc");
         // Folders that are not there hold no chats.
-        let nowhere = Roots { claude: Some(root.join("gone")), codex: None };
+        let nowhere = Roots { claude: Some(root.join("gone")), ..Roots::default() };
         assert!(nowhere.chats(None).is_empty());
 
         // Staging: the folder a chat was in must still be there.
@@ -928,7 +1323,10 @@ mod tests {
         assert!(!root.join("staged").exists());
         let err = stage(&roots, CLAUDE, "nope", root.join("staged")).err().unwrap().to_string();
         assert_eq!(err, "There is no such Claude Code chat on this computer any more.");
-        assert!(known("cursor").is_err() && known(CODEX).is_ok());
+        assert!(known("unknown_tool").is_err() && known(CODEX).is_ok());
+        for src in ALL_SOURCES {
+            assert!(known(src).is_ok(), "{src} should be known");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -965,7 +1363,7 @@ mod tests {
         std::fs::write(&rollout, jsonl(&codex_lines)).unwrap();
         age(&rollout);
 
-        let roots = Roots { claude: Some(claude), codex: Some(codex) };
+        let roots = Roots { claude: Some(claude), codex: Some(codex), ..Roots::default() };
         let listed = roots.chats(None);
         assert_eq!(listed.len(), LISTED, "the list stops at the newest ones");
         assert!(listed.iter().all(|(chat, _)| chat.id != "the-oldest-one" && chat.id != "0199-old"));
@@ -983,6 +1381,180 @@ mod tests {
         assert!(log.contains("From long ago") && log.contains("Claude Code (1 message)"), "{log}");
         let staged = stage(&roots, CODEX, "0199-old", root.join("staged-codex")).expect("not brought in");
         assert_eq!(staged.title, "An old Codex chat");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn imports_chats_from_cursor_opencode_antigravity_pi_and_t3code() {
+        let root = std::env::temp_dir().join(format!("octet-import-all-{}", octet_core::new_id()));
+        let project = root.join("my-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        // 1. Cursor JSON transcript
+        let cursor_dir = root.join("cursor");
+        std::fs::create_dir_all(cursor_dir.join("projects")).unwrap();
+        std::fs::write(
+            cursor_dir.join("projects").join("cur-1.json"),
+            serde_json::to_string(&json!({
+                "id": "cur-1",
+                "title": "Cursor refactor",
+                "workspace": project,
+                "updatedAt": "2026-04-01T10:00:00Z",
+                "messages": [
+                    { "role": "user", "content": "Refactor the auth module", "timestamp": "2026-04-01T09:59:00Z" },
+                    { "role": "assistant", "content": "Done refactoring auth.", "timestamp": "2026-04-01T10:00:00Z" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. OpenCode storage/session + storage/message + storage/part
+        let opencode_dir = root.join("opencode");
+        let oc_sess = opencode_dir.join("storage").join("session").join("proj1");
+        let oc_msg = opencode_dir.join("storage").join("message").join("oc-1");
+        let oc_part = opencode_dir.join("storage").join("part").join("m-2");
+        std::fs::create_dir_all(&oc_sess).unwrap();
+        std::fs::create_dir_all(&oc_msg).unwrap();
+        std::fs::create_dir_all(&oc_part).unwrap();
+        std::fs::write(
+            oc_sess.join("oc-1.json"),
+            serde_json::to_string(&json!({
+                "id": "oc-1",
+                "title": "OpenCode bugfix",
+                "directory": project,
+                "time": { "updated": 1775037600000i64 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            oc_msg.join("01-m1.json"),
+            serde_json::to_string(&json!({
+                "id": "m-1",
+                "role": "user",
+                "content": "Why does the build fail?",
+                "time": { "created": 1775037500000i64 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            oc_msg.join("02-m2.json"),
+            serde_json::to_string(&json!({
+                "id": "m-2",
+                "role": "assistant",
+                "time": { "created": 1775037600000i64 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            oc_part.join("p1.json"),
+            serde_json::to_string(&json!({ "type": "text", "text": "Missing semicolon on line 42." }))
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Antigravity conversations/*.jsonl
+        let agy_dir = root.join("antigravity");
+        std::fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+        std::fs::write(
+            agy_dir.join("conversations").join("agy-1.jsonl"),
+            jsonl(&[
+                json!({ "sessionId": "agy-1", "cwd": project, "title": "Antigravity task", "role": "user", "text": "Add dark mode", "timestamp": "2026-04-02T12:00:00Z" }),
+                json!({ "role": "model", "parts": [{ "text": "Added dark mode tokens." }], "timestamp": "2026-04-02T12:01:00Z" }),
+            ]),
+        )
+        .unwrap();
+
+        // 4. Pi agent/sessions/**/*.jsonl
+        let pi_dir = root.join("pi");
+        std::fs::create_dir_all(pi_dir.join("agent").join("sessions").join("2026")).unwrap();
+        std::fs::write(
+            pi_dir.join("agent").join("sessions").join("2026").join("pi-1.jsonl"),
+            jsonl(&[
+                json!({ "type": "session", "id": "pi-1", "cwd": project, "timestamp": "2026-04-03T08:00:00Z" }),
+                json!({ "type": "message", "message": { "role": "user", "content": "Write unit tests" }, "timestamp": "2026-04-03T08:01:00Z" }),
+                json!({ "type": "message", "message": { "role": "assistant", "content": [{ "type": "text", "text": "Tests added." }] }, "timestamp": "2026-04-03T08:02:00Z" }),
+            ]),
+        )
+        .unwrap();
+
+        // 5. T3 Code JSON session transcript
+        let t3_dir = root.join("t3code");
+        std::fs::create_dir_all(t3_dir.join("sessions")).unwrap();
+        std::fs::write(
+            t3_dir.join("sessions").join("t3-1.json"),
+            serde_json::to_string(&json!({
+                "id": "t3-1",
+                "title": "T3 Code session",
+                "projectDir": project,
+                "updatedAt": "2026-04-04T15:00:00Z",
+                "messages": [
+                    { "role": "user", "text": "Check CI logs", "createdAt": "2026-04-04T14:58:00Z" },
+                    { "role": "assistant", "text": "CI is green now.", "createdAt": "2026-04-04T15:00:00Z" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let roots = Roots {
+            cursor: Some(cursor_dir),
+            opencode: Some(opencode_dir),
+            antigravity: Some(agy_dir),
+            pi: Some(pi_dir),
+            t3code: Some(t3_dir),
+            ..Roots::default()
+        };
+
+        let all = roots.chats(None);
+        assert_eq!(all.len(), 5, "all 5 new sources discovered");
+
+        for (src, id, expected_title, expected_user, expected_assistant, expected_label) in [
+            (
+                CURSOR,
+                "cur-1",
+                "Cursor refactor",
+                "Refactor the auth module",
+                "Done refactoring auth.",
+                "Cursor",
+            ),
+            (
+                OPENCODE,
+                "oc-1",
+                "OpenCode bugfix",
+                "Why does the build fail?",
+                "Missing semicolon on line 42.",
+                "OpenCode",
+            ),
+            (
+                ANTIGRAVITY,
+                "agy-1",
+                "Antigravity task",
+                "Add dark mode",
+                "Added dark mode tokens.",
+                "Antigravity",
+            ),
+            (PI, "pi-1", "Write unit tests", "Write unit tests", "Tests added.", "Pi"),
+            (T3CODE, "t3-1", "T3 Code session", "Check CI logs", "CI is green now.", "T3 Code"),
+        ] {
+            let per_source = roots.chats(Some(src));
+            assert_eq!(per_source.len(), 1, "source {src} count");
+            assert_eq!(per_source[0].0.id, id);
+            assert_eq!(per_source[0].0.title, expected_title);
+            assert_eq!(per_source[0].0.messages, 2);
+
+            let staged = stage(&roots, src, id, root.join(format!("staged-{src}"))).expect("stage succeeds");
+            assert_eq!(staged.title, expected_title);
+            assert_eq!(staged.project_dir, project);
+            let log = std::fs::read_to_string(staged.dir.join("events.jsonl")).unwrap();
+            assert!(log.contains(expected_user), "{src}: missing user text in {log}");
+            assert!(log.contains(expected_assistant), "{src}: missing assistant text in {log}");
+            assert!(log.contains(&format!("Brought in from {expected_label} (2 messages)")), "{src}: {log}");
+        }
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

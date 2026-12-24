@@ -6,6 +6,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AUTO_UPDATE_PROVIDERS_ABOUT,
+  AUTO_UPDATE_PROVIDERS_TITLE,
+  autoUpdateProvidersOn,
   behind,
   inOrder,
   newerVersion,
@@ -140,5 +143,14 @@ describe("the switch", () => {
     expect(providerUpdatesOn({})).toBe(true);
     expect(providerUpdatesOn({ provider_updates: false })).toBe(false);
     expect(PROVIDER_UPDATES_ABOUT).toContain("Octet looks for new versions of the AI programs you use.");
+  });
+
+  it("keeps automatic provider updates strictly opt-in", () => {
+    expect(autoUpdateProvidersOn(null)).toBe(false);
+    expect(autoUpdateProvidersOn({})).toBe(false);
+    expect(autoUpdateProvidersOn({ auto_update_providers: false })).toBe(false);
+    expect(autoUpdateProvidersOn({ auto_update_providers: true })).toBe(true);
+    expect(AUTO_UPDATE_PROVIDERS_TITLE).toBe("Update AI programs automatically after 24 hours");
+    expect(AUTO_UPDATE_PROVIDERS_ABOUT).toContain("24 hours");
   });
 });

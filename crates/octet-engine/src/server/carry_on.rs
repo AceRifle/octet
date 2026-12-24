@@ -22,6 +22,9 @@ pub(super) const CARRY_ON: &str = "Carry on from where you stopped.";
 const MOST: u8 = 4;
 /// The first wait after the service was busy, in seconds; it doubles.
 const BUSY_FIRST: u64 = 30;
+/// Percentage jitter added to exponential overload backoff (inclusive) so
+/// multiple threads hitting 529/overloaded do not retry in lockstep.
+const OVERLOAD_JITTER_PCT: (u64, u64) = (10, 35);
 /// How often the connection is tried while it is down, in seconds.
 const CHECK_EVERY: u64 = 15;
 /// How many good tries in a row count as the connection being back.
@@ -59,6 +62,15 @@ fn units(seconds: u64) -> chrono::Duration {
 fn spread() -> chrono::Duration {
     let (low, high) = SPREAD;
     units(low + (uuid::Uuid::new_v4().as_u128() % u128::from(high - low + 1)) as u64)
+}
+
+/// Exponential overload delay in logical seconds (`BUSY_FIRST << (attempt - 1)`)
+/// plus random `OVERLOAD_JITTER_PCT` jitter (`+10%..=35%`).
+fn overloaded_delay_seconds(attempt: u8) -> u64 {
+    let base = BUSY_FIRST << attempt.saturating_sub(1);
+    let (low_pct, high_pct) = OVERLOAD_JITTER_PCT;
+    let pct = low_pct + (uuid::Uuid::new_v4().as_u128() % u128::from(high_pct - low_pct + 1)) as u64;
+    base + (base * pct) / 100
 }
 
 /// "30 seconds", "2 minutes".
@@ -324,10 +336,11 @@ impl Engine {
                 )
             }
             WaitReason::Overloaded => {
-                let seconds = BUSY_FIRST << (attempt - 1);
+                let base = BUSY_FIRST << (attempt - 1);
+                let seconds = overloaded_delay_seconds(attempt);
                 (
                     Some(now + units(seconds)),
-                    format!("{service} is busy. Octet will try again in {}.", spoken(seconds)),
+                    format!("{service} is busy. Octet will try again in {}.", spoken(base)),
                 )
             }
             WaitReason::Offline if self.reach_address(meta).is_some() => {
@@ -502,8 +515,12 @@ impl Engine {
         };
         self.carry.checks.remove(thread);
         self.carry.sending.insert(thread.to_string());
-        let send =
-            Request::Send { thread: thread.to_string(), text: CARRY_ON.into(), attachments: Vec::new() };
+        let send = Request::Send {
+            thread: thread.to_string(),
+            text: CARRY_ON.into(),
+            attachments: Vec::new(),
+            wait_for_helpers: false,
+        };
         match self.message(NOBODY, thread.to_string(), send) {
             Ok(_) => {
                 if let Some(snapshot) = self.threads.get_mut(thread) {
@@ -550,8 +567,12 @@ impl Engine {
     pub(super) fn carry_on_send(&mut self, thread: &str) -> Result<()> {
         self.carry.checks.remove(thread);
         self.carry.sending.insert(thread.to_string());
-        let send =
-            Request::Send { thread: thread.to_string(), text: CARRY_ON.into(), attachments: Vec::new() };
+        let send = Request::Send {
+            thread: thread.to_string(),
+            text: CARRY_ON.into(),
+            attachments: Vec::new(),
+            wait_for_helpers: false,
+        };
         match self.message(NOBODY, thread.to_string(), send) {
             Ok(_) => Ok(()),
             Err(err) => {
@@ -704,7 +725,7 @@ impl Engine {
     /// One line of Octet's own in the thread. Its worker writes it when it
     /// has one; otherwise the engine does (as for an automation that could
     /// not start).
-    fn say(&mut self, thread: &str, text: String) {
+    pub(super) fn say(&mut self, thread: &str, text: String) {
         if self.runners.contains_key(thread) {
             let _ = self.command_runner(thread, RunnerCommand::Say { text }, false);
             return;
@@ -740,5 +761,29 @@ mod tests {
             let spread = spread();
             assert!(spread >= units(10) && spread <= units(90), "{spread}");
         }
+    }
+
+    #[test]
+    fn overloaded_delay_is_jittered_within_bounds_and_grows_exponentially() {
+        let mut seen_attempt_1 = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let mut prev = 0u64;
+            for attempt in 1..=MOST {
+                let base = BUSY_FIRST << (attempt - 1);
+                let min = base + (base * OVERLOAD_JITTER_PCT.0) / 100;
+                let max = base + (base * OVERLOAD_JITTER_PCT.1) / 100;
+                let delay = overloaded_delay_seconds(attempt);
+                assert!(
+                    delay >= min && delay <= max,
+                    "attempt {attempt}: delay {delay}s outside [{min}..={max}]"
+                );
+                assert!(delay > prev, "attempt {attempt}: delay {delay}s did not exceed previous {prev}s");
+                if attempt == 1 {
+                    seen_attempt_1.insert(delay);
+                }
+                prev = delay;
+            }
+        }
+        assert!(seen_attempt_1.len() > 1, "expected jittered variation, saw {seen_attempt_1:?}");
     }
 }

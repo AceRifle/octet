@@ -581,10 +581,23 @@ pub(crate) const AGY_ACCOUNT_PAUSED: &str =
 /// Clean message when the Google account lacks an active Antigravity subscription.
 pub(crate) const AGY_SUBSCRIPTION_REQUIRED: &str =
     "This Google account does not have an active Antigravity subscription.";
+/// Clean message when inline attachments exceeded Antigravity's 24 MB inline limit.
+pub(crate) const AGY_INLINE_MEDIA_EXCEEDED: &str =
+    "The attached files exceeded Antigravity's 24 MB inline limit. Start a new thread or rewind before the large attachment.";
+/// Clean message when Antigravity requires Google account verification or a fresh sign-in.
+pub(crate) const AGY_VERIFICATION_REQUIRED: &str =
+    "Antigravity requires Google account verification or a fresh sign-in. Sign in again in Settings → Accounts, or open Antigravity directly to verify your account.";
+/// Clean message when Antigravity returns NOT_FOUND (code 404).
+pub(crate) const AGY_NOT_FOUND: &str =
+    "Antigravity could not find the requested model or session (NOT_FOUND 404). Try another model or start a new thread.";
+/// Clean message when Antigravity reports an agent executor error.
+pub(crate) const AGY_EXECUTOR_ERROR: &str =
+    "Antigravity's agent executor reported an error. Try sending your message again.";
 
 /// Recognise Antigravity's own service and account troubles (server capacity
-/// exhaustion, paused/suspended account, or missing subscription). Returns
-/// `(kind, lasting, message)`.
+/// exhaustion, paused/suspended account, missing subscription, inline media
+/// budget exhaustion, verification/401, NOT_FOUND 404, or agent executor error).
+/// Returns `(kind, lasting, message)`.
 ///
 /// Server capacity (`MODEL_CAPACITY_EXHAUSTED`, `no capacity available`, …) is
 /// `ErrorKind::Overloaded` with `lasting: false` — never personal quota!
@@ -592,6 +605,9 @@ pub(crate) const AGY_SUBSCRIPTION_REQUIRED: &str =
 /// with `lasting: true` so Octet never auto-retries or silently loops on them.
 pub(crate) fn antigravity_trouble(said: &str) -> Option<(ErrorKind, bool, &'static str)> {
     let lower = said.to_lowercase();
+    if lower.contains("request inline media budget exceeded") || lower.contains("inline media budget") {
+        return Some((ErrorKind::Backend, false, AGY_INLINE_MEDIA_EXCEEDED));
+    }
     const PAUSED: [&str; 11] = [
         "account has been suspended",
         "account suspended",
@@ -616,6 +632,20 @@ pub(crate) fn antigravity_trouble(said: &str) -> Option<(ErrorKind, bool, &'stat
     ];
     if SUBSCRIPTION.iter().any(|needle| lower.contains(needle)) {
         return Some((ErrorKind::Other, true, AGY_SUBSCRIPTION_REQUIRED));
+    }
+    const AUTH_OR_VERIFY: [&str; 5] =
+        ["verification required", "status: 401", "(code 401)", "http 401", "error 401"];
+    if AUTH_OR_VERIFY.iter().any(|needle| lower.contains(needle)) {
+        return Some((ErrorKind::Auth, false, AGY_VERIFICATION_REQUIRED));
+    }
+    if lower.contains("not_found (code 404)")
+        || lower.contains("status: not_found")
+        || lower.trim_start().starts_with("not_found")
+    {
+        return Some((ErrorKind::Backend, false, AGY_NOT_FOUND));
+    }
+    if lower.contains("agent executor error:") {
+        return Some((ErrorKind::Backend, false, AGY_EXECUTOR_ERROR));
     }
     const PERSONAL_QUOTA: [&str; 6] = [
         "individual quota reached",

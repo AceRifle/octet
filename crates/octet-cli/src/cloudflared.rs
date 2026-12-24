@@ -20,6 +20,7 @@
 //! started it, its pid is written down, and a hub that starts ends a
 //! leftover of its own first.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -179,7 +180,7 @@ pub enum Step {
     /// `tunnel delete --credentials-file … <id>`.
     Delete { id: String },
     /// The tunnel itself, with `/ready` on this port of 127.0.0.1.
-    Run { id: String, metrics: u16 },
+    Run { id: String, metrics: u16, http2: bool },
 }
 
 /// The only way Octet starts `cloudflared` (see the module's text).
@@ -210,8 +211,12 @@ pub fn command(place: &Place, program: &Path, step: &Step) -> Command {
         Step::Delete { id } => {
             command.args(["delete", "--credentials-file"]).arg(&place.credentials).arg(id);
         }
-        Step::Run { id, metrics } => {
-            command.args(["--metrics", &format!("127.0.0.1:{metrics}"), "--loglevel", "info", "run", id]);
+        Step::Run { id, metrics, http2 } => {
+            command.args(["--metrics", &format!("127.0.0.1:{metrics}"), "--loglevel", "info"]);
+            if *http2 {
+                command.args(["--protocol", "http2"]);
+            }
+            command.args(["run", id]);
         }
     }
     for (name, _) in std::env::vars_os() {
@@ -246,8 +251,69 @@ const SETTLED: Duration = Duration::from_secs(60);
 /// How often `/ready` is asked (more often just after a start).
 const ASK_EVERY: Duration = Duration::from_secs(3);
 const ASK_EARLY: Duration = Duration::from_millis(500);
+/// How long a running `cloudflared` may stay at 0 ready connections before the
+/// supervisor kills and restarts it.
+const STUCK_LIMIT: Duration = Duration::from_secs(90);
+/// Window and outage count for falling back from default QUIC to HTTP/2.
+const OUTAGE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const OUTAGE_THRESHOLD: usize = 3;
 /// Where the log is cut in two.
 const LOG_LIMIT: u64 = 1024 * 1024;
+
+fn stuck_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("OCTET_CLOUDFLARE_STUCK_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.max(1));
+    }
+    STUCK_LIMIT
+}
+
+fn outage_window() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) =
+        std::env::var("OCTET_CLOUDFLARE_OUTAGE_WINDOW_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.max(1));
+    }
+    OUTAGE_WINDOW
+}
+
+/// Tracks recent non-stopped tunnel outages and permanently flips from default
+/// QUIC to HTTP/2 once `OUTAGE_THRESHOLD` outages occur within `window`.
+struct ProtocolTracker {
+    outages: VecDeque<Instant>,
+    window: Duration,
+    use_http2: bool,
+}
+
+impl ProtocolTracker {
+    fn new(window: Duration) -> Self {
+        Self { outages: VecDeque::new(), window, use_http2: false }
+    }
+
+    fn use_http2(&self) -> bool {
+        self.use_http2
+    }
+
+    /// Record a non-stopped outage at `now`. Returns `true` on the exact
+    /// outage that flips from default QUIC to HTTP/2.
+    fn record_outage(&mut self, now: Instant) -> bool {
+        if self.use_http2 {
+            return false;
+        }
+        while self.outages.front().is_some_and(|&at| now.saturating_duration_since(at) > self.window) {
+            self.outages.pop_front();
+        }
+        self.outages.push_back(now);
+        if self.outages.len() >= OUTAGE_THRESHOLD {
+            self.use_http2 = true;
+            self.outages.clear();
+            return true;
+        }
+        false
+    }
+}
 
 /// The tunnel the hub runs while it is published.
 #[derive(Debug)]
@@ -386,13 +452,20 @@ impl Supervisor {
         end_leftover(&self.place, &self.program);
         let mut wait = FIRST_WAIT;
         let mut log = Log::open(&self.place);
+        let mut protocol = ProtocolTracker::new(outage_window());
         while !self.stopped() {
             let started = Instant::now();
             let mut connected_at: Option<Instant> = None;
-            match self.once(&mut log, &mut connected_at) {
+            match self.once(&mut log, &mut connected_at, protocol.use_http2()) {
                 Ended::Stopped => break,
                 Ended::Exited(why) => {
-                    if connected_at.is_some_and(|at| at.elapsed() >= SETTLED) {
+                    let switched = protocol.record_outage(Instant::now());
+                    if switched {
+                        wait = FIRST_WAIT;
+                        hub_log(format_args!(
+                            "the tunnel dropped 3 times in 5 minutes; switching cloudflared to HTTP/2"
+                        ));
+                    } else if connected_at.is_some_and(|at| at.elapsed() >= SETTLED) {
                         wait = FIRST_WAIT;
                     }
                     hub_log(format_args!(
@@ -413,12 +486,12 @@ impl Supervisor {
     }
 
     /// One run of the program, until it ends or is stopped.
-    fn once(&self, log: &mut Log, connected_at: &mut Option<Instant>) -> Ended {
+    fn once(&self, log: &mut Log, connected_at: &mut Option<Instant>, http2: bool) -> Ended {
         let metrics = match free_port() {
             Some(port) => port,
             None => return Ended::Exited("no free port for its status".into()),
         };
-        let step = Step::Run { id: self.published.tunnel.clone(), metrics };
+        let step = Step::Run { id: self.published.tunnel.clone(), metrics, http2 };
         let mut command = command(&self.place, &self.program, &step);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         die_with_this_thread(&mut command);
@@ -440,6 +513,8 @@ impl Supervisor {
         let _ = std::fs::write(&self.place.pid, format!("{}\n", child.id()));
         let readers = log.read_from(&mut child);
         let started = Instant::now();
+        let stuck_limit = stuck_limit();
+        let mut disconnected_since: Option<Instant> = Some(started);
         let mut asked = Instant::now() - ASK_EVERY;
         let ended = loop {
             if self.stopped() {
@@ -468,13 +543,20 @@ impl Supervisor {
                 match ready(metrics) {
                     Some(connections) if connections > 0 => {
                         connected_at.get_or_insert_with(Instant::now);
+                        disconnected_since = None;
                         self.say(true, connections, None);
                     }
                     _ => {
                         *connected_at = None;
+                        disconnected_since.get_or_insert_with(Instant::now);
                         self.say(false, 0, Some("It holds no connection to Cloudflare yet.".into()));
                     }
                 }
+            }
+            if disconnected_since.is_some_and(|since| since.elapsed() >= stuck_limit) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ended::Exited("it stayed disconnected from Cloudflare".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         };
@@ -711,7 +793,8 @@ mod tests {
             Step::Route { id: "id".into(), name: "octet.example.com".into(), overwrite: true },
             Step::Cleanup { id: "id".into() },
             Step::Delete { id: "id".into() },
-            Step::Run { id: "id".into(), metrics: 4242 },
+            Step::Run { id: "id".into(), metrics: 4242, http2: false },
+            Step::Run { id: "id".into(), metrics: 4242, http2: true },
         ];
         std::env::set_var("TUNNEL_ORIGIN_CERT", "/elsewhere/cert.pem");
         for step in steps {
@@ -743,9 +826,21 @@ mod tests {
             assert_eq!(set("USERPROFILE"), Some(None));
         }
         std::env::remove_var("TUNNEL_ORIGIN_CERT");
-        let run =
-            words(&command(&place, Path::new("cloudflared"), &Step::Run { id: "id".into(), metrics: 4242 }));
+        let run = words(&command(
+            &place,
+            Path::new("cloudflared"),
+            &Step::Run { id: "id".into(), metrics: 4242, http2: false },
+        ));
         assert_eq!(&run[run.len() - 6..], ["--metrics", "127.0.0.1:4242", "--loglevel", "info", "run", "id"]);
+        let run_http2 = words(&command(
+            &place,
+            Path::new("cloudflared"),
+            &Step::Run { id: "id".into(), metrics: 4242, http2: true },
+        ));
+        assert_eq!(
+            &run_http2[run_http2.len() - 8..],
+            ["--metrics", "127.0.0.1:4242", "--loglevel", "info", "--protocol", "http2", "run", "id"]
+        );
         let create =
             words(&command(&place, Path::new("cloudflared"), &Step::Create { name: "octet-x".into() }));
         assert!(create.ends_with(&[
@@ -831,5 +926,32 @@ mod tests {
         // At most 12 lines, also from the lines of messages.
         let many = format!("{{\"message\":\"{}\"}}", vec!["m"; 20].join("\\n"));
         assert_eq!(said_lines(&many).matches('\n').count(), 12);
+    }
+
+    #[test]
+    fn protocol_tracker_flips_to_http2_only_on_three_outages_within_window() {
+        let base = Instant::now();
+        let window = Duration::from_secs(5 * 60);
+
+        // Two outages stay on default QUIC.
+        let mut tracker = ProtocolTracker::new(window);
+        assert!(!tracker.use_http2());
+        assert!(!tracker.record_outage(base));
+        assert!(!tracker.record_outage(base + Duration::from_secs(60)));
+        assert!(!tracker.use_http2());
+
+        // Third outage inside the 5-minute window flips permanently to HTTP/2.
+        assert!(tracker.record_outage(base + Duration::from_secs(299)));
+        assert!(tracker.use_http2());
+        // Subsequent outages keep HTTP/2 and do not report a second switch.
+        assert!(!tracker.record_outage(base + Duration::from_secs(300)));
+        assert!(tracker.use_http2());
+
+        // Three outages spread more than 5 minutes apart stay on QUIC.
+        let mut spread = ProtocolTracker::new(window);
+        assert!(!spread.record_outage(base));
+        assert!(!spread.record_outage(base + Duration::from_secs(180)));
+        assert!(!spread.record_outage(base + Duration::from_secs(301)));
+        assert!(!spread.use_http2());
     }
 }

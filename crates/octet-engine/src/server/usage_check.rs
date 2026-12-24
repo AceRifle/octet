@@ -261,6 +261,16 @@ impl Engine {
                     self.accounts_changed();
                 }
             }
+            Some(usage_check::Reading::UsageWindows { .. }) => {
+                // Successful check with zero quota buckets (e.g. Antigravity
+                // Google Workspace returning `SUCCESS` with `buckets: []`):
+                // clear signed_out / failed without marking failed or wiping
+                // any existing usage windows.
+                let cleared = self.usage_checks.signed_out.remove(id) | self.usage_checks.failed.remove(id);
+                if cleared {
+                    self.accounts_changed();
+                }
+            }
             Some(usage_check::Reading::Spend(spend)) => {
                 self.usage_checks.signed_out.remove(id);
                 self.usage_checks.failed.remove(id);
@@ -273,7 +283,7 @@ impl Engine {
                     self.accounts_changed();
                 }
             }
-            Some(usage_check::Reading::UsageWindows { .. }) | None => {
+            None => {
                 if awaited && self.usage_checks.failed.insert(id.to_string()) {
                     self.accounts_changed();
                 }
@@ -678,7 +688,7 @@ mod tests {
 
         // A second awaited no-reading tells nobody.
         wait_for(&mut engine, "a1");
-        engine.usage_checked("a1", Some(usage_check::Reading::UsageWindows { windows: Vec::new() }));
+        engine.usage_checked("a1", None);
         assert!(shown(&engine, "a1").usage_check_failed);
         assert_eq!(told(&mut rx), 0);
 
@@ -777,6 +787,30 @@ mod tests {
         engine.show_usage("th", &windows(10.0));
         assert!(!shown(&engine, "a1").signed_out);
         assert!(!shown(&engine, "a1").usage_check_failed);
+        assert_eq!(told(&mut rx), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_usage_windows_clears_marks_without_failing_or_wiping_usage() {
+        let (mut engine, mut rx) = engine();
+        let account = agy_account(&mut engine);
+        let existing = vec![RateWindow { name: "5 hour".into(), used_percent: Some(30.0), resets_at: None }];
+        engine.accounts[1].usage = existing.clone();
+        engine.usage_checks.signed_out.insert(account.id.clone());
+        engine.usage_checks.failed.insert(account.id.clone());
+        engine.usage_checks.asking.insert(account.id.clone());
+        engine
+            .usage_checks
+            .waiting
+            .push((Reply { conn: 1, id: 9, token: 0 }, HashSet::from([account.id.clone()])));
+
+        engine.usage_checked(&account.id, Some(usage_check::Reading::UsageWindows { windows: Vec::new() }));
+
+        let shown_agy =
+            engine.shown_accounts().into_iter().find(|a| a.id == account.id).expect("agy account");
+        assert!(!shown_agy.signed_out);
+        assert!(!shown_agy.usage_check_failed);
+        assert_eq!(engine.accounts[1].usage, existing);
         assert_eq!(told(&mut rx), 1);
     }
 }

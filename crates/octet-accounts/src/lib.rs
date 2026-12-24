@@ -38,11 +38,10 @@ pub fn sign_in(provider: &ProviderSpec, profile_dir: Option<&Path>, options: Sig
     let mut command = program.std_command();
     match provider.id {
         "claude" => {
-            command.env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT).args([
-                "auth",
-                "login",
-                "--claudeai",
-            ]);
+            if let Some(entrypoint) = octet_backend::claude::claude_entrypoint() {
+                command.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+            }
+            command.args(["auth", "login", "--claudeai"]);
         }
         "codex" => {
             command.arg("login");
@@ -104,9 +103,11 @@ async fn claude_identity(profile_dir: Option<&Path>) -> Result<Option<String>> {
     command
         .current_dir(std::env::temp_dir())
         .env("DISABLE_AUTOUPDATER", "1")
-        .env("CLAUDE_CODE_ENTRYPOINT", octet_backend::claude::CLAUDE_ENTRYPOINT)
         .args(["auth", "status", "--json"])
         .stdin(std::process::Stdio::null());
+    if let Some(entrypoint) = octet_backend::claude::claude_entrypoint() {
+        command.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+    }
     if let Some(profile) = profile_dir {
         command.env(CLAUDE.profile_env, profile);
     }

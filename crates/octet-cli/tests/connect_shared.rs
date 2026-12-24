@@ -245,3 +245,120 @@ async fn what_one_computer_has_is_on_the_others_within_seconds() {
     let agreed = std::fs::read_to_string(pc.connect_shared_file()).unwrap();
     assert!(agreed.contains("\"review\"") && agreed.contains("\"counter\""), "{agreed}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_synced_user_and_app_settings_follow_between_computers() {
+    use octet_core::model::LibraryKind;
+    use octet_core::proto::{DiffLayout, ListArrange};
+
+    let mut two = Two::start("shared-settings").await;
+    let (s, p) = (&mut two.s, &mut two.p);
+    soon("both links look at the shared settings", || async {
+        sharing(s) == "in_step" && sharing(p) == "in_step"
+    })
+    .await;
+
+    let srv_stay_before = s.client.settings().await.unwrap().stay_on;
+
+    // Change user & app settings on PC; they must sync to Server over Connect.
+    let mut pc_settings = p.client.settings().await.unwrap();
+    pc_settings.keep_awake = false;
+    pc_settings.claude_keeps_memory = true;
+    pc_settings.codex_shared = false;
+    pc_settings.provider_updates = false;
+    pc_settings.auto_update = false;
+    pc_settings.voice.language = Some("sv".into());
+    pc_settings.voice_languages = vec!["en".into(), "sv".into()];
+    pc_settings.finish_sound = false;
+    pc_settings.enter_steers = true;
+    pc_settings.shortcuts.insert("new_thread".into(), Some("Alt+N".into()));
+    pc_settings.shortcuts.insert("dictation".into(), None);
+    pc_settings.diff_layout = DiffLayout::Split;
+    pc_settings.list_arrange = ListArrange::Project;
+    pc_settings.show_archived = true;
+    pc_settings.search_archived = true;
+    // Machine-specific settings must NOT sync.
+    pc_settings.stay_on = !srv_stay_before;
+    pc_settings.start_with_computer = true;
+    pc_settings.local_mcp_servers.insert("pc-only".into());
+    p.client.set_settings(pc_settings).await.unwrap();
+
+    // Removing a built-in skill also syncs.
+    p.client.library_delete(LibraryKind::Skill, "tdd", None).await.unwrap();
+
+    soon("Server receives all synced settings from PC", || async {
+        let srv = s.client.settings().await.unwrap();
+        !srv.keep_awake
+            && srv.claude_keeps_memory
+            && !srv.codex_shared
+            && !srv.provider_updates
+            && !srv.auto_update
+            && srv.voice.language.as_deref() == Some("sv")
+            && srv.voice_languages == vec!["en", "sv"]
+            && !srv.finish_sound
+            && srv.enter_steers
+            && srv.shortcuts.get("new_thread") == Some(&Some("Alt+N".to_string()))
+            && srv.shortcuts.get("dictation") == Some(&None)
+            && srv.diff_layout == DiffLayout::Split
+            && srv.list_arrange == ListArrange::Project
+            && srv.show_archived
+            && srv.search_archived
+            && srv.removed_builtins.skills.contains("tdd")
+    })
+    .await;
+
+    let srv = s.client.settings().await.unwrap();
+    assert_eq!(srv.stay_on, srv_stay_before, "stay_on stays per-machine");
+    assert!(!srv.start_with_computer, "start_with_computer stays per-machine");
+    assert!(!srv.local_mcp_servers.contains("pc-only"), "local_mcp_servers stays per-machine");
+    assert!(s.client.skills(None).await.unwrap().iter().all(|skill| skill.name != "tdd"));
+
+    two.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_setting_override_on_one_computer_does_not_reset_other_computers() {
+    let two = Two::start("shared-overrides").await;
+    let (s, p) = (&two.s, &two.p);
+    soon("both links are in step", || async { sharing(s) == "in_step" && sharing(p) == "in_step" }).await;
+
+    // Computer A (Server) changes finish_sound to false; Computer B (PC) receives it.
+    let mut srv_settings = s.client.settings().await.unwrap();
+    srv_settings.finish_sound = false;
+    s.client.set_settings(srv_settings).await.unwrap();
+    soon("PC receives finish_sound = false from Server", || async {
+        !p.client.settings().await.unwrap().finish_sound
+    })
+    .await;
+
+    // Computer B marks finish_sound as a local override, flips finish_sound back to true
+    // locally, and also changes an un-overridden setting (enter_steers = true) so we can
+    // observe a full sync round-trip to Computer A.
+    let mut pc_settings = p.client.settings().await.unwrap();
+    pc_settings.local_setting_overrides.insert("finish_sound".into());
+    pc_settings.finish_sound = true;
+    pc_settings.enter_steers = true;
+    p.client.set_settings(pc_settings).await.unwrap();
+
+    soon("Server receives non-overridden enter_steers = true from PC", || async {
+        s.client.settings().await.unwrap().enter_steers
+    })
+    .await;
+    soon("both links are in step after override", || async {
+        sharing(s) == "in_step" && sharing(p) == "in_step"
+    })
+    .await;
+
+    // Computer A's finish_sound must remain false (NOT reset/deleted by PC's local override),
+    // and Computer B keeps its own local finish_sound = true.
+    let srv_after = s.client.settings().await.unwrap();
+    let pc_after = p.client.settings().await.unwrap();
+    assert!(!srv_after.finish_sound, "PC local override must not reset finish_sound on Server");
+    assert!(
+        !srv_after.local_setting_overrides.contains("finish_sound"),
+        "local_setting_overrides itself must never sync"
+    );
+    assert!(pc_after.finish_sound, "PC keeps its local finish_sound value");
+
+    two.finish().await;
+}

@@ -36,6 +36,7 @@ ratatui.workspace = true
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 unicode-width = "0.2"
 # A server's passphrase is wiped from memory once used (`project_servers.rs`).

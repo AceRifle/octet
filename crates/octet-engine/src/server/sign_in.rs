@@ -106,7 +106,7 @@ impl Engine {
                     let theirs = provider_name(&existing.provider).unwrap_or(&existing.provider);
                     bail!("“{}” is a {theirs} account, not a {} one.", existing.label, spec.name);
                 }
-                Some((existing.id.clone(), existing.profile_dir.clone()))
+                Some((existing.id.clone(), existing.profile_dir.clone(), existing.identity.clone()))
             }
             None => {
                 if let Some(id) = &wanted {
@@ -147,17 +147,18 @@ impl Engine {
         }
 
         let id = octet_core::new_id();
-        let (account, profile_dir, again) = match again_target {
-            Some((existing_id, existing_profile)) => {
+        let (account, profile_dir, again, again_email) = match again_target {
+            Some((existing_id, existing_profile, existing_identity)) => {
                 let profile_dir = (!shared_login).then_some(existing_profile).flatten();
-                (existing_id.clone(), profile_dir, Some(existing_id))
+                let email = existing_identity.as_deref().and_then(email_from_identity);
+                (existing_id.clone(), profile_dir, Some(existing_id), email)
             }
             None => {
                 let account = octet_core::new_id();
                 // (The login's folder is never named after an id from elsewhere.) A
                 // program with one sign-in for the computer keeps it where it keeps it.
                 let profile_dir = (!shared_login).then(|| self.paths.profile_dir(&account));
-                (account, profile_dir, None)
+                (account, profile_dir, None, None)
             }
         };
         let scratch = self.paths.root().join("sign-in").join(&id);
@@ -186,6 +187,7 @@ impl Engine {
                     scratch: &scratch,
                     helper: &helper,
                     temp_root: &temp_root,
+                    email: again_email.as_deref(),
                 };
                 let ran = guided::run(spec, folders, device, code_free, heard, tell).await;
                 // The program says it went through; whether somebody is in
@@ -560,3 +562,41 @@ impl Engine {
 const FOLDER_NOTE: &str = "folder";
 /// How long a vendor's program gets to be stopped when the engine leaves.
 const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Extract a clean email address from an account's stored `identity` string
+/// (such as `"me@example.com (max)"` or `"me@example.com"`), returning `None`
+/// if no valid email token is present.
+fn email_from_identity(identity: &str) -> Option<String> {
+    let head = identity.split(" (").next().unwrap_or(identity).trim();
+    if !head.is_empty()
+        && head.contains('@')
+        && !head.starts_with('-')
+        && !head.chars().any(char::is_whitespace)
+    {
+        return Some(head.to_string());
+    }
+    identity
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | ',' | ';')))
+        .find(|tok| {
+            !tok.is_empty()
+                && tok.contains('@')
+                && !tok.starts_with('-')
+                && !tok.chars().any(char::is_whitespace)
+        })
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_from_identity_trims_plan_suffix_and_rejects_non_emails() {
+        assert_eq!(email_from_identity("me@example.com (max)").as_deref(), Some("me@example.com"));
+        assert_eq!(email_from_identity("me@example.com").as_deref(), Some("me@example.com"));
+        assert_eq!(email_from_identity("Alice <alice@example.com>").as_deref(), Some("alice@example.com"));
+        assert_eq!(email_from_identity("signed in"), None);
+        assert_eq!(email_from_identity("-flag@example.com"), None);
+    }
+}

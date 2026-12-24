@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { alertPrefsOf, createDesktopActiveThrottle, DEFAULT_ALERT_PREFS } from "./alertcontrols";
+import {
+  alertPrefsOf,
+  alertPresetOf,
+  applyAlertPreset,
+  createDesktopActiveThrottle,
+  DEFAULT_ALERT_PREFS,
+} from "./alertcontrols";
 import { threadMenu, type ThreadFacts } from "./threadmenu";
 
 const BASE_FACTS: ThreadFacts = {
@@ -41,6 +47,36 @@ describe("alertPrefsOf", () => {
       out_of_usage: true,
       quiet_at_desktop: false,
     });
+  });
+});
+
+describe("alertPresetOf & applyAlertPreset", () => {
+  it("identifies all, needs_you, off, and custom presets", () => {
+    expect(alertPresetOf(true, DEFAULT_ALERT_PREFS)).toBe("all");
+    expect(alertPresetOf(true, { ...DEFAULT_ALERT_PREFS, quiet_at_desktop: false })).toBe("all");
+    expect(alertPresetOf(true, { ...DEFAULT_ALERT_PREFS, finished: false })).toBe("needs_you");
+    expect(alertPresetOf(false, DEFAULT_ALERT_PREFS)).toBe("off");
+    expect(alertPresetOf(false, { ...DEFAULT_ALERT_PREFS, approval: false })).toBe("off");
+    expect(alertPresetOf(true, { ...DEFAULT_ALERT_PREFS, approval: false })).toBe("custom");
+    expect(alertPresetOf(true, { ...DEFAULT_ALERT_PREFS, finished: false, failed: false })).toBe("custom");
+  });
+
+  it("applies presets without clobbering quiet_at_desktop", () => {
+    const allPatch = applyAlertPreset("all");
+    expect(allPatch).toEqual({
+      notifications: true,
+      alert_prefs: { finished: true, approval: true, failed: true, out_of_usage: true },
+    });
+    expect("quiet_at_desktop" in (allPatch.alert_prefs ?? {})).toBe(false);
+
+    const needsYouPatch = applyAlertPreset("needs_you");
+    expect(needsYouPatch).toEqual({
+      notifications: true,
+      alert_prefs: { finished: false, approval: true, failed: true, out_of_usage: true },
+    });
+    expect("quiet_at_desktop" in (needsYouPatch.alert_prefs ?? {})).toBe(false);
+
+    expect(applyAlertPreset("off")).toEqual({ notifications: false });
   });
 });
 

@@ -52,6 +52,26 @@ impl Engine {
             .filter(|model| !model.trim().is_empty())
     }
 
+    /// Resolve a sub-agent model string against `Settings::router_tiers`
+    /// (`"tier/fast"` or `"fast"`, matched ASCII case-insensitively).
+    pub(super) fn resolve_router_tier(&self, raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        let stripped = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("tier/") {
+            trimmed[5..].trim()
+        } else {
+            trimmed
+        };
+        if stripped.is_empty() {
+            return None;
+        }
+        self.settings
+            .router_tiers
+            .iter()
+            .find(|(tier, _)| tier.eq_ignore_ascii_case(stripped))
+            .map(|(_, target)| target.trim())
+            .filter(|target| !target.is_empty())
+    }
+
     pub(super) fn agents(&self, project_dir: Option<&Path>) -> Vec<AgentInfo> {
         self.load_agents(project_dir).iter().map(|agent| agent.info(self.agent_model(&agent.name))).collect()
     }
@@ -87,12 +107,14 @@ impl Engine {
             None => None,
         };
 
-        // Which model: what was asked for in this call, else the user's
-        // setting for the agent, else what the agent's file says, else the
-        // same as the thread that is handing the job over.
+        // Which model: what was asked for in this call (resolving any
+        // `router_tiers` name first), else the user's setting for the agent,
+        // else what the agent's file says, else the same as the parent thread.
         let catalogs = self.catalog_list();
+        let requested_model =
+            wanted(model).map(|raw| self.resolve_router_tier(&raw).map(str::to_string).unwrap_or(raw));
         let chosen =
-            wanted(model).or_else(|| agent.as_ref().and_then(|a| self.agent_model(&a.name).cloned()));
+            requested_model.or_else(|| agent.as_ref().and_then(|a| self.agent_model(&a.name).cloned()));
         let choice = match chosen {
             Some(text) => Some(resolve_choice(&catalogs, &self.profiles, &text)?),
             // An agent file may name a model of a provider that is not
@@ -163,6 +185,8 @@ impl Engine {
             side_of: None,
             side_history_seq: None,
             muted: false,
+            failed_over_from: None,
+            last_turn_completed_at: None,
         };
         let id = meta.id.clone();
         let title = meta.title.clone();
@@ -180,6 +204,7 @@ impl Engine {
             note: None,
             by_octet: false,
             hold: false,
+            wait_for_helpers: false,
         };
         self.command_runner(&id, brief, true)?;
         self.helper_watch.insert(

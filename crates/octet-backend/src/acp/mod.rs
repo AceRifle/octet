@@ -453,6 +453,42 @@ struct Waiting {
     options: Value,
 }
 
+/// Antigravity's per-request inline media budget (24 MiB base64).
+#[allow(dead_code)]
+const AGY_INLINE_MEDIA_LIMIT: usize = 24 * 1024 * 1024;
+/// Conservative raw-byte cap (18 MiB raw ≈ 24 MiB base64) so inline images
+/// and embedded text files never exceed Antigravity's 24 MiB inline budget
+/// and poison the session.
+const AGY_INLINE_RAW_LIMIT: usize = 18 * 1024 * 1024;
+
+/// Enforce Antigravity's inline media budget on `blocks`, keeping the leading
+/// text block (which already lists every attached file's path).
+/// Returns `(kept_blocks, skipped_count)`.
+fn enforce_agy_inline_budget(blocks: Vec<Value>, raw_limit: usize) -> (Vec<Value>, usize) {
+    let mut kept = Vec::with_capacity(blocks.len());
+    let mut used = 0usize;
+    let mut skipped = 0usize;
+    for block in blocks {
+        let bytes = match block["type"].as_str() {
+            // `image.data` is base64 (4 chars ≈ 3 raw bytes).
+            Some("image") => block["data"].as_str().map(|d| (d.len() * 3) / 4).unwrap_or(0),
+            Some("resource") => block["resource"]["text"].as_str().map(str::len).unwrap_or(0),
+            Some("resource_link") => block["size"].as_u64().unwrap_or(0) as usize,
+            _ => {
+                kept.push(block);
+                continue;
+            }
+        };
+        if used.saturating_add(bytes) > raw_limit {
+            skipped += 1;
+        } else {
+            used = used.saturating_add(bytes);
+            kept.push(block);
+        }
+    }
+    (kept, skipped)
+}
+
 impl AcpBackend {
     pub async fn spawn(spec: &'static ProviderSpec, config: SessionConfig, out: OutTx) -> Result<Self> {
         let mut connection =
@@ -572,6 +608,17 @@ impl AcpBackend {
         if self.takes_files {
             prompt.extend(attach::embedded(attachments).await);
         }
+        if self.spec.id == crate::provider::ANTIGRAVITY.id {
+            let (filtered, skipped) = enforce_agy_inline_budget(prompt, AGY_INLINE_RAW_LIMIT);
+            if skipped > 0 {
+                self.emit(EventKind::Info {
+                    text: "Some attached files were left as file paths instead of being embedded inline \
+                           to stay within Antigravity's 24 MB inline limit."
+                        .into(),
+                });
+            }
+            return filtered;
+        }
         prompt
     }
 
@@ -635,8 +682,13 @@ async fn apply_settings(
     }
     // Effort and mode are wishes: a program that will not take them still
     // works. The thread's own effort, else the level a kept variant names.
+    // On `session/resume`, some ACP servers (e.g. Antigravity) omit
+    // `configOptions`; re-apply `thought_level` directly so resumed sessions
+    // keep their configured effort.
     let effort = config.target.effort.as_deref().or(wanted.level.as_deref());
-    if let Some(change) = settings::effort_change(&answer, effort) {
+    let effort_change = settings::effort_change(&answer, effort)
+        .or_else(|| settings::resume_effort_fallback(&answer, effort, config.resume.is_some()));
+    if let Some(change) = effort_change {
         let _ = set(rpc, session, &mut answer, change).await;
     }
     let plan = config.permission == PermissionMode::Plan;
@@ -1321,5 +1373,28 @@ mod tests {
         // Being stopped: cancelled.
         shared.lock().unwrap().interrupted = true;
         assert_eq!(ask_form(&json!(6), &form, &shared), Err(json!({ "action": "cancel" })));
+    }
+
+    #[test]
+    fn antigravity_inline_media_budget_skips_overflowing_attachments_and_keeps_text() {
+        assert_eq!(AGY_INLINE_MEDIA_LIMIT, 24 * 1024 * 1024);
+        assert_eq!(AGY_INLINE_RAW_LIMIT, 18 * 1024 * 1024);
+
+        let text = json!({ "type": "text", "text": "hello\nAttached files:\n- big.png" });
+        // 100 base64 chars ≈ 75 raw bytes; 120 base64 chars ≈ 90 raw bytes.
+        let img1 = json!({ "type": "image", "data": "A".repeat(100), "mimeType": "image/png" });
+        let img2 = json!({ "type": "image", "data": "B".repeat(120), "mimeType": "image/png" });
+        let small_txt = json!({
+            "type": "resource",
+            "resource": { "uri": "file:///a.txt", "mimeType": "text/plain", "text": "0123456789" }
+        });
+
+        let (kept, skipped) =
+            enforce_agy_inline_budget(vec![text.clone(), img1.clone(), img2, small_txt.clone()], 100);
+        assert_eq!(skipped, 1);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0], text);
+        assert_eq!(kept[1], img1);
+        assert_eq!(kept[2], small_txt);
     }
 }

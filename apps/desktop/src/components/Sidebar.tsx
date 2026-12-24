@@ -13,7 +13,7 @@ import {
 } from "react";
 
 import { toLookAt, toLookAtWords } from "../lib/automations";
-import { CARRY_ON, notWaiting, rowMark, rowWords } from "../lib/carryon";
+import { CARRY_ON, notWaiting, rowMark, rowWords, threadNeedsSignIn } from "../lib/carryon";
 import { agoShort, pathShown, STATUS_WORD } from "../lib/format";
 import { isImeEvent } from "../lib/ime";
 import { groupThreads, markedParts, SEARCH_MIN, type ThreadRowData } from "../lib/library";
@@ -33,14 +33,19 @@ import {
   type FoundHit,
 } from "../lib/machines";
 import {
+  accountsOf,
   askForFolder,
   asksQuestion,
   canProjectRelocate,
+  chooseListArrange,
   chooseMachineFilter,
+  chooseSearchArchived,
+  chooseShowArchived,
   getState,
   isUnread,
   loadArchived,
   machineFilterNow,
+  moveThreadProject,
   newConversation,
   newThread,
   noneOn,
@@ -75,11 +80,10 @@ import { atTheComputer, onPhone } from "../lib/phone";
 import { branchTitle } from "../lib/pullrequests";
 import {
   ARRANGE_CHOICES,
-  arrangeKept,
   cardState,
   hideList,
-  keepArrange,
   latestFirst,
+  listArrange,
   listHidden,
   projectMark,
   providerWord,
@@ -279,6 +283,16 @@ export function ThreadCard({
   ]
     .filter(Boolean)
     .join(" ");
+  const canRelocate = useStore((all) => canProjectRelocate(all, meta.id));
+  const draggable =
+    !sub &&
+    !meta.archived &&
+    meta.parent === null &&
+    meta.workspace == null &&
+    meta.status !== "running" &&
+    meta.status !== "waiting_approval" &&
+    canRelocate;
+
   return (
     // A click anywhere on the card opens the thread; the keyboard and a screen reader use its button.
     // (What a right-click on it offers: the thread's menu, see ContextMenu.)
@@ -286,6 +300,15 @@ export function ThreadCard({
       className={classes}
       style={sub ? { marginLeft: 14 * depth } : undefined}
       data-thread-id={meta.id}
+      draggable={draggable || undefined}
+      onDragStart={
+        draggable
+          ? (event) => {
+              event.dataTransfer.setData("application/x-octet-thread", meta.id);
+              event.dataTransfer.effectAllowed = "move";
+            }
+          : undefined
+      }
       onClick={() => (onOpen !== undefined ? onOpen() : selectThread(meta.id))}
     >
       <button
@@ -671,10 +694,38 @@ function GroupHead({
   const change = useStore((state) => changesProjects(state, where));
   const relocate = useStore((state) => !none && where === null && canProjectRelocate(state, where) && changesProjects(state, where)) && atTheComputer();
   const machineName = useStore((state) => (where === null ? null : (state.machines[where]?.name ?? null)));
+  const canDrop = useStore((state) => !none && !gone && canProjectRelocate(state, where));
+  const [dropOver, setDropOver] = useState(false);
   const path = none ? "" : pathShown(project, home, homeShort);
   return (
     <header
-      className={`project-head ${gone ? "project-head-gone" : ""}`}
+      className={`project-head ${gone ? "project-head-gone" : ""} ${dropOver ? "project-head-drop-over" : ""}`}
+      onDragOver={
+        canDrop
+          ? (event) => {
+              if (!event.dataTransfer.types.includes("application/x-octet-thread")) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+              if (!dropOver) setDropOver(true);
+            }
+          : undefined
+      }
+      onDragLeave={canDrop ? () => setDropOver(false) : undefined}
+      onDrop={
+        canDrop
+          ? (event) => {
+              setDropOver(false);
+              const tid = event.dataTransfer.getData("application/x-octet-thread");
+              if (!tid) return;
+              event.preventDefault();
+              const st = getState();
+              const current = st.threads[tid];
+              if (current !== undefined && (st.home[tid] ?? null) === where && current.meta.project_dir !== project) {
+                void moveThreadProject(tid, project);
+              }
+            }
+          : undefined
+      }
       title={
         none
           ? "Threads that are just a conversation, each in an empty folder of its own"
@@ -842,15 +893,13 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
   const awaited = Object.values(machines).filter(
     (machine) => !machine.ready && (filter === ALL || filter === machine.id),
   );
-  const [arrange, setArrange] = useState<Arrange>(arrangeKept);
+  const arrange = useSyncExternalStore(listArrange.subscribe, listArrange.get, listArrange.get);
   const chooseArrange = (next: Arrange) => {
-    setArrange(next);
-    keepArrange(next);
+    chooseListArrange(next);
   };
-  const [showArchived, setShowArchivedState] = useState(() => remembered("octet.showArchived") === "1");
+  const showArchived = useStore((state) => state.showArchived);
   const setShowArchived = (next: boolean) => {
-    setShowArchivedState(next);
-    remember("octet.showArchived", next ? "1" : "");
+    chooseShowArchived(next);
   };
   const archivedKept = useStore((state) => state.archivedThreads);
   useEffect(() => {
@@ -949,10 +998,9 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
 
   // ── search ──
   const [query, setQuery] = useState("");
-  const [alsoArchived, setAlsoArchivedState] = useState(() => remembered("octet.searchArchived") === "1");
+  const alsoArchived = useStore((state) => state.searchArchived);
   const setAlsoArchived = (next: boolean) => {
-    setAlsoArchivedState(next);
-    remember("octet.searchArchived", next ? "1" : "");
+    chooseSearchArchived(next);
   };
   /** What was found for `found.query` so far; `null` until something has answered. */
   const [found, setFound] = useState<{ query: string; found: Found } | null>(null);
@@ -1113,6 +1161,23 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
             }}
             onBringIn={atTheComputer() ? () => setImporting(true) : null}
           />
+          {arrange === "project" && orderedGroups.length > 1 && (() => {
+            const allCollapsed = orderedGroups.every(({ group }) => collapsed[group.project] === true);
+            const toggleAll = () => {
+              const next: Record<string, boolean> = { ...collapsed };
+              for (const { group } of orderedGroups) next[group.project] = !allCollapsed;
+              setCollapsed(next);
+            };
+            return (
+              <IconButton
+                icon={allCollapsed ? "down" : "up"}
+                size={14}
+                label={allCollapsed ? "Expand all projects" : "Collapse all projects"}
+                className="list-tool"
+                onClick={toggleAll}
+              />
+            );
+          })()}
           <NewInFolder />
           <IconButton
             icon="compose"
@@ -1205,6 +1270,7 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
         </div>
       ) : (
         <div className="thread-list">
+          <NeedsYouPanel />
           {nothing && (
             <div className="sidebar-empty">
               <p>
@@ -1383,5 +1449,63 @@ export function Sidebar({ away = false, hidden = false }: { away?: boolean; hidd
       </div>
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
     </nav>
+  );
+}
+
+/**
+ * Sticky "Needs you · N" panel pinned at the top of the scrolling thread list
+ * whenever any non-archived thread needs approval, an answer, or a sign-in.
+ */
+export function NeedsYouPanel() {
+  const threads = useStore((state) => state.threads);
+  const home = useStore((state) => state.home);
+  const machines = useStore((state) => state.machines);
+  const capabilities = useStore((state) => state.capabilities);
+  const accounts = useStore((state) => state.accounts);
+  const transcripts = useStore((state) => state.transcripts);
+  const items = useMemo(() => {
+    const snapshot = { threads, home, machines, capabilities, accounts, transcripts } as State;
+    const out: { id: string; title: string; reason: "Approval" | "Question" | "Signed out" }[] = [];
+    for (const thread of Object.values(threads)) {
+      const meta = thread.meta;
+      if (meta.archived || meta.side_of != null) continue;
+      const machineId = home[meta.id] ?? null;
+      const machine = machineId !== null ? machines[machineId] : undefined;
+      const caps = machine === undefined ? capabilities : (machine.capabilities ?? null);
+      const accts = accountsOf(snapshot, machineId);
+      if (asksQuestion(snapshot, meta.id, meta)) {
+        out.push({ id: meta.id, title: meta.title, reason: "Question" });
+      } else if (meta.status === "waiting_approval") {
+        out.push({ id: meta.id, title: meta.title, reason: "Approval" });
+      } else if (threadNeedsSignIn(meta, accts, caps) !== null) {
+        out.push({ id: meta.id, title: meta.title, reason: "Signed out" });
+      }
+    }
+    return out;
+  }, [threads, home, machines, capabilities, accounts, transcripts]);
+  const selected = useStore((state) => (state.view === "chat" ? state.selected : null));
+  if (items.length === 0) return null;
+  return (
+    <section className="needs-you-panel" aria-label={`Needs you (${items.length})`}>
+      <div className="needs-you-head">
+        <span className="needs-you-dot" aria-hidden="true" />
+        <span className="needs-you-title">Needs you · {items.length}</span>
+      </div>
+      <ul className="needs-you-list">
+        {items.map((item) => (
+          <li key={item.id}>
+            <button
+              type="button"
+              className={`needs-you-item ${selected === item.id ? "needs-you-item-active" : ""}`}
+              onClick={() => selectThread(item.id)}
+              title={`${item.title} — ${item.reason}`}
+            >
+              <span className="needs-you-name">{item.title}</span>
+              <span className="needs-you-badge">{item.reason}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

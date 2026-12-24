@@ -808,6 +808,61 @@ async fn the_hub_keeps_the_tunnel_running_and_leaves_none_behind() {
     site.finish().await;
 }
 
+/// Stuck-connection watchdog kills a tunnel that stays at 0 ready connections,
+/// and 3 outages within the window switch `cloudflared` from QUIC to HTTP/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stuck_tunnel_is_restarted_and_falls_back_to_http2_after_three_outages() {
+    let mut site = Site::start("publish-http2-fallback").await;
+    site.set("OCTET_CLOUDFLARE_STUCK_SECS", "1");
+    site.set("OCTET_CLOUDFLARE_OUTAGE_WINDOW_SECS", "60");
+    site.set_up().await;
+    site.ok(&["connect", "publish", NAME, "--yes"]).await;
+    assert_eq!(site.runs().len(), 1);
+
+    // Make /ready report 0 connections: the watchdog kills and restarts the
+    // tunnel 3 times, then switches the 4th run to `--protocol http2`.
+    site.cue("run-never-connects", Some(""));
+    soon("cloudflared to fall back to HTTP/2", || async { site.runs().len() >= 4 }).await;
+
+    let run_calls: Vec<Value> = site.calls().into_iter().filter(|call| kind(call) == "run").collect();
+    assert!(run_calls.len() >= 4, "{run_calls:?}");
+    let args_of = |call: &Value| -> Vec<String> {
+        call["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+    };
+    for (idx, call) in run_calls[..3].iter().enumerate() {
+        let args = args_of(call);
+        assert!(call["refused"].is_null(), "run {idx} refused: {call}");
+        assert!(!args.iter().any(|a| a == "--protocol"), "run {idx} should use default QUIC: {args:?}");
+    }
+    let fourth = &run_calls[3];
+    assert!(fourth["refused"].is_null(), "run 4 refused: {fourth}");
+    let fourth_args = args_of(fourth);
+    let proto_pos = fourth_args
+        .iter()
+        .position(|a| a == "--protocol")
+        .unwrap_or_else(|| panic!("run 4 missing --protocol: {fourth_args:?}"));
+    assert_eq!(fourth_args.get(proto_pos + 1).map(String::as_str), Some("http2"), "{fourth_args:?}");
+    assert_eq!(fourth_args.get(proto_pos + 2).map(String::as_str), Some("run"), "{fourth_args:?}");
+
+    let log = std::fs::read_to_string(site.paths().logs_dir().join("hub.log")).unwrap();
+    assert!(log.contains("it stayed disconnected from Cloudflare"), "{log}");
+    assert!(
+        log.contains("the tunnel dropped 3 times in 5 minutes; switching cloudflared to HTTP/2"),
+        "{log}"
+    );
+
+    // Allow connections again: the HTTP/2 run connects cleanly.
+    site.cue("run-never-connects", None);
+    soon("HTTP/2 tunnel to connect", || async {
+        site.run(&["connect", "status"]).await.1.contains("the tunnel is connected (4 connections)")
+    })
+    .await;
+
+    site.ok(&["connect", "unpublish", "--yes"]).await;
+    site.none_running().await;
+    site.finish().await;
+}
+
 /// Item 6: `octet connect remove` and `octet uninstall` take back what is
 /// published, say what is left at Cloudflare, and remove the program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

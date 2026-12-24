@@ -104,6 +104,10 @@ export interface ThreadMeta {
   side_history_seq?: number | null;
   /** Alerts for this thread are muted (capability `alert_controls`). Missing from an older engine: not muted. */
   muted?: boolean;
+  /** Primary row target this Model Profile thread failed over from due to rate limits. */
+  failed_over_from?: Target | null;
+  /** When the most recent completed turn finished (ISO 8601). Cleared on compaction or clear. */
+  last_turn_completed_at?: string | null;
 }
 
 /**
@@ -147,6 +151,16 @@ export interface Automation {
   effort?: string | null;
   /** Why the latest run was skipped or failed, if any. */
   last_error?: string | null;
+  /** Optional shell command run before launching a scheduled run; non-zero exit skips at 0 tokens. */
+  gate_command?: string | null;
+  /** When true, a reply ending with `OCTET_QUIET` stays unread=false, archived (unless reused), and silent. */
+  quiet_if_unchanged?: boolean;
+  /** When true, pin the latest run's thread and unpin prior threads of this automation. */
+  single_pin?: boolean;
+  /** When true (for a specific model target), auto-upgrade to the newest model in the same family. */
+  follow_model?: boolean;
+  /** When a scheduled run was last skipped at 0 tokens by `gate_command`. */
+  last_gate_skipped_at?: string | null;
 }
 
 /** One changed file. `status` is `added`, `modified`, `deleted` or `renamed`. */
@@ -202,6 +216,8 @@ export interface QueuedMessage {
   by_octet?: boolean;
   /** When the message was put in the queue (ISO 8601). Missing from older engines/queues. */
   queued_at?: string | null;
+  /** Hold this queued message until both the main thread and all active child sub-agents finish (capability `hard_queue`). */
+  wait_for_helpers?: boolean;
 }
 
 /** A file that goes with a message. `kind` is decided from the file's extension. */
@@ -229,6 +245,8 @@ export interface McpServerInfo {
   enabled: boolean;
   /** A project's server that is not started until the user allows that project's file. */
   needs_trust: boolean;
+  /** Start this stdio server immediately instead of waiting for the first tool call. */
+  eager?: boolean;
 }
 
 export interface Usage {
@@ -423,6 +441,8 @@ export interface Settings {
   /** Which alert kinds to send and whether to pause phone alerts while active at this computer (capability `alert_controls`). Shared. */
   alert_prefs?: Partial<AlertPrefs>;
   keep_awake: boolean;
+  /** Only keep the computer awake while plugged into AC power. Shared. Missing: off. */
+  keep_awake_on_ac_only?: boolean;
   sub_agents: boolean;
   agent_models: Record<string, string>;
   /** Skills that are switched off, by name. Missing from an older engine: none. */
@@ -461,8 +481,10 @@ export interface Settings {
   claude_keeps_memory?: boolean;
   /** The Codex accounts on this computer share their conversations (capability `codex_shared`). Per machine, never shared. Missing from an older engine: on. */
   codex_shared?: boolean;
-  /** Octet looks for new versions of the AI programs (capability `provider_updates`). Per machine, never shared. Missing from an older engine: on. */
+  /** Octet looks for new versions of the AI programs (capability `provider_updates`). Shared. Missing from an older engine: on. */
   provider_updates?: boolean;
+  /** Automatically update idle AI programs (Claude Code, Codex) once a new release has been out for 24 hours. Opt-in (false by default). Shared. */
+  auto_update_providers?: boolean;
   /** Keep Octet itself up to date automatically on this computer (capability `self_update`). Per machine, never shared. Missing from an older engine: on. */
   auto_update?: boolean;
   /** Extra folders linked to a project as read context, keyed by project folder path (capability `extra_dirs`). Per machine, never shared. */
@@ -471,6 +493,38 @@ export interface Settings {
   auto_compact_percent?: number | null;
   /** Per-provider overrides for auto-compact fullness (null = off, number = 50..=95). Shared. */
   auto_compact_by_provider?: Record<string, number | null>;
+  /** Play a short chime when a thread finishes an answer (capability `synced_app_settings`). Shared. Missing: on. */
+  finish_sound?: boolean;
+  /** While the AI is working, Enter steers and Ctrl+Enter queues (capability `synced_app_settings`). Shared. Missing: off. */
+  enter_steers?: boolean;
+  /** Custom keyboard shortcut overrides (`id -> combo` or `null` for unassigned; capability `synced_app_settings`). Shared. */
+  shortcuts?: Record<string, string | null>;
+  /** How file diffs are laid out (`inline` or `split`; capability `synced_app_settings`). Shared. Missing: inline. */
+  diff_layout?: "inline" | "split";
+  /** How the sidebar thread list is ordered (`latest` or `project`; capability `synced_app_settings`). Shared. Missing: latest. */
+  list_arrange?: "latest" | "project";
+  /** Whether archived threads are shown in the sidebar (capability `synced_app_settings`). Shared. Missing: off. */
+  show_archived?: boolean;
+  /** Whether thread search includes archived threads (capability `synced_app_settings`). Shared. Missing: off. */
+  search_archived?: boolean;
+  /** Languages spoken for dictation (short codes like `en`, `sv`; capability `synced_app_settings`). Shared. */
+  voice_languages?: string[];
+  /** Interrupt running tools immediately when steering a Claude Code turn instead of queuing until the current step finishes. Shared. */
+  fast_steer?: boolean;
+  /** Named model tiers for sub-agents (`tier/<name>` -> `profile/<alias>` or `provider/model`). Shared. */
+  router_tiers?: Record<string, string>;
+  /** Automatically return a failed-over Model Profile thread to row 0 once its primary account's limit resets (+60s grace). Shared. */
+  failover_return_to_primary?: boolean;
+  /** Shared setting names that this computer keeps locally instead of syncing through Connect. Strictly per-machine. */
+  local_setting_overrides?: string[];
+  /** Automatic GitHub account selection by lowercased GitHub owner/org name (`owner -> github_account_id`). Shared. */
+  github_owner_rules?: Record<string, string>;
+  /** Default model/effort target for opening new side questions (`null`/omitted falls back to parent thread). Shared. */
+  side_question_target?: Target | null;
+  /** Starred/favorite model keys (`"provider/model"`, max 32) floated to top of model picker. Shared. */
+  favorite_models?: string[];
+  /** Resize pasted/dropped images larger than 2048px on the longest edge before sending. Shared. */
+  resize_images?: boolean;
 }
 
 /** Local paths split into existing files and existing folders. */
@@ -687,7 +741,7 @@ export type Request =
   | { thread_subscribe: { thread: string; from_seq: number } }
   | { thread_unsubscribe: { thread: string } }
   /** `attachments`: absolute paths of files that exist; left out when there are none. */
-  | { send: { thread: string; text: string; attachments?: string[] } }
+  | { send: { thread: string; text: string; attachments?: string[]; wait_for_helpers?: boolean } }
   | { steer: { thread: string; queue_id?: number | null; text?: string | null; attachments?: string[] } }
   | { dequeue: { thread: string; queue_id: number } }
   /** Let a held queue go on (capability `queue_held`). Refused when nothing is held. */
@@ -726,6 +780,8 @@ export type Request =
   | { project_extra_dirs_set: { project_dir: string; dirs: string[] } }
   /** Move an idle thread (without its own git worktree copy) to another project folder (capability `project_relocate`). */
   | { thread_move_project: { thread: string; project_dir: string } }
+  /** Move an idle folder-mode thread into its own git worktree copy (capability `promote_worktree`). */
+  | { thread_promote_worktree: { thread: string } }
   /** Re-point a project whose folder moved on disk from `from` to `to` (capability `project_relocate`). */
   | { project_relocate: { from: string; to: string } }
   /** The projects of this computer, answered `{ projects }` (capability `project_pages`). */
@@ -1094,6 +1150,11 @@ export type Request =
    * (answers with `pull_request_rerun`). Needs the capability `pr_extras`.
    */
   | { pull_request_rerun_failed: { thread: string; run_ids: string[] } }
+  /**
+   * Fetch bounded failing CI check log output for a GitHub Actions workflow run
+   * (answers with `pr_check_log`). Needs the capability `pr_check_logs`.
+   */
+  | { pr_check_log: { thread: string; run_id: number } }
   /**
    * The subscriptions' programs on that computer: their versions, the newest
    * ones and how each is updated, as the engine knows them now (answers with
@@ -1525,6 +1586,8 @@ export type Capability =
   | "queue_held"
   | "queue_edit"
   | "clear"
+  | "synced_app_settings"
+  | "hard_queue"
   | "mirror";
 
 /** The `info` line written right after every `cleared` event (`octet-core`: `event::CLEARED_TEXT`). */
@@ -1819,6 +1882,8 @@ export type Response =
   | { pull_request_details: PullRequestDetails }
   /** How many failed workflow runs were asked to re-run (`pull_request_rerun_failed`). */
   | { pull_request_rerun: { count?: number } }
+  /** Bounded failing CI check log output (`pr_check_log`). */
+  | { pr_check_log: { log?: string; truncated?: boolean } }
   /** The subscriptions' programs on that computer (`provider_versions`). */
   | { provider_versions: { found?: ProviderVersion[] } }
   /** Octet's own update status on that computer (`octet_update_check`, `octet_update`). */

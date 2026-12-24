@@ -130,6 +130,7 @@ function ServerDialog({
   const [kind, setKind] = useState<ServerKind>(original?.kind ?? "stdio");
   const [commandLine, setCommandLine] = useState(original?.kind === "stdio" ? original.summary : "");
   const [url, setUrl] = useState(original?.kind === "http" ? original.summary : "");
+  const [eager, setEager] = useState(original?.kind === "stdio" && original.eager === true);
   // The names of the saved values are known, the values are not: they start out empty.
   const [pairs, setPairs] = useState<Pair[]>(() => (original?.env_keys ?? []).map((key) => ({ key, value: "" })));
   const [shown, setShown] = useState(false);
@@ -149,7 +150,7 @@ function ServerDialog({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (saving) return;
-    const made = serverInput({ name, kind, commandLine, url, pairs }, taken);
+    const made = serverInput({ name, kind, commandLine, url, pairs, eager }, taken);
     if ("problem" in made) {
       setProblem(made.problem);
       return;
@@ -220,24 +221,35 @@ function ServerDialog({
         </fieldset>
 
         {stdio ? (
-          <label className="field">
-            <span className="field-label">The command that starts it</span>
-            <input
-              className="text-input mono"
-              value={commandLine}
-              readOnly={saving}
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              placeholder="npx -y @modelcontextprotocol/server-github"
-              onChange={(event) => {
-                setCommandLine(event.target.value);
-                setProblem(null);
-              }}
-            />
-            <span className="key-note">Put quotes around a part that has spaces in it, such as a folder name.</span>
-          </label>
+          <>
+            <label className="field">
+              <span className="field-label">The command that starts it</span>
+              <input
+                className="text-input mono"
+                value={commandLine}
+                readOnly={saving}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                placeholder="npx -y @modelcontextprotocol/server-github"
+                onChange={(event) => {
+                  setCommandLine(event.target.value);
+                  setProblem(null);
+                }}
+              />
+              <span className="key-note">Put quotes around a part that has spaces in it, such as a folder name.</span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={eager}
+                disabled={saving}
+                onChange={(event) => setEager(event.target.checked)}
+              />
+              Start immediately (do not wait for first tool call)
+            </label>
+          </>
         ) : (
           <label className="field">
             <span className="field-label">The address</span>

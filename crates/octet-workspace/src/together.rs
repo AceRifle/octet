@@ -34,6 +34,8 @@ pub const NO_PROMPT: [(&str, &str); 5] = [
 /// A git command in `dir` that can never ask anything.
 pub fn quiet_command(dir: &Path) -> Command {
     let mut command = git_command(dir);
+    #[cfg(target_os = "macos")]
+    command.args(["-c", "credential.helper="]);
     for (name, value) in NO_PROMPT {
         command.env(name, value);
     }

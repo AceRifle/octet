@@ -146,6 +146,7 @@ export function gateWords(gate: ConnectGate | null): string | null {
 }
 
 const twoDigits = (value: number) => String(value).padStart(2, "0");
+const shortDateFormatter = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 /** A time of the last day: `14:02` today, `Nov 23, 14:02` another day. */
 export function shortTime(when: string, now = Date.now()): string {
@@ -155,7 +156,7 @@ export function shortTime(when: string, now = Date.now()): string {
   const sameDay =
     at.getFullYear() === today.getFullYear() && at.getMonth() === today.getMonth() && at.getDate() === today.getDate();
   if (sameDay) return time;
-  return `${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
+  return `${shortDateFormatter.format(at)}, ${time}`;
 }
 
 /** The refused tries of the last day; `null` when there were none, or they are not known here. */

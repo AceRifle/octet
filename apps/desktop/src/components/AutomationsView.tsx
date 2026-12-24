@@ -301,15 +301,46 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
             />
           </div>
           {canExtras && (
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={form.reuseThread}
-                disabled={saving}
-                onChange={(event) => change({ reuseThread: event.target.checked })}
-              />
-              Reuse the same thread (start fresh each run)
-            </label>
+            <>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={form.reuseThread}
+                  disabled={saving}
+                  onChange={(event) => change({ reuseThread: event.target.checked })}
+                />
+                Reuse the same thread (start fresh each run)
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={form.quietIfUnchanged}
+                  disabled={saving}
+                  onChange={(event) => change({ quietIfUnchanged: event.target.checked })}
+                />
+                Stay quiet when nothing needs action
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={form.singlePin}
+                  disabled={saving}
+                  onChange={(event) => change({ singlePin: event.target.checked })}
+                />
+                Keep only latest run pinned
+              </label>
+              {form.profile === null && form.target !== null && (
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={form.followModel}
+                    disabled={saving}
+                    onChange={(event) => change({ followModel: event.target.checked })}
+                  />
+                  Auto-upgrade to newest model in family
+                </label>
+              )}
+            </>
           )}
           <span className="field-note">
             {form.permission === "ask"
@@ -320,6 +351,23 @@ function Editor({ original, onClose }: { original: Automation | null; onClose: (
             {form.isolation === "auto" && " It works in its own copy when the project is in git, so your folder is untouched until you merge."}
           </span>
         </div>
+        {canExtras && (
+          <label className="field">
+            <span className="field-label">Gate command (optional)</span>
+            <input
+              className="text-input"
+              value={form.gateCommand}
+              readOnly={saving}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="git status --porcelain | grep -q ."
+              onChange={(event) => change({ gateCommand: event.target.value })}
+            />
+            <span className="field-note">
+              Runs first; if it exits non-zero, this scheduled run is skipped without using AI tokens.
+            </span>
+          </label>
+        )}
         <ScheduleFields
           schedule={form.schedule}
           canOnce={canExtras}
@@ -357,6 +405,14 @@ function AutomationCard({
   );
   const [starting, setStarting] = useState(false);
   const next = nextRunWords(automation.next_run, now);
+  const gateSkippedAt =
+    typeof automation.last_gate_skipped_at === "string" && automation.last_gate_skipped_at !== ""
+      ? Date.parse(automation.last_gate_skipped_at)
+      : Number.NaN;
+  const lastRunAt =
+    typeof automation.last_run === "string" && automation.last_run !== "" ? Date.parse(automation.last_run) : Number.NaN;
+  const showGateSkipped =
+    !Number.isNaN(gateSkippedAt) && (Number.isNaN(lastRunAt) || gateSkippedAt > lastRunAt);
   const model =
     typeof automation.profile === "string" && automation.profile !== ""
       ? `Profile ${automation.profile}`
@@ -389,6 +445,11 @@ function AutomationCard({
         {typeof automation.last_error === "string" && automation.last_error !== "" && (
           <p className="field-note" role="status">
             {automation.last_error}
+          </p>
+        )}
+        {showGateSkipped && (
+          <p className="field-note" role="status">
+            Skipped by gate · {ago(automation.last_gate_skipped_at!, now)}
           </p>
         )}
         <p className="automation-runs">

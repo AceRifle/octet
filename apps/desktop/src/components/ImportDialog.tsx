@@ -48,7 +48,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <Dialog wide title="Bring in a chat from Claude Code or Codex" onClose={onClose} actions={<Button onClick={onClose}>Close</Button>}>
+    <Dialog wide title="Bring in a chat" onClose={onClose} actions={<Button onClick={onClose}>Close</Button>}>
       <p>The chat is copied into Octet; the original stays where it is. The next message continues it on any model.</p>
       {problem !== null ? (
         <p className="dialog-problem" role="alert">
@@ -59,7 +59,7 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
           <Spinner /> Looking for chats on this computer…
         </p>
       ) : chats.length === 0 ? (
-        <p className="import-none">No chats from Claude Code or Codex were found on this computer.</p>
+        <p className="import-none">No chats from supported AI tools were found on this computer.</p>
       ) : (
         <>
           <div className="import-filter">

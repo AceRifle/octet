@@ -180,6 +180,15 @@ pub(crate) fn effort_change(session: &Value, effort: Option<&str>) -> Option<Cha
         .then(|| Change::Config { id: option.id, value: effort.to_string() })
 }
 
+/// Fallback for `session/resume` responses that omit `configOptions` (e.g.
+/// Antigravity): re-apply `thought_level` directly when an effort was requested
+/// so the resumed session does not drop its configured thinking level.
+pub(crate) fn resume_effort_fallback(session: &Value, effort: Option<&str>, resumed: bool) -> Option<Change> {
+    let effort = effort.filter(|level| !level.is_empty())?;
+    (resumed && !session["configOptions"].is_array())
+        .then(|| Change::Config { id: "thought_level".into(), value: effort.to_string() })
+}
+
 /// The program's own mode to switch to, when Octet's permission mode has a
 /// counterpart: its planning mode for "plan first", and a mode that only
 /// looks for a thread that may only read. Otherwise its mode is left alone.
@@ -473,5 +482,20 @@ mod tests {
         assert!(old[1].efforts.is_empty());
         assert!(old.iter().all(|model| model.default_effort.is_none()));
         assert_eq!(super::models(&json!({}), default).len(), 1);
+    }
+
+    #[test]
+    fn resume_effort_fallback_reapplies_thought_level_only_when_config_options_omitted() {
+        let omitted = json!({ "sessionId": "s1" });
+        assert_eq!(effort_change(&omitted, Some("high")), None);
+        assert_eq!(
+            resume_effort_fallback(&omitted, Some("high"), true),
+            Some(Change::Config { id: "thought_level".into(), value: "high".into() })
+        );
+        // Not on a brand-new session, not when effort is None/empty, and not when configOptions is present.
+        assert_eq!(resume_effort_fallback(&omitted, Some("high"), false), None);
+        assert_eq!(resume_effort_fallback(&omitted, None, true), None);
+        assert_eq!(resume_effort_fallback(&omitted, Some(""), true), None);
+        assert_eq!(resume_effort_fallback(&antigravity_session(), Some("high"), true), None);
     }
 }

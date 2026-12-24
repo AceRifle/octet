@@ -39,6 +39,8 @@ import {
   accountsOf,
   askInstall,
   catalogOf,
+  changeSettings,
+  checkCatalog,
   chooseAccount,
   choosePermission,
   chooseProfile,
@@ -210,6 +212,7 @@ function PermissionsMenu({ mode, readOnly }: { mode: PermissionMode; readOnly: b
 // ───────────────────────── the trigger ─────────────────────────
 
 const NO_VERSIONS: Readonly<Record<string, ProviderVersion>> = {};
+const NO_FAVORITES: readonly string[] = [];
 
 export function ComposerModelPicker({
   target,
@@ -311,17 +314,42 @@ function PickerContent({
     () => pickerColumn(input),
     [input.catalog, input.accounts, input.profiles, input.programs, input.machine, input.machineName, input.notInstalled],
   );
-  // Ask the remote computer which programs are installed there when the picker opens.
+  // Ask the remote computer which programs are installed there when the picker opens,
+  // and let the engine check whether its cached model list is stale or a CLI binary changed.
   useEffect(() => {
     if (input.machine !== null && input.canInstall === true) void loadProgramsThere(input.machine);
-  }, [input.machine, input.canInstall]);
+    if (!readOnly) void checkCatalog(input.machine);
+  }, [input.machine, input.canInstall, readOnly]);
   const [open, setOpen] = useState(() => selectedEntry(column, input));
   const [query, setQuery] = useState("");
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const favoriteModels = useStore((state) => state.settings?.favorite_models ?? NO_FAVORITES);
+  const favoriteSet = useMemo(() => new Set(favoriteModels), [favoriteModels]);
   const searching = query.trim() !== "";
-  const rows = useMemo(
-    () => (searching ? searchRows(input, column, query, open) : pickerRows(input, column, open)),
-    [input, column, query, open, searching],
-  );
+  const toggleFavorite = (provider: string, modelId: string) => {
+    const key = `${provider}/${modelId}`;
+    const next = favoriteSet.has(key)
+      ? favoriteModels.filter((item) => item !== key)
+      : [key, ...favoriteModels].slice(0, 32);
+    void changeSettings({ favorite_models: next });
+  };
+  const rows = useMemo(() => {
+    if (onlyFavorites) {
+      const all = searchRows(input, column, query, open).filter(
+        (row) => row.kind === "model" && favoriteSet.has(`${row.provider}/${row.model.id}`),
+      );
+      return all;
+    }
+    const base = searching ? searchRows(input, column, query, open) : pickerRows(input, column, open);
+    if (favoriteSet.size === 0) return base;
+    const starred: PickerRow[] = [];
+    const rest: PickerRow[] = [];
+    for (const row of base) {
+      if (row.kind === "model" && favoriteSet.has(`${row.provider}/${row.model.id}`)) starred.push(row);
+      else rest.push(row);
+    }
+    return [...starred, ...rest];
+  }, [input, column, query, open, searching, onlyFavorites, favoriteSet]);
   const [highlighted, setHighlighted] = useState(() => rows.findIndex((row) => row.selected));
   const search = useRef<HTMLInputElement>(null);
   const side = useRef<HTMLDivElement>(null);
@@ -475,6 +503,16 @@ function PickerContent({
                     move("search", event);
                   }}
                 />
+                <button
+                  type="button"
+                  className={`mp-fav-filter ${onlyFavorites ? "mp-fav-filter-on" : ""}`}
+                  aria-pressed={onlyFavorites}
+                  title={onlyFavorites ? "Show all models" : "Show favorite models (★)"}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => setOnlyFavorites((prev) => !prev)}
+                >
+                  ★
+                </button>
               </span>
             </label>
             {header !== null && (
@@ -491,7 +529,11 @@ function PickerContent({
                     row={row}
                     index={index}
                     highlighted={index === highlighted}
-                    searching={searching}
+                    searching={searching || onlyFavorites}
+                    starred={row.kind === "model" && favoriteSet.has(`${row.provider}/${row.model.id}`)}
+                    onToggleStar={
+                      row.kind === "model" ? () => toggleFavorite(row.provider, row.model.id) : undefined
+                    }
                     onHover={() => setHighlighted(index)}
                     onPick={() => pick(row)}
                   />
@@ -499,12 +541,14 @@ function PickerContent({
               </ul>
             ) : (
               <p className="mp-empty">
-                {emptyWords(
-                  open,
-                  searching,
-                  input.machine,
-                  column.some((entry) => entry.kind === "provider" && entry.key === open && entry.signedOut),
-                )}
+                {onlyFavorites
+                  ? "No favorite models yet. Click ☆ next to any model to star it."
+                  : emptyWords(
+                      open,
+                      searching,
+                      input.machine,
+                      column.some((entry) => entry.kind === "provider" && entry.key === open && entry.signedOut),
+                    )}
               </p>
             )}
             {!searching && open === PROFILES_KEY && local && (
@@ -585,6 +629,8 @@ function Row({
   index,
   highlighted,
   searching,
+  starred,
+  onToggleStar,
   onHover,
   onPick,
 }: {
@@ -592,6 +638,8 @@ function Row({
   index: number;
   highlighted: boolean;
   searching: boolean;
+  starred?: boolean;
+  onToggleStar?: () => void;
   onHover: () => void;
   onPick: () => void;
 }) {
@@ -633,6 +681,22 @@ function Row({
               )}
             </span>
           </span>
+          {onToggleStar && (
+            <button
+              type="button"
+              className={`model-star-btn ${starred ? "model-star-on" : ""}`}
+              aria-label={starred ? `Remove ${row.name} from favorites` : `Add ${row.name} to favorites`}
+              aria-pressed={starred === true}
+              title={starred ? "Remove from favorites" : "Add to favorites"}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleStar();
+              }}
+            >
+              {starred ? "★" : "☆"}
+            </button>
+          )}
         </>
       )}
     </li>

@@ -87,6 +87,14 @@ pub async fn discover_claude_profiles(profiles: &[Option<PathBuf>]) -> Result<Pr
     })
 }
 
+/// A stable fingerprint of a subscription provider's installed CLI binary
+/// (`None` for API-key providers or when the CLI is not installed). Used to
+/// detect external CLI updates and refresh the cached model catalog automatically.
+pub fn program_stamp(provider_id: &str) -> Option<String> {
+    let spec = crate::provider::resolve_provider(provider_id)?;
+    crate::upkeep::find(spec).map(|found| found.stamp.signature())
+}
+
 /// Built-in list used until (or instead of) a live answer.
 pub fn fallback(provider_id: &str) -> ProviderCatalog {
     let efforts = |levels: &[&str]| levels.iter().map(|l| l.to_string()).collect::<Vec<_>>();
@@ -105,18 +113,19 @@ pub fn fallback(provider_id: &str) -> ProviderCatalog {
         "claude" => {
             let levels = ["low", "medium", "high", "xhigh", "max"];
             vec![
-                model("claude-opus-5-5", "Opus 5.5", &levels, true),
+                model("claude-opus-5-6", "Opus 5.6", &levels, true),
                 model("claude-fable-5-2", "Fable 5.2", &levels, false),
                 model("claude-mythos-5-2", "Mythos 5.2", &levels, false),
                 model("claude-mythos-5-1", "Mythos 5.1", &levels, false),
-                model("claude-sonnet-5-5", "Sonnet 5.5", &levels, false),
-                model("claude-haiku-5-5", "Haiku 5.5", &[], false),
+                model("claude-sonnet-5-6", "Sonnet 5.6", &levels, false),
+                model("claude-haiku-5-5", "Haiku 5.5", &levels, false),
             ]
         }
         "codex" => {
-            let levels = ["low", "medium", "high"];
+            let levels = ["low", "medium", "high", "xhigh", "persistent"];
             vec![
-                model("gpt-6.1-sol", "GPT-6.1 Sol", &levels, true),
+                model("gpt-6.3-astra", "GPT-6.3 Astra", &levels, true),
+                model("gpt-6.1-sol", "GPT-6.1 Sol", &levels, false),
                 model("gpt-6-sol", "GPT-6 Sol", &levels, false),
             ]
         }
@@ -237,6 +246,11 @@ fn merge_claude_entry(existing: &mut ModelInfo, incoming: ModelInfo) {
     if incoming.efforts.len() > existing.efforts.len() {
         existing.efforts = incoming.efforts;
     }
+    for option in incoming.options {
+        if !existing.options.iter().any(|opt| opt.key == option.key) {
+            existing.options.push(option);
+        }
+    }
     existing.default_effort = existing.resolved_default_effort();
 }
 
@@ -270,6 +284,7 @@ struct RawClaudeModel<'a> {
     display_name: &'a str,
     description: &'a str,
     efforts: Vec<String>,
+    options: Vec<ModelOption>,
 }
 
 /// Known selectable first-party Claude 5.x & 4.x models appended when not
@@ -279,6 +294,8 @@ const KNOWN_CLAUDE_MODELS: &[(&str, &str, bool)] = &[
     ("claude-mythos-5-1", "Mythos 5.1", true),
     ("claude-fable-5-1", "Fable 5.1", true),
     ("claude-fable-5", "Fable 5", true),
+    ("claude-opus-5-5", "Opus 5.5", true),
+    ("claude-sonnet-5-5", "Sonnet 5.5", true),
     ("claude-opus-5", "Opus 5", true),
     ("claude-sonnet-5", "Sonnet 5", true),
     ("claude-opus-4-8", "Opus 4.8", true),
@@ -306,7 +323,23 @@ fn parse_claude_models(models: &Value) -> Vec<ModelInfo> {
             } else {
                 Vec::new()
             };
-            Some(RawClaudeModel { value, resolved, display_name, description, efforts })
+            let has_ultracode = model["supportsUltracode"].as_bool().unwrap_or(false)
+                || model["supportsUltraCode"].as_bool().unwrap_or(false)
+                || model["options"].as_array().into_iter().flatten().any(|opt| {
+                    opt.as_str().is_some_and(|s| s.eq_ignore_ascii_case("ultracode"))
+                        || opt["key"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("ultracode"))
+                        || opt["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("ultracode"))
+                });
+            let options = if has_ultracode {
+                vec![ModelOption {
+                    key: "ultracode".into(),
+                    label: "Ultracode".into(),
+                    description: "Deeper coding mode for complex tasks".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Some(RawClaudeModel { value, resolved, display_name, description, efforts, options })
         })
         .collect();
 
@@ -329,7 +362,7 @@ fn parse_claude_models(models: &Value) -> Vec<ModelInfo> {
                     is_default: entry.value == "default",
                     efforts: entry.efforts,
                     default_effort: None,
-                    options: Vec::new(),
+                    options: entry.options,
                 };
                 info.default_effort = info.resolved_default_effort();
                 info
@@ -380,7 +413,7 @@ fn parse_claude_models(models: &Value) -> Vec<ModelInfo> {
             description: entry.description.to_string(),
             efforts: entry.efforts.clone(),
             default_effort: None,
-            options: Vec::new(),
+            options: entry.options.clone(),
             is_default,
         };
         info.default_effort = info.resolved_default_effort();
@@ -464,21 +497,45 @@ fn parse_codex_models(models: &Value) -> Vec<ModelInfo> {
                 .filter_map(|effort| effort["reasoningEffort"].as_str().or_else(|| effort.as_str()))
                 .map(str::to_string)
                 .collect();
-            let has_fast = strings(&model["additionalSpeedTiers"]).iter().any(|tier| tier == "fast")
-                || model["serviceTiers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|tier| tier["id"] == "priority");
-            let options = if has_fast {
-                vec![ModelOption {
+            let speed_tiers = strings(&model["additionalSpeedTiers"]);
+            let service_tiers = model["serviceTiers"].as_array();
+            let has_fast = speed_tiers.iter().any(|tier| tier == "fast")
+                || service_tiers.into_iter().flatten().any(|tier| tier["id"] == "priority");
+            let has_ultrafast = speed_tiers.iter().any(|tier| tier == "ultrafast")
+                || service_tiers.into_iter().flatten().any(|tier| tier["id"] == "ultrafast");
+            let context_window = model["modelContextWindow"]
+                .as_u64()
+                .or_else(|| model["model_context_window"].as_u64())
+                .unwrap_or(0);
+            let max_context = model["maxContextWindow"]
+                .as_u64()
+                .or_else(|| model["max_context_window"].as_u64())
+                .unwrap_or(0);
+            let has_extended_context = context_window > 400_000
+                || max_context >= 800_000
+                || id.to_ascii_lowercase().starts_with("gpt-6.3-astra");
+            let mut options = Vec::new();
+            if has_fast {
+                options.push(ModelOption {
                     key: "fast".into(),
                     label: "Fast mode".into(),
                     description: "Quicker answers; uses your limits faster".into(),
-                }]
-            } else {
-                Vec::new()
-            };
+                });
+            }
+            if has_ultrafast {
+                options.push(ModelOption {
+                    key: "ultrafast".into(),
+                    label: "Ultrafast".into(),
+                    description: "Fastest response tier".into(),
+                });
+            }
+            if has_extended_context {
+                options.push(ModelOption {
+                    key: "extended_context".into(),
+                    label: "828k context".into(),
+                    description: "Use the extended 828k context window".into(),
+                });
+            }
             let mut info = ModelInfo {
                 name: model["displayName"].as_str().unwrap_or(&id).to_string(),
                 description: model["description"].as_str().unwrap_or_default().to_string(),
@@ -499,7 +556,19 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 /// Words that pick a setting rather than name a model.
-const SETTING_WORDS: [&str; 8] = ["low", "medium", "high", "xhigh", "max", "minimal", "none", "fast"];
+const SETTING_WORDS: [&str; 11] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "persistent",
+    "max",
+    "minimal",
+    "none",
+    "fast",
+    "ultrafast",
+    "ultracode",
+];
 
 /// Turn loose text such as `sonnet high`, `gpt-6.1-sol/medium/fast` or
 /// `gemini 3.8 flash high` into a model, effort and options from this
@@ -715,17 +784,73 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "claude-opus-5-5",
+                "claude-opus-5-6",
                 "claude-fable-5-2",
                 "claude-mythos-5-2",
                 "claude-mythos-5-1",
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 "claude-haiku-5-5",
             ]
         );
         assert_eq!(claude.models[0].default_effort.as_deref(), Some("medium"));
-        assert_eq!(claude.models.last().unwrap().default_effort, None);
+        assert_eq!(claude.models.last().unwrap().default_effort.as_deref(), Some("medium"));
         assert_eq!(fallback("codex").models[0].default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn parses_live_claude_5_6_models_and_keeps_5_5_selectable() {
+        let levels = json!(["low", "medium", "high", "xhigh", "max"]);
+        let models = parse_claude_models(&json!([
+            {"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)",
+             "description":"Use the default model (currently Opus 5.6)","supportsEffort":true,
+             "supportedEffortLevels":levels},
+            {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus",
+             "description":"Opus 5.6","supportsEffort":true,"supportedEffortLevels":levels},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable",
+             "description":"Fable 5.2","supportsEffort":true,"supportedEffortLevels":levels},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet",
+             "description":"Sonnet 5.6","supportsEffort":true,"supportedEffortLevels":levels},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku",
+             "description":"Haiku 5.5","supportsEffort":true,"supportedEffortLevels":levels}
+        ]));
+        assert_eq!(models[0].id, "claude-opus-5-6");
+        assert_eq!(models[0].name, "Opus 5.6");
+        assert!(models[0].is_default);
+        assert_eq!(models[2].id, "claude-sonnet-5-6");
+        assert_eq!(models[2].name, "Sonnet 5.6");
+        assert_eq!(models[3].id, "claude-haiku-5-5");
+        assert_eq!(models[3].efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert!(models.iter().any(|m| m.id == "claude-opus-5-5" && m.name == "Opus 5.5"));
+        assert!(models.iter().any(|m| m.id == "claude-sonnet-5-5" && m.name == "Sonnet 5.5"));
+    }
+
+    #[test]
+    fn parses_claude_ultracode_option_and_resolves_word() {
+        let levels = json!(["low", "medium", "high", "xhigh", "max"]);
+        let models = parse_claude_models(&json!([
+            {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus",
+             "supportsEffort":true,"supportedEffortLevels":levels,"supportsUltracode":true},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet",
+             "supportsEffort":true,"supportedEffortLevels":levels,"supportsUltraCode":true},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable",
+             "supportsEffort":true,"supportedEffortLevels":levels,"options":["ultracode"]},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku",
+             "supportsEffort":false}
+        ]));
+        assert_eq!(models[0].options.len(), 1);
+        assert_eq!(models[0].options[0].key, "ultracode");
+        assert_eq!(models[0].options[0].label, "Ultracode");
+        assert_eq!(models[1].options.len(), 1);
+        assert_eq!(models[1].options[0].key, "ultracode");
+        assert_eq!(models[2].options.len(), 1);
+        assert_eq!(models[2].options[0].key, "ultracode");
+        assert!(models[3].options.is_empty());
+
+        let catalog = ProviderCatalog { provider: "claude".into(), name: "Claude".into(), models };
+        let target = resolve_model(&catalog, "opus high ultracode").unwrap();
+        assert_eq!(target.model, "claude-opus-5-6");
+        assert_eq!(target.effort.as_deref(), Some("high"));
+        assert!(target.option_bool("ultracode"));
     }
 
     #[test]
@@ -748,6 +873,59 @@ mod tests {
         assert!(resolve_model(&catalog, "nothing-like-it").is_none());
         // Junk after the settings changes nothing.
         assert_eq!(resolve_model(&catalog, "sol high please").unwrap().effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn codex_fallback_and_parser_support_astra_persistent_ultrafast_and_extended_context() {
+        let fb = fallback("codex");
+        let ids: Vec<&str> = fb.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-sol"]);
+        assert!(fb.models[0].is_default);
+        assert_eq!(fb.models[0].name, "GPT-6.3 Astra");
+        assert_eq!(fb.models[0].efforts, ["low", "medium", "high", "xhigh", "persistent"]);
+        assert_eq!(fb.models[0].default_effort.as_deref(), Some("medium"));
+
+        let models = parse_codex_models(&json!([
+            {
+                "id": "gpt-6.3-astra",
+                "displayName": "GPT-6.3 Astra",
+                "isDefault": true,
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low"},
+                    {"reasoningEffort": "medium"},
+                    {"reasoningEffort": "high"},
+                    {"reasoningEffort": "xhigh"},
+                    {"reasoningEffort": "persistent"}
+                ],
+                "defaultReasoningEffort": "medium",
+                "additionalSpeedTiers": ["fast", "ultrafast"]
+            },
+            {
+                "id": "gpt-6.1-sol",
+                "displayName": "GPT-6.1 Sol",
+                "serviceTiers": [{"id": "ultrafast"}],
+                "model_context_window": 828000
+            },
+            {
+                "id": "gpt-6-sol",
+                "displayName": "GPT-6 Sol",
+                "maxContextWindow": 828000
+            }
+        ]));
+        fn keys(m: &ModelInfo) -> Vec<&str> {
+            m.options.iter().map(|o| o.key.as_str()).collect()
+        }
+        assert_eq!(keys(&models[0]), ["fast", "ultrafast", "extended_context"]);
+        assert_eq!(models[0].options[1].label, "Ultrafast");
+        assert_eq!(models[0].options[2].label, "828k context");
+        assert_eq!(keys(&models[1]), ["ultrafast", "extended_context"]);
+        assert_eq!(keys(&models[2]), ["extended_context"]);
+
+        let catalog = ProviderCatalog { provider: "codex".into(), name: "Codex".into(), models };
+        let resolved = resolve_model(&catalog, "astra persistent ultrafast").unwrap();
+        assert_eq!(resolved.model, "gpt-6.3-astra");
+        assert_eq!(resolved.effort.as_deref(), Some("persistent"));
+        assert!(resolved.option_bool("ultrafast"));
     }
 
     #[test]

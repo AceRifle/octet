@@ -328,7 +328,6 @@ impl Engine {
             snapshot.meta.project_dir = new_dir;
             snapshot.meta.no_project = false;
             snapshot.meta.backend_sessions.clear();
-            snapshot.meta.updated_at = Utc::now();
         }
         self.saved(thread);
         self.refresh_projects_list();

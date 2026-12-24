@@ -699,31 +699,37 @@ pub(crate) fn runnable_here() -> String {
     }
 }
 
-/// Open a file or folder with the program this computer uses for it. Only
-/// what lies inside a folder one of the user's threads works in (its
-/// project, or its own copy of it) is opened. A file the AI wrote that
-/// would run when opened (a script, a program) is never started this way:
-/// it is shown, selected, in its folder instead.
-#[tauri::command]
-pub async fn open_path(app: AppHandle, bridge: Shared<'_>, path: PathBuf) -> Result<(), String> {
-    let refused = || format!("{} is not a file or folder in one of your projects.", path.display());
-    let real = path.canonicalize().map_err(|_| refused())?;
-    let client = bridge.client().await?;
-    let threads = client.threads(true).await.map_err(told)?;
-    let inside = threads
-        .iter()
-        .flat_map(|thread| [thread.meta.project_dir.clone(), thread.meta.work_dir().to_path_buf()])
-        .filter_map(|folder| folder.canonicalize().ok())
-        .any(|folder| real.starts_with(folder));
-    if !inside {
-        return Err(refused());
-    }
-    let also = runnable_here();
+/// How `open_path` handles a path once verified to exist on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenAction {
+    Open(PathBuf),
+    Reveal(PathBuf),
+}
+
+/// Decide whether `path` should be opened with the system default handler or
+/// revealed in its folder (for runnable scripts/programs), failing with a
+/// plain-language error if `path` does not exist.
+pub(crate) fn resolve_open_path(path: &Path, also: &str) -> Result<OpenAction, String> {
+    let real = path.canonicalize().map_err(|_| format!("{} could not be found.", path.display()))?;
     // Judged by the name it was asked for and by where that really points.
-    if !real.is_dir() && (is_runnable(&path, &also) || is_runnable(&real, &also)) {
-        return app.opener().reveal_item_in_dir(&path).map_err(told);
+    if !real.is_dir() && (is_runnable(path, also) || is_runnable(&real, also)) {
+        return Ok(OpenAction::Reveal(path.to_path_buf()));
     }
-    app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(told)
+    Ok(OpenAction::Open(path.to_path_buf()))
+}
+
+/// Open a file or folder with the program this computer uses for it. A file
+/// that would run when opened (a script, a program) is never started this
+/// way: it is shown, selected, in its folder instead.
+#[tauri::command]
+pub async fn open_path(app: AppHandle, path: PathBuf) -> Result<(), String> {
+    let also = runnable_here();
+    match resolve_open_path(&path, &also)? {
+        OpenAction::Reveal(target) => app.opener().reveal_item_in_dir(&target).map_err(told),
+        OpenAction::Open(target) => {
+            app.opener().open_path(target.to_string_lossy(), None::<&str>).map_err(told)
+        }
+    }
 }
 
 /// Let the user save a piece of text (a conversation written out) as a
@@ -1418,5 +1424,30 @@ mod tests {
         let window = &config.app.windows[0];
         assert_eq!(window.label, "main");
         assert!(!window.general_autofill_enabled);
+    }
+
+    #[test]
+    fn resolve_open_path_opens_files_and_folders_anywhere_reveals_runnables_and_rejects_missing() {
+        let dir = std::env::temp_dir().join(format!("octet-open-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let md = dir.join("notes.md");
+        let ps1 = dir.join("deploy.ps1");
+        let exe = dir.join("tool.exe");
+        let missing = dir.join("does-not-exist.md");
+        std::fs::write(&md, "# notes\n").unwrap();
+        std::fs::write(&ps1, "Write-Host hi\n").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+
+        assert_eq!(resolve_open_path(&md, ""), Ok(OpenAction::Open(md.clone())));
+        assert_eq!(resolve_open_path(&dir, ""), Ok(OpenAction::Open(dir.clone())));
+        assert_eq!(resolve_open_path(&ps1, ""), Ok(OpenAction::Reveal(ps1.clone())));
+        assert_eq!(resolve_open_path(&exe, ""), Ok(OpenAction::Reveal(exe.clone())));
+
+        let err = resolve_open_path(&missing, "").unwrap_err();
+        assert_eq!(err, format!("{} could not be found.", missing.display()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

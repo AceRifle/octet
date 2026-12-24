@@ -408,6 +408,11 @@ async fn automations_and_threads_to_look_at_at_the_keyboard() {
         thread_id: None,
         effort: None,
         last_error: None,
+        gate_command: None,
+        quiet_if_unchanged: false,
+        single_pin: false,
+        follow_model: false,
+        last_gate_skipped_at: None,
     };
     let made = h.client.put_automation(wanted).await.unwrap().remove(0);
     let run = h.client.run_automation(&made.id).await.unwrap().meta.id;

@@ -373,6 +373,11 @@ export function notCountedWords(list: readonly NotCounted[]): string | null {
 export const IMPORT_SOURCES: { id: string; name: string }[] = [
   { id: "claude", name: "Claude Code" },
   { id: "codex", name: "Codex" },
+  { id: "cursor", name: "Cursor" },
+  { id: "opencode", name: "OpenCode" },
+  { id: "antigravity", name: "Antigravity" },
+  { id: "pi", name: "Pi" },
+  { id: "t3code", name: "T3 Code" },
 ];
 
 export function importSourceName(source: string): string {

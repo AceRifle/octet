@@ -336,11 +336,21 @@ function Picture({ thread, tab, page, seen, connection, use, mayAct, onNudge, on
   useEffect(() => {
     const element = box.current;
     if (element === null) return;
+    let rafId = 0;
     const measure = () => setRoom({ width: element.clientWidth, height: element.clientHeight });
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    });
     observer.observe(element);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, []);
 
   // The size asked for follows the room, a moment after it stopped changing.

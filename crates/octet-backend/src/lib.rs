@@ -159,6 +159,13 @@ pub struct SessionConfig {
     pub instructions: Option<String>,
     /// Extra folders linked to the thread or its project as read context.
     pub extra_dirs: Vec<PathBuf>,
+    /// Omit `CLAUDE_CODE_ENTRYPOINT` when starting Claude Code.
+    pub omit_entrypoint: bool,
+    /// Effective auto-compact fullness percentage (`50..=95`) for this
+    /// provider, used by Claude Code to sync `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+    pub auto_compact_percent: Option<u8>,
+    /// Interrupt running tools immediately when steering a Claude Code turn.
+    pub fast_steer: bool,
 }
 
 /// A conversation of the program's own, picked up as a new one.
@@ -418,6 +425,12 @@ pub trait Backend: Send {
     async fn set_effort(&mut self, _effort: Option<&str>) -> bool {
         false
     }
+    /// Update the effective auto-compact percentage on a live backend without
+    /// restarting it (Claude Code updates `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+    /// via `apply_flag_settings`).
+    async fn set_auto_compact_percent(&mut self, _percent: Option<u8>) {}
+    /// Update whether mid-turn steers interrupt running tools immediately.
+    fn set_fast_steer(&mut self, _fast_steer: bool) {}
     /// The program was given `SessionConfig::instructions` as part of its
     /// system prompt when its session was opened (Antigravity over ACP,
     /// `_meta.antigravity.systemPrompt.append`): they are not to be put in
@@ -706,6 +719,7 @@ pub(crate) fn looks_like_spending(text: &str) -> bool {
         "credit balance",
         "insufficient credit",
         "out of credits",
+        "requires usage credits",
         "spending limit",
         "spend limit",
         "spending cap",
@@ -714,6 +728,15 @@ pub(crate) fn looks_like_spending(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Anthropic Console API-credit rejection that can be triggered by a custom
+/// `CLAUDE_CODE_ENTRYPOINT`.
+pub fn looks_like_console_credit_rejection(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["credit balance is too low", "credit balance", "requires usage credits"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 #[cfg(test)]
@@ -728,6 +751,23 @@ mod tests {
         for name in ["ask", "mcp__other__ask", "mcp__octet__asks", "AskUserQuestion"] {
             assert!(!is_own_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn console_credit_rejections_are_detected_case_insensitively() {
+        assert!(looks_like_console_credit_rejection(
+            "Your credit balance is too low to access the Anthropic API."
+        ));
+        assert!(looks_like_console_credit_rejection("CREDIT BALANCE exhausted"));
+        assert!(looks_like_console_credit_rejection("This action Requires Usage Credits"));
+        assert!(!looks_like_console_credit_rejection("rate limit exceeded, try again in 5 minutes"));
+    }
+
+    #[test]
+    fn looks_like_spending_detects_usage_credits_required() {
+        assert!(looks_like_spending("This model requires usage credits."));
+        assert!(looks_like_spending("Requires Usage Credits to continue"));
+        assert!(!looks_like_spending("rate limit exceeded, resets at 5pm"));
     }
 
     #[test]

@@ -34,15 +34,18 @@ import {
   DROP_QUESTION,
   KEPT_LEAD,
   keptWords,
+  localOverridesWith,
   mayChoose,
   notSharedWords,
   secretsWords,
+  SHARED_SETTINGS,
   standingWords,
 } from "../lib/shared";
 import {
   can,
   changeSettings,
   dropKeptVersion,
+  hereName,
   joinConnect,
   leaveConnect,
   loadDevices,
@@ -710,6 +713,11 @@ function SharedPart({ title, children }: { title: string; children: ReactNode })
 
 function Shared({ connect }: { connect: ConnectInfo }) {
   const accounts = useStore((state) => state.accounts);
+  const settings = useStore((state) => state.settings);
+  const name = useStore(hereName);
+  const canSyncedSettings = useStore((state) => can(state, "synced_app_settings"));
+  const [overridesOpen, setOverridesOpen] = useState(false);
+  const whereLabel = atTheComputer() ? "this computer" : name;
   /** `null` until it has arrived. */
   const [overview, setOverview] = useState<SharedOverview | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -806,6 +814,73 @@ function Shared({ connect }: { connect: ConnectInfo }) {
                 <li key={index}>{line}</li>
               ))}
             </ul>
+          </SharedPart>
+        )}
+        {canSyncedSettings && settings !== null && (
+          <SharedPart title={`Keep different on ${whereLabel}`}>
+            <p className="setting-about">
+              Choose shared settings to keep separate on {whereLabel} instead of syncing them across your devices.
+            </p>
+            {(settings.local_setting_overrides ?? []).length > 0 && (
+              <ul className="shared-lines">
+                {(settings.local_setting_overrides ?? []).map((name) => {
+                  const label = SHARED_SETTINGS.find((entry) => entry.name === name)?.label ?? name;
+                  return (
+                    <li key={name} className="shared-override-item">
+                      <span>{label}</span>{" "}
+                      <span className="tag">Local override</span>{" "}
+                      <Button
+                        size="small"
+                        kind="quiet"
+                        onClick={() =>
+                          void changeSettings({
+                            local_setting_overrides: localOverridesWith(
+                              settings.local_setting_overrides,
+                              name,
+                              false,
+                            ),
+                          })
+                        }
+                      >
+                        Use shared value
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            <div style={{ marginTop: 6 }}>
+              <Button size="small" kind="quiet" onClick={() => setOverridesOpen((open) => !open)}>
+                {overridesOpen ? "Hide shared settings" : "Choose settings…"}
+              </Button>
+            </div>
+            {overridesOpen && (
+              <ul className="shared-lines" style={{ marginTop: 8 }}>
+                {SHARED_SETTINGS.map((entry) => {
+                  const overridden = (settings.local_setting_overrides ?? []).includes(entry.name);
+                  return (
+                    <li key={entry.name}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={overridden}
+                          onChange={(event) =>
+                            void changeSettings({
+                              local_setting_overrides: localOverridesWith(
+                                settings.local_setting_overrides,
+                                entry.name,
+                                event.target.checked,
+                              ),
+                            })
+                          }
+                        />
+                        <span>{entry.label}</span>
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </SharedPart>
         )}
         {overview !== null && overview.kept.length > 0 && (

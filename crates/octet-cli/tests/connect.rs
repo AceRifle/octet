@@ -150,7 +150,12 @@ impl Remote {
 }
 
 fn send(thread: &str, text: &str) -> Request {
-    Request::Send { thread: thread.to_string(), text: text.to_string(), attachments: Vec::new() }
+    Request::Send {
+        thread: thread.to_string(),
+        text: text.to_string(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    }
 }
 
 fn refused(answer: Result<Response, String>) -> String {

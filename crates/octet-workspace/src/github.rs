@@ -1117,6 +1117,64 @@ fn rerun_failed_checks_with(
     Ok(count)
 }
 
+/// Maximum number of lines kept from a failing CI check log (`pr_check_log`).
+pub const PR_CHECK_LOG_MAX_LINES: usize = 200;
+/// Maximum number of bytes kept from a failing CI check log (`pr_check_log`).
+pub const PR_CHECK_LOG_MAX_BYTES: usize = 32 * 1024;
+
+/// Keep at most the last `max_lines` lines and at most the last `max_bytes`
+/// bytes of `raw` (always on a UTF-8 char boundary). Returns `(trimmed, truncated)`.
+pub fn cap_pr_check_log(raw: &str, max_lines: usize, max_bytes: usize) -> (String, bool) {
+    let mut truncated = false;
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut text = if lines.len() > max_lines {
+        truncated = true;
+        lines[lines.len() - max_lines..].join("\n")
+    } else {
+        raw.trim_end_matches(['\r', '\n']).to_string()
+    };
+    if text.len() > max_bytes {
+        truncated = true;
+        let mut start = text.len() - max_bytes;
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text = text[start..].to_string();
+    }
+    (text, truncated)
+}
+
+/// Fetch failing CI check log output for GitHub Actions workflow run `run_id`
+/// in `dir` via `gh run view <run_id> --log-failed`, capped to the last
+/// 200 lines / 32 KiB.
+pub fn pr_check_log(dir: &Path, run_id: u64, account: Option<&AsAccount>) -> Result<(String, bool)> {
+    pr_check_log_with(&gh_program(), dir, run_id, account)
+}
+
+fn pr_check_log_with(
+    program: &OsStr,
+    dir: &Path,
+    run_id: u64,
+    account: Option<&AsAccount>,
+) -> Result<(String, bool)> {
+    let id = run_id.to_string();
+    let mut cmd = gh_in_dir(program, dir, account);
+    cmd.args(["run", "view", &id, "--log-failed"]);
+    match run_limited(cmd, GH_LIMIT) {
+        Ran::Done { status, out, err } if status.success() => {
+            let source = if out.trim().is_empty() && !err.trim().is_empty() { &err } else { &out };
+            Ok(cap_pr_check_log(source, PR_CHECK_LOG_MAX_LINES, PR_CHECK_LOG_MAX_BYTES))
+        }
+        Ran::Missing => bail!("The gh program is not installed on this computer."),
+        Ran::TooSlow => bail!("The gh program did not return the log for workflow {id} in time."),
+        Ran::Done { out, err, .. } => {
+            let msg = err.trim();
+            let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+            Err(refused("workflow log", account, err))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,5 +1424,29 @@ mod tests {
         let truncated = truncate_body(&emojis, PR_COMMENT_BODY_MAX);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= PR_COMMENT_BODY_MAX + "…".len());
+    }
+
+    #[test]
+    fn cap_pr_check_log_enforces_line_and_byte_caps_utf8_safely() {
+        // Short log stays intact and untruncated.
+        let (log, trunc) = cap_pr_check_log("line 1\nline 2\n", 200, 32 * 1024);
+        assert_eq!(log, "line 1\nline 2");
+        assert!(!trunc);
+
+        // More than 200 lines keeps the last 200 lines.
+        let many_lines = (1..=250).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n");
+        let (log, trunc) = cap_pr_check_log(&many_lines, PR_CHECK_LOG_MAX_LINES, PR_CHECK_LOG_MAX_BYTES);
+        assert!(trunc);
+        let kept: Vec<&str> = log.lines().collect();
+        assert_eq!(kept.len(), PR_CHECK_LOG_MAX_LINES);
+        assert_eq!(kept[0], "line-51");
+        assert_eq!(kept[199], "line-250");
+
+        // Multi-byte UTF-8 exceeding 32 KiB trims on a valid char boundary.
+        let utf8_heavy = "🔥".repeat(10_000); // 40,000 bytes, 1 line
+        let (log, trunc) = cap_pr_check_log(&utf8_heavy, PR_CHECK_LOG_MAX_LINES, PR_CHECK_LOG_MAX_BYTES);
+        assert!(trunc);
+        assert!(log.len() <= PR_CHECK_LOG_MAX_BYTES);
+        assert!(log.chars().all(|c| c == '🔥'));
     }
 }

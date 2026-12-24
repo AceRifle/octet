@@ -87,7 +87,7 @@ import { SideQuestionPane } from "./SideQuestionPane";
 import { focusTerminalSoon, TerminalPane } from "./TerminalPane";
 import { Transcript } from "./Transcript";
 import { WaitCard } from "./WaitCard";
-import { Button, Dialog, Icon, Logo, Spinner, type IconName } from "./ui";
+import { Button, Dialog, Icon, IconButton, Logo, Spinner, type IconName } from "./ui";
 
 /** The notes every AI working in a project is given, to read and change. */
 function MemoryDialog({
@@ -627,10 +627,97 @@ function Thread({
     if (!element) return;
     setRoom(element.clientWidth);
     if (typeof ResizeObserver === "undefined") return;
-    const watch = new ResizeObserver(() => setRoom(element.clientWidth));
+    let rafId = 0;
+    const watch = new ResizeObserver(() => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        setRoom(element.clientWidth);
+      });
+    });
     watch.observe(element);
-    return () => watch.disconnect();
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      watch.disconnect();
+    };
   }, []);
+
+  // Contextual Ctrl+F find-in-thread floating bar.
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIndex, setFindIndex] = useState(0);
+  const [findMatches, setFindMatches] = useState<HTMLElement[]>([]);
+  const findInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindIndex(0);
+    setFindMatches([]);
+  }, [meta.id]);
+
+  useEffect(() => {
+    const onOpenFind = () => {
+      setFindOpen(true);
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    };
+    window.addEventListener("octet:thread-find", onOpenFind);
+    return () => window.removeEventListener("octet:thread-find", onOpenFind);
+  }, []);
+
+  useEffect(() => {
+    const clearHighlights = () => {
+      const root = chat.current?.querySelector(".transcript");
+      if (!root) return;
+      for (const el of root.querySelectorAll(".find-match-active")) {
+        el.classList.remove("find-match-active");
+      }
+    };
+    if (!findOpen) {
+      clearHighlights();
+      setFindMatches([]);
+      setFindIndex(0);
+      return;
+    }
+    const q = findQuery.trim().toLowerCase();
+    const root = chat.current?.querySelector(".transcript");
+    if (!root || q === "") {
+      clearHighlights();
+      setFindMatches([]);
+      setFindIndex(0);
+      return;
+    }
+    const items = [...root.querySelectorAll<HTMLElement>(".item")].filter((el) =>
+      (el.textContent ?? "").toLowerCase().includes(q),
+    );
+    setFindMatches(items);
+    setFindIndex(0);
+    clearHighlights();
+    const first = items[0];
+    if (first) {
+      first.classList.add("find-match-active");
+      first.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    return clearHighlights;
+  }, [findOpen, findQuery]);
+
+  const stepFind = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatches.length === 0) return;
+      const next = (findIndex + delta + findMatches.length) % findMatches.length;
+      for (const el of findMatches) el.classList.remove("find-match-active");
+      const target = findMatches[next];
+      if (target) {
+        target.classList.add("find-match-active");
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      setFindIndex(next);
+    },
+    [findIndex, findMatches],
+  );
   const beside = docks(room, narrow);
   const keptOpen = useSyncExternalStore(detailsOpen.subscribe, detailsOpen.get, () => true);
   const [over, setOver] = useState(false);
@@ -808,6 +895,50 @@ function Thread({
         className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""}`}
       >
         <div className={`thread-chat ${beside && cardOpen ? "thread-chat-beside" : ""}`} ref={chat}>
+          {findOpen && (
+            <div className="thread-find-bar" role="search" aria-label="Find in thread">
+              <Icon name="search" size={13} className="thread-find-icon" />
+              <input
+                ref={findInputRef}
+                type="search"
+                className="thread-find-input"
+                placeholder="Find in thread…"
+                value={findQuery}
+                onChange={(event) => setFindQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setFindOpen(false);
+                  } else if (event.key === "Enter") {
+                    event.preventDefault();
+                    stepFind(event.shiftKey ? -1 : 1);
+                  }
+                }}
+              />
+              <span className="thread-find-count" aria-live="polite">
+                {findQuery.trim() === ""
+                  ? ""
+                  : findMatches.length === 0
+                    ? "0 / 0"
+                    : `${findIndex + 1} / ${findMatches.length}`}
+              </span>
+              <IconButton
+                icon="up"
+                size={13}
+                label="Previous match"
+                disabled={findMatches.length === 0}
+                onClick={() => stepFind(-1)}
+              />
+              <IconButton
+                icon="down"
+                size={13}
+                label="Next match"
+                disabled={findMatches.length === 0}
+                onClick={() => stepFind(1)}
+              />
+              <IconButton icon="x" size={13} label="Close find bar" onClick={() => setFindOpen(false)} />
+            </div>
+          )}
           {copyNote !== null && (
             <div className="copy-line" role="note">
               <span className="dot dot-away" aria-hidden="true" />

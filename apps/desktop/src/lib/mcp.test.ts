@@ -129,6 +129,14 @@ describe("the form for a tool server", () => {
     expect(made).toEqual({
       input: { name: "github", command: "npx", args: ["-y", "@scope/server github"], env: { TOKEN: "abc" } },
     });
+    const eager = serverInput(form({ commandLine: "npx server", eager: true }));
+    expect(eager).toEqual({
+      input: { name: "github", command: "npx", args: ["server"], env: {}, eager: true },
+    });
+    const lazy = serverInput(form({ commandLine: "npx server", eager: false }));
+    expect(lazy).toEqual({
+      input: { name: "github", command: "npx", args: ["server"], env: {} },
+    });
   });
 
   it("makes a web address with its headers", () => {
@@ -164,12 +172,14 @@ describe("the list of tool servers", () => {
       serversOf([
         { name: "a", source: "project", kind: "http", summary: "https://x", env_keys: ["K", 3], enabled: false, needs_trust: true },
         { name: "b" },
+        { name: "c", eager: true },
         { summary: "no name" },
         null,
       ]),
     ).toEqual([
       { name: "a", source: "project", kind: "http", summary: "https://x", env_keys: ["K"], enabled: false, needs_trust: true },
       { name: "b", source: "user", kind: "stdio", summary: "", env_keys: [], enabled: true, needs_trust: false },
+      { name: "c", source: "user", kind: "stdio", summary: "", env_keys: [], enabled: true, needs_trust: false, eager: true },
     ]);
     expect(serversOf(undefined)).toEqual([]);
   });

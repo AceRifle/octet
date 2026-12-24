@@ -274,17 +274,38 @@ fn bucket_window(bucket: &Value, name: String) -> Option<RateWindow> {
     })
 }
 
+/// Outcome of parsing `agy usage --json` output.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsageJsonOutcome {
+    /// One or more usable quota windows were returned.
+    Windows(Vec<RateWindow>),
+    /// `status == "SUCCESS"` with a `groups` array that produced zero usable
+    /// buckets (e.g. Google Workspace accounts returning `groups: []` or
+    /// `buckets: []`).
+    EmptySuccess,
+    /// Non-success status, missing `command.data.groups`, or malformed shape.
+    Invalid,
+}
+
 /// Parse the JSON output of `agy usage --json` (agy 1.5.22+):
 /// requires `status == "SUCCESS"` (case-insensitive) and `command.data.groups`.
 /// Known bucket IDs come first in Octet's canonical [`BUCKETS`] order,
 /// followed by any extra unknown buckets using `"{group_name} · {window_or_name}"`.
-/// Returns `None` if zero usable windows were produced.
-pub fn usage_json_windows(value: &Value) -> Option<Vec<RateWindow>> {
-    let status = value.get("status")?.as_str()?;
+pub fn parse_usage_json(value: &Value) -> UsageJsonOutcome {
+    let Some(status) = value.get("status").and_then(Value::as_str) else {
+        return UsageJsonOutcome::Invalid;
+    };
     if !status.eq_ignore_ascii_case("SUCCESS") {
-        return None;
+        return UsageJsonOutcome::Invalid;
     }
-    let groups = value.get("command")?.get("data")?.get("groups")?.as_array()?;
+    let Some(groups) = value
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+    else {
+        return UsageJsonOutcome::Invalid;
+    };
     let mut known: [Option<RateWindow>; 4] = [None, None, None, None];
     let mut extra: Vec<RateWindow> = Vec::new();
     for group in groups {
@@ -320,7 +341,20 @@ pub fn usage_json_windows(value: &Value) -> Option<Vec<RateWindow>> {
     }
     let mut windows: Vec<RateWindow> = known.into_iter().flatten().collect();
     windows.extend(extra);
-    (!windows.is_empty()).then_some(windows)
+    if windows.is_empty() {
+        UsageJsonOutcome::EmptySuccess
+    } else {
+        UsageJsonOutcome::Windows(windows)
+    }
+}
+
+/// Parse the JSON output of `agy usage --json` into windows.
+/// Returns `None` if zero usable windows were produced or the JSON was invalid.
+pub fn usage_json_windows(value: &Value) -> Option<Vec<RateWindow>> {
+    match parse_usage_json(value) {
+        UsageJsonOutcome::Windows(windows) => Some(windows),
+        UsageJsonOutcome::EmptySuccess | UsageJsonOutcome::Invalid => None,
+    }
 }
 
 /// Whether `agy usage --json` stderr/stdout says nobody is signed in.
@@ -347,8 +381,15 @@ pub async fn read_reading(paths: &Paths) -> Option<crate::usage_check::Reading> 
                 run_short(&program, &["usage", "--json"], Duration::from_secs(20)).await?;
             if status.success() {
                 let value: Value = serde_json::from_slice(&out).ok()?;
-                let windows = usage_json_windows(&value)?;
-                return Some(crate::usage_check::Reading::UsageWindows { windows });
+                return match parse_usage_json(&value) {
+                    UsageJsonOutcome::Windows(windows) => {
+                        Some(crate::usage_check::Reading::UsageWindows { windows })
+                    }
+                    UsageJsonOutcome::EmptySuccess => {
+                        Some(crate::usage_check::Reading::UsageWindows { windows: Vec::new() })
+                    }
+                    UsageJsonOutcome::Invalid => None,
+                };
             }
             let combined = format!("{}\n{}", String::from_utf8_lossy(&err), String::from_utf8_lossy(&out));
             if says_signed_out(&combined) {
@@ -987,5 +1028,36 @@ mod tests {
                     .unwrap();
             assert_eq!(line, "'/opt/my octet/octet' __status-line '/home/sam/.octet/tmp/agyq-a/status.json'");
         }
+    }
+
+    #[test]
+    fn workspace_usage_json_with_empty_buckets_returns_empty_success() {
+        let empty_buckets = json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        { "name": "Gemini", "buckets": [] }
+                    ]
+                }
+            }
+        });
+        assert_eq!(parse_usage_json(&empty_buckets), UsageJsonOutcome::EmptySuccess);
+        assert_eq!(usage_json_windows(&empty_buckets), None);
+
+        let empty_groups = json!({
+            "status": "success",
+            "command": { "data": { "groups": [] } }
+        });
+        assert_eq!(parse_usage_json(&empty_groups), UsageJsonOutcome::EmptySuccess);
+
+        let failed = json!({
+            "status": "ERROR",
+            "command": { "data": { "groups": [] } }
+        });
+        assert_eq!(parse_usage_json(&failed), UsageJsonOutcome::Invalid);
+
+        let missing_groups = json!({ "status": "SUCCESS", "command": { "data": {} } });
+        assert_eq!(parse_usage_json(&missing_groups), UsageJsonOutcome::Invalid);
     }
 }

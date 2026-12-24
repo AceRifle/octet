@@ -190,10 +190,12 @@ async fn claude(account: &OneAccount, model: &str, question: &str) -> Option<Str
     let mut cmd = program.command();
     cmd.args(claude_args(model, &settings, &mcp, crate::claude::managed_mcp_path().exists()))
         .env("DISABLE_AUTOUPDATER", "1")
-        .env("CLAUDE_CODE_ENTRYPOINT", crate::claude::CLAUDE_ENTRYPOINT)
         .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
         .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
         .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1");
+    if let Some(entrypoint) = crate::claude::claude_entrypoint() {
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+    }
     if let Some(profile) = &account.profile_dir {
         cmd.env(CLAUDE.profile_env, profile);
     }

@@ -262,6 +262,15 @@ pub struct ThreadMeta {
     /// Alerts for this thread are muted (capability `alert_controls`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
+    /// When a Model Profile thread failed over away from row 0 due to rate
+    /// limits, the primary row's target it failed over from (used by opt-in
+    /// `Settings::failover_return_to_primary` to return once limits reset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_over_from: Option<Target>,
+    /// When the most recent completed turn (`StopReason::Completed`) finished.
+    /// Cleared on `Compacted` and `Cleared`. Used for prompt-cache expiry hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -400,6 +409,10 @@ pub struct QueuedMessage {
     /// When the message was put in the queue. Missing from older queues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<DateTime<Utc>>,
+    /// Hold this queued message until both the thread and all active child
+    /// sub-agents have finished (Hard Queue, capability `hard_queue`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wait_for_helpers: bool,
 }
 
 impl QueuedMessage {
@@ -529,6 +542,10 @@ pub struct McpServerInfo {
     /// that project's file.
     #[serde(default)]
     pub needs_trust: bool,
+    /// Start this stdio server immediately instead of waiting for the first
+    /// tool call. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1078,5 +1095,30 @@ mod tests {
         let target = catalog.default_target().unwrap();
         assert_eq!(target.model, "claude-opus-5-5");
         assert_eq!(target.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn thread_meta_last_turn_completed_at_is_backward_compatible() {
+        let json = r#"{
+            "id": "t-legacy",
+            "title": "Legacy thread",
+            "project_dir": ".",
+            "target": { "provider": "claude", "model": "claude-sonnet-4" },
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:05:00Z"
+        }"#;
+        let meta: ThreadMeta = serde_json::from_str(json).unwrap();
+        assert_eq!(meta.last_turn_completed_at, None);
+
+        // When None, field is skipped during serialization.
+        let serialized = serde_json::to_string(&meta).unwrap();
+        assert!(!serialized.contains("last_turn_completed_at"));
+
+        // When Some, round-trips cleanly.
+        let mut with_ts = meta;
+        let ts = "2026-12-01T10:15:00Z".parse::<DateTime<Utc>>().unwrap();
+        with_ts.last_turn_completed_at = Some(ts);
+        let round_trip: ThreadMeta = serde_json::from_str(&serde_json::to_string(&with_ts).unwrap()).unwrap();
+        assert_eq!(round_trip.last_turn_completed_at, Some(ts));
     }
 }

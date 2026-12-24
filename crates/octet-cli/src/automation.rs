@@ -180,6 +180,11 @@ pub async fn run(paths: &Paths, cwd: Option<PathBuf>, command: AutomationCommand
                 thread_id: None,
                 effort: None,
                 last_error: None,
+                gate_command: None,
+                quiet_if_unchanged: false,
+                single_pin: false,
+                follow_model: false,
+                last_gate_skipped_at: None,
             };
             let before: Vec<String> = client.automations().await?.into_iter().map(|a| a.id).collect();
             let automations = client.put_automation(wanted).await?;
@@ -433,6 +438,11 @@ mod tests {
             thread_id: None,
             effort: None,
             last_error: None,
+            gate_command: None,
+            quiet_if_unchanged: false,
+            single_pin: false,
+            follow_model: false,
+            last_gate_skipped_at: None,
         }
     }
 

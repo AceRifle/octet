@@ -296,7 +296,7 @@ async fn delegate_tool(paths: &Paths, thread: &str) -> Value {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional. The model to use, in loose words: `gemini flash`, `codex`, `sonnet high`, or `profile/<alias>` for a Model Profile. Leave out to use the agent's own setting, or the same model as you.",
+                    "description": "Optional. The model to use, in loose words: `gemini flash`, `codex`, `sonnet high`, `profile/<alias>` for a Model Profile, or `tier/<name>` for a configured model router tier. Leave out to use the agent's own setting, or the same model as you.",
                 },
                 "effort": {
                     "type": "string",
@@ -507,6 +507,12 @@ async fn listing(paths: &Paths, thread: &str) -> Result<String> {
         let names: Vec<String> =
             profiles.iter().map(|profile| format!("profile/{}", profile.alias)).collect();
         out.push_str(&format!("- Model Profiles: {}\n", names.join(", ")));
+    }
+    let settings = client.settings().await?;
+    if !settings.router_tiers.is_empty() {
+        let tiers: Vec<String> =
+            settings.router_tiers.iter().map(|(name, target)| format!("tier/{name} -> {target}")).collect();
+        out.push_str(&format!("- Tiers: {}\n", tiers.join(", ")));
     }
     Ok(out)
 }

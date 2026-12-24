@@ -544,7 +544,7 @@ async fn chats_from_claude_code_and_codex_are_brought_in() {
     let only = h.client.importable(Some("codex")).await.unwrap();
     assert_eq!(only.iter().map(|chat| chat.id.as_str()).collect::<Vec<_>>(), [CODEX_CHAT]);
     assert_eq!(h.client.importable(Some("claude")).await.unwrap().len(), 2);
-    assert!(h.client.importable(Some("cursor")).await.is_err());
+    assert!(h.client.importable(Some("unknown-source")).await.is_err());
 
     // A Claude Code chat becomes a thread with what was typed and answered.
     let ordinary = h.thread().await;

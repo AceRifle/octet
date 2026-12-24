@@ -33,7 +33,9 @@ pub mod github;
 pub mod send;
 pub mod together;
 
-pub use github::{extract_actions_run_id, pull_request_details, rerun_failed_checks, AsAccount};
+pub use github::{
+    extract_actions_run_id, pr_check_log, pull_request_details, rerun_failed_checks, AsAccount,
+};
 
 pub use bring::{bring_ignored, Brought, Limits, BRING_LIMITS, INCLUDE_FILE};
 pub use clone::{

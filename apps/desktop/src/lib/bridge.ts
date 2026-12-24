@@ -209,6 +209,7 @@ export interface Backend {
   setProjectExtraDirs(projectDir: string, dirs: string[], machine?: string | null): Promise<Settings>;
   /** Move an idle thread to another project folder. */
   moveThreadProject(thread: string, projectDir: string, machine?: string | null): Promise<ThreadSnapshot>;
+  promoteWorktree(thread: string, machine?: string | null): Promise<ThreadSnapshot>;
   /** Re-point a project whose folder moved on disk from `from` to `to`. */
   relocateProject(from: string, to: string, machine?: string | null): Promise<{ moved: number }>;
   /** Open a read-only side question beside a thread. */
@@ -561,6 +562,15 @@ async function tauriBackend(): Promise<Backend> {
     moveThreadProject: async (thread, projectDir, machine) => {
       const answer = await call<Response>("request", {
         req: { thread_move_project: { thread, project_dir: projectDir } },
+        machine: machine ?? null,
+        requestId: null,
+      });
+      if (typeof answer === "object" && answer !== null && "thread" in answer) return answer.thread;
+      throw new Error("Unexpected response from engine.");
+    },
+    promoteWorktree: async (thread, machine) => {
+      const answer = await call<Response>("request", {
+        req: { thread_promote_worktree: { thread } },
         machine: machine ?? null,
         requestId: null,
       });

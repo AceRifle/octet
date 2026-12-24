@@ -88,11 +88,56 @@ impl Engine {
         );
     }
 
+    /// If `thread` belongs to an automation with `quiet_if_unchanged` and its
+    /// latest live assistant message contains the `OCTET_QUIET` sentinel line,
+    /// mark it read and archived (unless `reuse_thread`), save & broadcast, and
+    /// return `true` so `AlertKind::Finished` is suppressed.
+    fn apply_quiet_automation_run(&mut self, thread: &str) -> bool {
+        let Some(auto_id) = self
+            .threads
+            .get(thread)
+            .and_then(|snapshot| snapshot.meta.automation.as_deref())
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        let Some(reuse_thread) = self
+            .automations
+            .get(&auto_id)
+            .filter(|automation| automation.quiet_if_unchanged)
+            .map(|automation| automation.reuse_thread)
+        else {
+            return false;
+        };
+        let events =
+            octet_core::event::live(eventlog::read(&self.paths.events_file(thread), 0).unwrap_or_default());
+        let quiet = events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::AssistantMessage { text } => Some(super::automation::has_quiet_sentinel(text)),
+            _ => None,
+        });
+        if quiet != Some(true) {
+            return false;
+        }
+        if let Some(snapshot) = self.threads.get_mut(thread) {
+            snapshot.meta.unread = false;
+            if !reuse_thread {
+                snapshot.meta.archived = true;
+            }
+            snapshot.meta.updated_at = Utc::now();
+        }
+        self.saved(thread);
+        true
+    }
+
     pub(super) fn turn_ended(&mut self, thread: &str, stop: StopReason) {
         // What its project has to merge may have changed (`project_merge`).
         self.project_work_changed_for(thread);
         let started = self.turn_started.remove(thread);
         let already_told = self.out_of_usage.remove(thread).is_some();
+        if stop == StopReason::Completed && self.apply_quiet_automation_run(thread) {
+            self.hook(hooks::THREAD_FINISHED, thread, "The AI is done and waiting for you.");
+            return;
+        }
         // Nobody saw it end: it goes on the list of things to look at. An
         // interrupted (stopped) turn is never marked unread / "Done".
         let unattended = if stop == StopReason::Interrupted { false } else { self.ended_unwatched(thread) };
@@ -175,6 +220,8 @@ mod tests {
                 side_of: None,
                 side_history_seq: None,
                 muted,
+                failed_over_from: None,
+                last_turn_completed_at: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -200,5 +247,98 @@ mod tests {
         assert!(!is_thread_muted(&threads, "other"));
         assert!(!is_thread_muted(&threads, "other-child"));
         assert!(!is_thread_muted(&threads, "missing"));
+    }
+
+    #[tokio::test]
+    async fn quiet_if_unchanged_archives_and_suppresses_finished_alert() {
+        let home = std::env::temp_dir().join(format!("octet-alert-quiet-{}", octet_core::new_id()));
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = Paths::at(home.clone());
+        paths.ensure().unwrap();
+        let (inbox, _) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        engine.uis.insert(1, Ui { tx: ui_tx, subscriptions: HashSet::new(), background: false });
+
+        let make_auto = |reuse_thread: bool| octet_core::proto::Automation {
+            id: String::new(),
+            name: "Quiet check".into(),
+            prompt: "Check".into(),
+            project_dir: project.clone(),
+            target: None,
+            profile: None,
+            permission: None,
+            isolation: Isolation::Folder,
+            schedule: octet_core::proto::Schedule::Every { minutes: 30 },
+            enabled: true,
+            last_run: None,
+            last_thread: None,
+            next_run: None,
+            reuse_thread,
+            thread_id: None,
+            effort: None,
+            last_error: None,
+            gate_command: None,
+            quiet_if_unchanged: true,
+            single_pin: false,
+            follow_model: false,
+            last_gate_skipped_at: None,
+        };
+
+        // 1. Non-reused quiet automation with OCTET_QUIET: unread=false, archived=true, no Finished alert.
+        let Response::Automations(list) = engine.automation_put(make_auto(false)).unwrap() else {
+            panic!("expected Automations");
+        };
+        let auto_id = list[0].id.clone();
+        let mut t1 = snap("t-quiet", None, false);
+        t1.meta.automation = Some(auto_id.clone());
+        t1.meta.unread = true;
+        engine.threads.insert("t-quiet".into(), t1);
+        let mut log = eventlog::EventLog::open(&engine.paths.events_file("t-quiet")).unwrap();
+        log.append(EventKind::AssistantMessage { text: "Nothing changed.\nOCTET_QUIET".into() }).unwrap();
+
+        while ui_rx.try_recv().is_ok() {}
+        engine.turn_ended("t-quiet", StopReason::Completed);
+
+        assert!(!engine.threads["t-quiet"].meta.unread);
+        assert!(engine.threads["t-quiet"].meta.archived);
+        let mut saw_finished_alert = false;
+        while let Ok(frame) = ui_rx.try_recv() {
+            if let Ok(EngineFrame::Notify(Notification::Alert { kind: Some(AlertKind::Finished), .. })) =
+                serde_json::from_str::<EngineFrame>(&frame)
+            {
+                saw_finished_alert = true;
+            }
+        }
+        assert!(!saw_finished_alert, "quiet run must suppress AlertKind::Finished");
+
+        // 2. Reused quiet automation with OCTET_QUIET: unread=false, stays unarchived, no Finished alert.
+        let Response::Automations(list2) = engine.automation_put(make_auto(true)).unwrap() else {
+            panic!("expected Automations");
+        };
+        let reuse_auto_id = list2.last().unwrap().id.clone();
+        let mut t2 = snap("t-reuse-quiet", None, false);
+        t2.meta.automation = Some(reuse_auto_id);
+        engine.threads.insert("t-reuse-quiet".into(), t2);
+        let mut log2 = eventlog::EventLog::open(&engine.paths.events_file("t-reuse-quiet")).unwrap();
+        log2.append(EventKind::AssistantMessage { text: "octet_quiet".into() }).unwrap();
+
+        while ui_rx.try_recv().is_ok() {}
+        engine.turn_ended("t-reuse-quiet", StopReason::Completed);
+
+        assert!(!engine.threads["t-reuse-quiet"].meta.unread);
+        assert!(!engine.threads["t-reuse-quiet"].meta.archived);
+        let mut saw_finished_alert2 = false;
+        while let Ok(frame) = ui_rx.try_recv() {
+            if let Ok(EngineFrame::Notify(Notification::Alert { kind: Some(AlertKind::Finished), .. })) =
+                serde_json::from_str::<EngineFrame>(&frame)
+            {
+                saw_finished_alert2 = true;
+            }
+        }
+        assert!(!saw_finished_alert2);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -41,6 +41,7 @@ export function SideQuestionPane({
   const parentId = thread.meta.id;
   const machine = useStore((state) => machineOf(state, parentId));
   const catalog = useStore((state) => catalogOf(state, machine?.id ?? null));
+  const defaultSideTarget = useStore((state) => state.settings?.side_question_target ?? null);
   const sideId = useStore((state) => state.sideThreadByParent[parentId] ?? null);
   const sideThread = useStore((state) => (sideId !== null ? (state.threads[sideId] ?? null) : null));
   const transcript = useStore((state) => (sideId !== null ? (state.transcripts[sideId] ?? null) : null));
@@ -48,18 +49,20 @@ export function SideQuestionPane({
 
   // Independent model choice before the first side question is created; once a
   // side thread exists, its own `meta.target` is the source of truth.
-  const [chosenTarget, setChosenTarget] = useState<Target>(() => ({ ...thread.meta.target }));
+  const [chosenTarget, setChosenTarget] = useState<Target>(() => ({ ...(defaultSideTarget ?? thread.meta.target) }));
   const [sending, setSending] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const followingRef = useRef(true);
 
   useEffect(() => {
     if (sideThread === null) {
-      setChosenTarget({ ...thread.meta.target });
+      setChosenTarget({ ...(defaultSideTarget ?? thread.meta.target) });
     }
-  }, [parentId, sideThread, thread.meta.target]);
+  }, [parentId, sideThread, defaultSideTarget, thread.meta.target]);
 
   useEffect(() => {
+    followingRef.current = true;
     inputRef.current?.focus();
   }, [parentId, sideId]);
 
@@ -74,8 +77,15 @@ export function SideQuestionPane({
   const streamingText = transcript?.streaming ?? "";
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!followingRef.current) return;
+    let rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      const el = scrollRef.current;
+      if (el && followingRef.current) el.scrollTop = el.scrollHeight;
+    });
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+    };
   }, [visibleItems.length, streamingText, busy]);
 
   const modelGroups = useMemo(() => {
@@ -113,6 +123,7 @@ export function SideQuestionPane({
   const handleSend = async () => {
     const text = draft.trim();
     if (text === "" || sending) return;
+    followingRef.current = true;
     setSending(true);
     const ok = await sendSideQuestion(parentId, text, sideThread === null ? { target: chosenTarget } : undefined);
     setSending(false);
@@ -183,7 +194,14 @@ export function SideQuestionPane({
         Started with this thread&apos;s history (read-only — does not change the main thread)
       </div>
 
-      <div className="side-question-messages" ref={scrollRef}>
+      <div
+        className="side-question-messages"
+        ref={scrollRef}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          followingRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+        }}
+      >
         {visibleItems.length === 0 && streamingText === "" && !busy && (
           <p className="side-question-empty">
             Ask a quick question about this conversation, or type <code>/btw …</code> in the main box.

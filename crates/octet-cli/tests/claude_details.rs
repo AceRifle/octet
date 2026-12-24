@@ -415,9 +415,12 @@ async fn the_effort_changes_without_starting_claude_code_again() {
     set_effort(&h, &thread, "high").await;
     assert_eq!(effort_said(&mut h, &thread).await, "high");
     assert_eq!(starts(&h).len(), 1, "it was started again");
-    let asked = controls(&h, "apply_flag_settings");
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0]["settings"]["effortLevel"], "high");
+    let effort_asked: Vec<_> = controls(&h, "apply_flag_settings")
+        .into_iter()
+        .filter(|c| c["settings"].get("effortLevel").is_some())
+        .collect();
+    assert_eq!(effort_asked.len(), 1);
+    assert_eq!(effort_asked[0]["settings"]["effortLevel"], "high");
     h.finish().await;
 }
 
@@ -433,7 +436,11 @@ async fn an_effort_claude_code_refuses_starts_it_again_as_before() {
     let all = starts(&h);
     assert_eq!(all.len(), 2);
     assert_eq!(value_of(&all[1], "--effort").as_deref(), Some("low"));
-    assert_eq!(controls(&h, "apply_flag_settings").len(), 1);
+    let effort_asked: Vec<_> = controls(&h, "apply_flag_settings")
+        .into_iter()
+        .filter(|c| c["settings"].get("effortLevel").is_some())
+        .collect();
+    assert_eq!(effort_asked.len(), 1);
     h.finish().await;
 }
 
@@ -494,7 +501,10 @@ async fn tools_octet_cannot_serve_are_taken_away_and_the_updater_is_off() {
     assert_eq!(args.iter().filter(|arg| *arg == "--disallowedTools").count(), 1, "{args:?}");
     let refused: Vec<String> =
         value_of(&args, "--disallowedTools").unwrap().split(',').map(str::to_string).collect();
-    assert_eq!(refused, ["ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "RemoteTrigger"]);
+    assert_eq!(
+        refused,
+        ["ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "RemoteTrigger", "Monitor"]
+    );
     // Its own question with choices is left to it: Octet shows it.
     assert!(!refused.iter().any(|tool| tool == "AskUserQuestion"));
     // Claude's own sub-agents are left as they are.

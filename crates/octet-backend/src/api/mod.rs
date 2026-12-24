@@ -410,6 +410,9 @@ mod tests {
             last_answer: None,
             instructions: None,
             extra_dirs: Vec::new(),
+            omit_entrypoint: false,
+            auto_compact_percent: None,
+            fast_steer: false,
         }
     }
 

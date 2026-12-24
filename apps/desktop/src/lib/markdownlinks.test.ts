@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { Markdown, MarkdownLinkProvider } from "../components/Markdown";
-import { classifyMarkdownLink, fileUrlFor, markdownUrlTransform } from "./markdownlinks";
+import { citedFilePath, classifyMarkdownLink, fileUrlFor, markdownUrlTransform } from "./markdownlinks";
 
 describe("markdownUrlTransform", () => {
   it("preserves web, mail, local file URLs, Windows paths, and relative links", () => {
@@ -173,5 +173,54 @@ describe("Markdown rendered links", () => {
     );
     expect(html).toContain('title="C:\\repo\\AGENTS.md"');
     expect(html).not.toContain("href=");
+  });
+
+  it("recognizes cited inline-code file paths and rejects commands, URLs, and plain code", () => {
+    expect(citedFilePath("src/foo.rs")).toBe("src/foo.rs");
+    expect(citedFilePath("crates/octet-core/src/proto.rs:42")).toBe("crates/octet-core/src/proto.rs");
+    expect(citedFilePath("apps/desktop/src/App.tsx:10-20")).toBe("apps/desktop/src/App.tsx");
+    expect(citedFilePath("C:\\Users\\sam\\repo\\file.md")).toBe("C:\\Users\\sam\\repo\\file.md");
+    expect(citedFilePath("/abs/path/file.ts:12:3")).toBe("/abs/path/file.ts");
+    expect(citedFilePath("docker/Dockerfile")).toBe("docker/Dockerfile");
+
+    for (const nonPath of [
+      "",
+      "cargo test -p octet-core",
+      "https://example.com/foo.ts",
+      "http://localhost:3000/app.js",
+      "javascript:alert(1)",
+      "file:///C:/repo/foo.rs",
+      "123",
+      "10/20",
+      "state.settings",
+      "claude/sonnet",
+      "--flag=value",
+      "src/*.rs",
+    ]) {
+      expect(citedFilePath(nonPath), nonPath).toBeNull();
+    }
+  });
+
+  it("renders cited inline-code paths as links only when openFiles is true", () => {
+    const localHtml = renderToStaticMarkup(
+      createElement(
+        MarkdownLinkProvider,
+        { openFiles: true, baseDir: "/home/sam/repo" },
+        createElement(Markdown, { text: "Check `src/foo.rs:42`." }),
+      ),
+    );
+    expect(localHtml).toContain('class="cited-path-link"');
+    expect(localHtml).toContain('title="Open /home/sam/repo/src/foo.rs"');
+
+    const remoteHtml = renderToStaticMarkup(
+      createElement(
+        MarkdownLinkProvider,
+        { openFiles: false, baseDir: "/home/sam/repo" },
+        createElement(Markdown, { text: "Check `src/foo.rs:42`." }),
+      ),
+    );
+    expect(remoteHtml).not.toContain("cited-path-link");
+    expect(remoteHtml).not.toContain("Open /home/sam/repo");
+    expect(remoteHtml).toContain("<code>src/foo.rs:42</code>");
   });
 });

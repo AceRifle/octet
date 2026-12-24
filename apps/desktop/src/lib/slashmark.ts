@@ -66,7 +66,7 @@ export function spoken(entry: MenuEntry): string {
   return about === "" ? `${kindLabel(entry)}: /${entry.name}` : `${kindLabel(entry)}: /${entry.name}: ${about}`;
 }
 
-const OWN_NONE = { compact: false, remember: false, clear: false };
+const OWN_NONE = { compact: false, remember: false, clear: false, fork: false };
 
 interface SlashToken {
   name: string;
@@ -121,11 +121,14 @@ export function slashMarks(text: string, listed: readonly CommandInfo[] | undefi
     // Octet's own commands act first, as `submit` has it.
     const own = appCommand(message, place.thread && place.clears);
     const ownEntry = (wanted: string): SlashMark[] => {
-      const entry = menuEntries([], { compact: true, remember: true, clear: true }).find((item) => item.name === wanted)!;
+      const entry = menuEntries([], { compact: true, remember: true, clear: true, fork: true }).find(
+        (item) => item.name === wanted,
+      )!;
       return [{ start, end, entry }];
     };
     if (own?.kind === "compact" && place.thread) return place.busy ? [] : ownEntry("compact");
     if (own?.kind === "clear" && place.thread) return place.busy ? [] : ownEntry("clear");
+    if (own?.kind === "fork" && place.thread) return ownEntry("fork");
     if (own?.kind === "remember" && place.project) return ownEntry("remember");
   }
 

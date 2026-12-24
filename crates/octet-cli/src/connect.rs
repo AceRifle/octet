@@ -2217,17 +2217,44 @@ fn thing(kind: &str, name: &str, labels: &Labels) -> String {
 fn setting_words(name: &str) -> String {
     match name {
         "failover" => "the switch \"failover\"".to_string(),
+        "failover_return_to_primary" => "Return to primary model after limit reset".to_string(),
         "notifications" => "the switch \"notifications\"".to_string(),
+        "alert_prefs" => "your alert preferences".to_string(),
+        "keep_awake" => "the switch \"keep-awake\"".to_string(),
+        "keep_awake_on_ac_only" => "the switch \"keep-awake-on-ac-only\"".to_string(),
         "sub_agents" => "the switch \"sub-agents\"".to_string(),
         "house_rules" => "the switch \"house-rules\"".to_string(),
         "agent_models" => "the models your agents run on".to_string(),
+        "router_tiers" => "your sub-agent model tiers".to_string(),
         "disabled_skills" => "which skills are switched off".to_string(),
         "disabled_mcp_servers" => "which tool servers are switched off".to_string(),
         "voice_words" => "your own words for dictation".to_string(),
+        "voice_language" => "your fixed dictation language".to_string(),
+        "voice_languages" => "the languages you speak".to_string(),
         "guard" => "the switch \"guard\"".to_string(),
         "wait_for_reset" => "the switch \"wait-for-reset\"".to_string(),
         "longest_wait" => "how long Octet waits for a limit to reset".to_string(),
         "written_names" => "the switch \"written-names\"".to_string(),
+        "claude_keeps_memory" => "the switch \"claude-keeps-memory\"".to_string(),
+        "codex_shared" => "the switch \"codex-shared\"".to_string(),
+        "provider_updates" => "the switch \"provider-updates\"".to_string(),
+        "auto_update_providers" => "Update AI programs automatically after 24 hours".to_string(),
+        "auto_update" => "the switch \"auto-update\"".to_string(),
+        "removed_builtins" => "which built-in agents, skills and commands are hidden".to_string(),
+        "auto_compact_percent" => "the auto-compact threshold".to_string(),
+        "auto_compact_by_provider" => "per-program auto-compact overrides".to_string(),
+        "finish_sound" => "the finish chime setting".to_string(),
+        "enter_steers" => "the \"Enter steers\" setting".to_string(),
+        "shortcuts" => "your keyboard shortcuts".to_string(),
+        "diff_layout" => "the diff layout setting".to_string(),
+        "list_arrange" => "the thread list ordering".to_string(),
+        "show_archived" => "whether archived threads are shown".to_string(),
+        "search_archived" => "whether search includes archived threads".to_string(),
+        "fast_steer" => "Fast steer interrupts running tools".to_string(),
+        "github_owner_rules" => "your GitHub owner account rules".to_string(),
+        "side_question_target" => "your default model for side questions".to_string(),
+        "favorite_models" => "your favorite models".to_string(),
+        "resize_images" => "whether large pasted images are resized".to_string(),
         _ => "a setting this Octet does not know yet".to_string(),
     }
 }
@@ -3013,7 +3040,9 @@ mod tests {
         assert_eq!(thing("setting", "written_names", &none), "the switch \"written-names\"");
         assert_eq!(thing("setting", "from_later", &none), "a setting this Octet does not know yet");
         for name in octet_core::shared::SETTINGS {
-            assert!(!thing("setting", name, &none).contains('_'), "{name}");
+            let label = thing("setting", name, &none);
+            assert!(!label.contains('_'), "{name}");
+            assert_ne!(label, "a setting this Octet does not know yet", "{name} has no label");
         }
         assert_eq!(thing("tool_server", "github", &none), "the tool server \"github\"");
         // (Its name is an id, never shown.)

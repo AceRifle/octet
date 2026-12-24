@@ -57,7 +57,7 @@ impl Engine {
             bail!("{name} is installed already.");
         }
         // From here it is held as an update holds it.
-        self.updates.updating.insert(spec.id, reply.conn);
+        self.updates.updating.insert(spec.id, Some(reply.conn));
         self.updates.installing.insert(spec.id);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         self.updates.stops.insert(spec.id, stop);

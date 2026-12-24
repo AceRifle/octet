@@ -22,6 +22,84 @@ const SHORTEST_MINUTES: u32 = 5;
 /// Where the answer to a message goes that no window sent: nowhere.
 /// (Connections are numbered from 1.)
 const NOBODY: Reply = Reply { conn: 0, id: 0, token: 0 };
+/// Standing note appended to an automation's prompt when `quiet_if_unchanged` is true.
+const QUIET_NOTE: &str = "\n\n[Octet automation: If nothing needs action or attention, end your reply with the single line OCTET_QUIET so this run stays quiet.]";
+/// How long an automation's gate command may run before being killed and skipped.
+const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether a completed assistant reply contains a trimmed line equal to
+/// `OCTET_QUIET` (case-insensitive).
+pub(super) fn has_quiet_sentinel(text: &str) -> bool {
+    text.lines().any(|line| line.trim().eq_ignore_ascii_case("OCTET_QUIET"))
+}
+
+/// Run an automation's shell gate command in `project_dir` with a scrubbed
+/// environment, closed stdin, ignored stdout/stderr, and a hard timeout.
+/// Returns `true` only when the command exits with code 0 before `timeout`.
+fn run_gate_command(cmd: &str, project_dir: &Path, timeout: Duration) -> bool {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(cmd).creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    for name in octet_backend::process::leaked_vars() {
+        command.env_remove(name);
+    }
+    for name in octet_backend::mcp::octets_secrets() {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(project_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    octet_backend::process::kill_tree_now(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Return IDs of other pinned threads belonging to `automation_id` that should
+/// be unpinned when `single_pin` is active for `active_thread`.
+fn single_pin_unpin_ids(
+    threads: &BTreeMap<String, ThreadSnapshot>,
+    automation_id: &str,
+    active_thread: &str,
+) -> Vec<String> {
+    threads
+        .iter()
+        .filter(|(id, snapshot)| {
+            id.as_str() != active_thread
+                && snapshot.meta.pinned
+                && snapshot.meta.automation.as_deref() == Some(automation_id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
 
 pub(super) struct Automations {
     list: Vec<Automation>,
@@ -57,6 +135,10 @@ impl Automations {
     /// watching and nothing is working.
     pub(super) fn any_enabled(&self) -> bool {
         self.list.iter().any(|automation| automation.enabled)
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Automation> {
+        self.list.iter().find(|automation| automation.id == id)
     }
 
     fn check_every(&self) -> Duration {
@@ -366,6 +448,8 @@ impl Engine {
             .take()
             .map(|effort| effort.trim().to_string())
             .filter(|effort| !effort.is_empty());
+        automation.gate_command =
+            automation.gate_command.take().map(|cmd| cmd.trim().to_string()).filter(|cmd| !cmd.is_empty());
 
         automation.id = automation.id.trim().to_string();
         if automation.id.is_empty() {
@@ -377,6 +461,7 @@ impl Engine {
         automation.last_run = before.as_ref().and_then(|before| before.last_run);
         automation.last_thread = before.as_ref().and_then(|before| before.last_thread.clone());
         automation.last_error = before.as_ref().and_then(|before| before.last_error.clone());
+        automation.last_gate_skipped_at = before.as_ref().and_then(|before| before.last_gate_skipped_at);
         automation.thread_id = if automation.reuse_thread {
             before.as_ref().filter(|b| b.reuse_thread).and_then(|b| b.thread_id.clone())
         } else {
@@ -492,11 +577,70 @@ impl Engine {
         !self.at_rest(&thread.meta)
     }
 
-    /// Start a run: decide where it works (which means a look at the
-    /// project, off this loop), then make its thread and send the message.
-    /// `reply` is the window that asked for it; a run that was due has none.
+    /// Record that a scheduled run was skipped at 0 tokens by `gate_command`.
+    fn record_gate_skip(&mut self, automation_id: &str) {
+        if let Some(entry) = self.automations.list.iter_mut().find(|entry| entry.id == automation_id) {
+            let now = Utc::now();
+            let skipped_at = match entry.last_run {
+                Some(last_run) if now <= last_run => last_run + chrono::Duration::milliseconds(1),
+                _ => now,
+            };
+            entry.last_gate_skipped_at = Some(skipped_at);
+            entry.last_error = None;
+            self.automations_changed();
+        }
+    }
+
+    /// Pin `active_thread` and unpin any prior threads of `automation_id`.
+    fn apply_single_pin(&mut self, automation_id: &str, active_thread: &str) {
+        let to_unpin = single_pin_unpin_ids(&self.threads, automation_id, active_thread);
+        for other in to_unpin {
+            if let Some(snapshot) = self.threads.get_mut(&other) {
+                snapshot.meta.pinned = false;
+            }
+            self.saved(&other);
+        }
+        if let Some(snapshot) = self.threads.get_mut(active_thread) {
+            if !snapshot.meta.pinned {
+                snapshot.meta.pinned = true;
+                self.saved(active_thread);
+            }
+        }
+    }
+
+    /// Start a run: run the optional gate command (for scheduled runs only),
+    /// then decide where it works (which means a look at the project, off this
+    /// loop), then make its thread and send the message. `reply` is the window
+    /// that asked for it; a run that was due has none.
     fn start_run(&mut self, automation: Automation, reply: Option<Reply>) {
         self.automations.starting.insert(automation.id.clone());
+        if reply.is_none() {
+            if let Some(gate) = automation
+                .gate_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|cmd| !cmd.is_empty())
+                .map(str::to_string)
+            {
+                let project_dir = automation.project_dir.clone();
+                self.off_loop(
+                    move || Ok(run_gate_command(&gate, &project_dir, GATE_TIMEOUT)),
+                    move |engine, passed| {
+                        if matches!(passed, Ok(true)) {
+                            engine.start_run_after_gate(automation, None);
+                        } else {
+                            engine.automations.starting.remove(&automation.id);
+                            engine.record_gate_skip(&automation.id);
+                        }
+                    },
+                );
+                return;
+            }
+        }
+        self.start_run_after_gate(automation, reply);
+    }
+
+    fn start_run_after_gate(&mut self, automation: Automation, reply: Option<Reply>) {
         let wanted = automation.isolation;
         let project_dir = automation.project_dir.clone();
         let existing_isolation = if automation.reuse_thread {
@@ -585,7 +729,11 @@ impl Engine {
                 Err(_) => (profile.rows.first().cloned().unwrap_or_else(|| self.default_target()), None),
             },
             None => {
-                let target = automation.target.clone().unwrap_or_else(|| self.default_target());
+                let mut target = automation.target.clone().unwrap_or_else(|| self.default_target());
+                if automation.follow_model && automation.target.is_some() {
+                    let catalog = self.provider_catalog(&target.provider);
+                    target.model = octet_routing::resolve::follow_model_family(&target.model, &catalog);
+                }
                 let account = self.usable_account(&target.provider);
                 (target, account)
             }
@@ -656,7 +804,7 @@ impl Engine {
                 read_only: false,
                 isolation,
                 workspace: None,
-                pinned: false,
+                pinned: automation.single_pin,
                 automation: Some(automation.id.clone()),
                 unread: false,
                 created_at: now,
@@ -671,6 +819,8 @@ impl Engine {
                 side_of: None,
                 side_history_seq: None,
                 muted: false,
+                failed_over_from: None,
+                last_turn_completed_at: None,
             };
             let id = meta.id.clone();
             self.threads.insert(
@@ -680,6 +830,9 @@ impl Engine {
             self.saved(&id);
             id
         };
+        if automation.single_pin {
+            self.apply_single_pin(&automation.id, &id);
+        }
         if let Some(entry) = self.automations.list.iter_mut().find(|entry| entry.id == automation.id) {
             entry.last_run = Some(now);
             entry.last_thread = Some(id.clone());
@@ -689,8 +842,17 @@ impl Engine {
             }
             self.automations_changed();
         }
-        let message =
-            Request::Send { thread: id.clone(), text: automation.prompt.clone(), attachments: Vec::new() };
+        let prompt = if automation.quiet_if_unchanged {
+            format!("{}{QUIET_NOTE}", automation.prompt)
+        } else {
+            automation.prompt.clone()
+        };
+        let message = Request::Send {
+            thread: id.clone(),
+            text: prompt,
+            attachments: Vec::new(),
+            wait_for_helpers: false,
+        };
         if let Err(err) = self.message(NOBODY, id.clone(), message) {
             self.run_failed(&id, &format!("{err:#}"));
             *told = true;
@@ -878,6 +1040,11 @@ mod tests {
             thread_id: None,
             effort: None,
             last_error: None,
+            gate_command: None,
+            quiet_if_unchanged: false,
+            single_pin: false,
+            follow_model: false,
+            last_gate_skipped_at: None,
         }
     }
 
@@ -1215,5 +1382,137 @@ mod tests {
         rescheduled.schedule = Schedule::Once { at: new_future };
         assert!(check_once_future(Some(&spent), &rescheduled, later).is_ok());
         assert_eq!(next_on_put(Some(&spent), &rescheduled, later, &zone(), 60), Some(new_future));
+    }
+
+    #[test]
+    fn gate_command_exit_zero_allows_and_nonzero_skips() {
+        let dir = std::env::temp_dir();
+        assert!(run_gate_command("exit 0", &dir, Duration::from_secs(5)));
+        assert!(!run_gate_command("exit 1", &dir, Duration::from_secs(5)));
+        assert!(has_quiet_sentinel("All good.\n  octet_quiet  \n"));
+        assert!(has_quiet_sentinel("OCTET_QUIET"));
+        assert!(!has_quiet_sentinel("Not quiet: OCTET_QUIET inline"));
+
+        // Verify Octet's own secrets (`OCTET_TOKEN`, `OCTET_API_KEY_*`) are stripped.
+        let prev_token = std::env::var_os("OCTET_TOKEN");
+        let prev_key = std::env::var_os("OCTET_API_KEY_TEST");
+        std::env::set_var("OCTET_TOKEN", "top-secret-token");
+        std::env::set_var("OCTET_API_KEY_TEST", "top-secret-key");
+        #[cfg(windows)]
+        let check_stripped =
+            "if defined OCTET_TOKEN (exit 1) else if defined OCTET_API_KEY_TEST (exit 1) else (exit 0)";
+        #[cfg(not(windows))]
+        let check_stripped = "test -z \"${OCTET_TOKEN:-}${OCTET_API_KEY_TEST:-}\"";
+        let stripped = run_gate_command(check_stripped, &dir, Duration::from_secs(5));
+        match prev_token {
+            Some(val) => std::env::set_var("OCTET_TOKEN", val),
+            None => std::env::remove_var("OCTET_TOKEN"),
+        }
+        match prev_key {
+            Some(val) => std::env::set_var("OCTET_API_KEY_TEST", val),
+            None => std::env::remove_var("OCTET_API_KEY_TEST"),
+        }
+        assert!(stripped, "OCTET_TOKEN and OCTET_API_KEY_TEST must be stripped from gate subprocess");
+    }
+
+    #[tokio::test]
+    async fn gate_skip_stamps_last_gate_skipped_at_without_creating_thread() {
+        let home = std::env::temp_dir().join(format!("octet-auto-gate-{}", octet_core::new_id()));
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = Paths::at(home.clone());
+        paths.ensure().unwrap();
+        let (inbox, mut rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        let mut auto = make_automation(Schedule::Every { minutes: 30 }, true);
+        auto.id = String::new();
+        auto.project_dir = project;
+        auto.gate_command = Some("exit 1".into());
+        let Response::Automations(list) = engine.automation_put(auto).unwrap() else {
+            panic!("expected Automations response");
+        };
+        let saved = list[0].clone();
+
+        engine.start_run(saved.clone(), None);
+        // Drain the off-loop callback posted to inbox.
+        let done = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        if let Msg::Then(apply) = done {
+            apply(&mut engine);
+        } else {
+            panic!("expected Msg::Then callback from gate check");
+        }
+
+        assert!(engine.threads.is_empty(), "gate skip must not create a thread");
+        let updated = engine.automations.get(&saved.id).unwrap();
+        assert!(updated.last_gate_skipped_at.is_some());
+        assert_eq!(updated.last_error, None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn single_pin_pins_latest_and_unpins_prior_threads_of_same_automation() {
+        let home = std::env::temp_dir().join(format!("octet-auto-pin-{}", octet_core::new_id()));
+        let paths = Paths::at(home.clone());
+        paths.ensure().unwrap();
+        let (inbox, _) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        let make_thread = |id: &str, automation: Option<&str>, pinned: bool| {
+            let now = Utc::now();
+            ThreadSnapshot {
+                meta: ThreadMeta {
+                    id: id.into(),
+                    title: id.into(),
+                    project_dir: home.clone(),
+                    target: Target::new("claude", "sonnet"),
+                    account: None,
+                    permission: PermissionMode::Ask,
+                    status: ThreadStatus::Idle,
+                    backend_sessions: BTreeMap::new(),
+                    archived: false,
+                    parent: None,
+                    profile: None,
+                    agent: None,
+                    read_only: false,
+                    isolation: Isolation::Folder,
+                    workspace: None,
+                    pinned,
+                    automation: automation.map(str::to_string),
+                    unread: false,
+                    waiting: None,
+                    carried_on: 0,
+                    title_auto: false,
+                    no_project: false,
+                    asks_question: false,
+                    last_stop: None,
+                    extra_dirs: Vec::new(),
+                    side_of: None,
+                    side_history_seq: None,
+                    muted: false,
+                    failed_over_from: None,
+                    last_turn_completed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                queue: Vec::new(),
+                queue_held: false,
+                usage: None,
+                draft: None,
+            }
+        };
+
+        engine.threads.insert("old-run".into(), make_thread("old-run", Some("a1"), true));
+        engine.threads.insert("new-run".into(), make_thread("new-run", Some("a1"), false));
+        engine.threads.insert("other-auto".into(), make_thread("other-auto", Some("a2"), true));
+        engine.threads.insert("manual".into(), make_thread("manual", None, true));
+
+        engine.apply_single_pin("a1", "new-run");
+
+        assert!(!engine.threads["old-run"].meta.pinned);
+        assert!(engine.threads["new-run"].meta.pinned);
+        assert!(engine.threads["other-auto"].meta.pinned);
+        assert!(engine.threads["manual"].meta.pinned);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

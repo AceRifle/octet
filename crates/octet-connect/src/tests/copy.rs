@@ -494,6 +494,7 @@ async fn a_remote_reads_the_copy_and_is_on_the_machine_again_when_it_is_back() {
         thread: "t-plain".into(),
         text: "must never arrive".into(),
         attachments: Vec::new(),
+        wait_for_helpers: false,
     };
     let asked = tokio::time::Instant::now();
     assert_eq!(remote.request(send()).await.unwrap_err(), OFF);

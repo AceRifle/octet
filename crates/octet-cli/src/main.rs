@@ -32,7 +32,9 @@ mod tui;
 mod uninstall;
 mod update;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -82,13 +84,13 @@ enum Command {
     /// Connect, list or remove provider accounts.
     Account {
         #[command(subcommand)]
-        action: account::AccountAction,
+        action: Option<account::AccountAction>,
     },
     /// The GitHub accounts git and gh act as for your projects: list, add
     /// (a token, or one of the gh program's logins), remove.
     Github {
         #[command(subcommand)]
-        action: github::GithubAction,
+        action: Option<github::GithubAction>,
     },
     /// A project's repository on GitHub and the account that acts on it.
     Project {
@@ -99,13 +101,13 @@ enum Command {
     /// through Octet, with an SSH key it never sees.
     Server {
         #[command(subcommand)]
-        action: project_servers::ServerAction,
+        action: Option<project_servers::ServerAction>,
     },
     /// This computer's secrets: API keys, passwords and the like the AI can
     /// use by name in a command, without seeing them.
     Secret {
         #[command(subcommand)]
-        action: secrets::SecretAction,
+        action: Option<secrets::SecretAction>,
     },
     /// Show the models your connected providers offer.
     Models {
@@ -134,7 +136,7 @@ enum Command {
     /// the AI extra tools. List, add, remove, switch on or off, try out.
     Mcp {
         #[command(subcommand)]
-        action: servers::McpAction,
+        action: Option<servers::McpAction>,
     },
     /// The terminals opened for your threads: list them, see what one has
     /// printed, close one.
@@ -146,7 +148,7 @@ enum Command {
     /// another. Set it up, add devices, join, see how it is going.
     Connect {
         #[command(subcommand)]
-        action: connect::ConnectAction,
+        action: Option<connect::ConnectAction>,
     },
     /// The computers of your Connect that run threads: which are on, and
     /// which one this is. Reach one with: octet --on <name> …
@@ -156,12 +158,12 @@ enum Command {
     /// Octet's own folder (`octet browser install`) and removed again.
     Browser {
         #[command(subcommand)]
-        action: browser_setup::BrowserAction,
+        action: Option<browser_setup::BrowserAction>,
     },
     /// Inspect or stop Octet's background engine.
     Engine {
         #[command(subcommand)]
-        action: info::EngineAction,
+        action: Option<info::EngineAction>,
     },
     /// Install the newest version of Octet. Safe while threads are working.
     Update(update::UpdateArgs),
@@ -270,6 +272,14 @@ enum Command {
     /// handed goes into this file (taken before anything else in `main`).
     #[command(name = "__status-line", hide = true)]
     StatusLine { file: PathBuf },
+    /// Open an http(s) URL in a thread's built-in Octet browser (used by the
+    /// Linux terminal `BROWSER` helper).
+    #[command(name = "__open-url", hide = true)]
+    OpenUrl {
+        #[arg(long)]
+        thread: String,
+        url: String,
+    },
     #[command(flatten)]
     Review(review::ReviewCommand),
     #[command(flatten)]
@@ -388,7 +398,7 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
             | library::LibraryCommand::Usage { .. }
             | library::LibraryCommand::Import { .. } => None,
         },
-        Command::Account { action } => match action {
+        Command::Account { action } => match action.as_ref().unwrap_or(&Account::List) {
             // The key is stored, or the vendor's sign-in runs, where this is typed.
             Account::Add { .. } => Some("account add"),
             Account::SignIn { .. } => Some("account sign-in"),
@@ -399,26 +409,27 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
             | Account::Resume { .. } => None,
         },
         // A pasted token is stored where this is typed.
-        Command::Github { action } => github::here_only(action),
+        Command::Github { action } => action.as_ref().and_then(github::here_only),
         // The folder is passed on as typed; the engine reached reads it.
         Command::Project { .. } => None,
         // A key is written into this computer's key store, and a passphrase
         // goes only to this computer's engine.
-        Command::Server { action } => project_servers::here_only(action),
+        Command::Server { action } => action.as_ref().and_then(project_servers::here_only),
         // A value or a passphrase goes only to this computer's engine.
-        Command::Secret { action } => secrets::here_only(action),
-        Command::Mcp { action } => match action {
+        Command::Secret { action } => action.as_ref().and_then(secrets::here_only),
+        Command::Mcp { action } => match action.as_ref() {
             // These write the list of tool servers under Octet's home, or
             // look at a folder of this computer.
-            Mcp::Add { .. } => Some("mcp add"),
-            Mcp::Remove { .. } => Some("mcp remove"),
-            Mcp::Trust { .. } => Some("mcp trust"),
-            Mcp::List { .. }
-            | Mcp::Enable { .. }
-            | Mcp::Disable { .. }
-            | Mcp::KeepHere { .. }
-            | Mcp::Share { .. }
-            | Mcp::Test { .. } => None,
+            Some(Mcp::Add { .. }) => Some("mcp add"),
+            Some(Mcp::Remove { .. }) => Some("mcp remove"),
+            Some(Mcp::Trust { .. }) => Some("mcp trust"),
+            None
+            | Some(Mcp::List { .. })
+            | Some(Mcp::Enable { .. })
+            | Some(Mcp::Disable { .. })
+            | Some(Mcp::KeepHere { .. })
+            | Some(Mcp::Share { .. })
+            | Some(Mcp::Test { .. }) => None,
         },
         Command::Connect { .. } => Some("connect"),
         Command::Machines => Some("machines"),
@@ -440,6 +451,7 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
         Command::Transcribe { .. } => Some("__transcribe"),
         Command::GuardHook { .. } => Some("__guard"),
         Command::StatusLine { .. } => Some("__status-line"),
+        Command::OpenUrl { .. } => Some("__open-url"),
         Command::Release(_) => Some("__keygen, __sign and __verify"),
     }
 }
@@ -503,91 +515,170 @@ fn dispatch(paths: &Paths, cli: Cli) -> Result<Outcome> {
             Ok(Outcome::Exit(0))
         }
         command => {
-            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            let outcome = runtime.block_on(async {
-                match command {
-                    None => tui::run(paths, &reach::folder(cli.cwd)?).await,
-                    Some(Command::Run(args)) => run::run(paths, args).await.map(Outcome::Exit),
-                    Some(Command::Send(args)) => send::run(paths, args).await.map(Outcome::Exit),
-                    Some(Command::Threads { all, json }) => done(info::threads(paths, all, json).await),
-                    Some(Command::Account { action }) => done(account::run(paths, action).await),
-                    Some(Command::Github { action }) => done(github::run(paths, action).await),
-                    Some(Command::Project { action }) => done(github::project(paths, action).await),
-                    Some(Command::Server { action }) => done(project_servers::run(paths, action).await),
-                    Some(Command::Secret { action }) => done(secrets::run(paths, action).await),
-                    Some(Command::Models { refresh }) => done(info::models(paths, refresh).await),
-                    Some(Command::Engine { action }) => done(info::engine(paths, action).await),
-                    Some(Command::Connect { action }) => done(connect::run(paths, action).await),
-                    Some(Command::Machines) => done(connect::machines(paths).await),
-                    Some(Command::Browser { action }) => done(browser_setup::run(paths, action).await),
-                    Some(Command::HubProcess) => done(connect::hub(paths).await),
-                    Some(Command::LinkProcess) => done(connect::link(paths).await),
-                    Some(Command::Terminals { action }) => done(terminal::run(paths, action).await),
-                    Some(Command::TerminalHost(args)) => done(terminal::host(paths, args).await),
-                    // (The multi-threaded runtime is what keeps the browser
-                    // alive on Linux: see `browser::Helper::open`.)
-                    Some(Command::BrowserHost) => done(browser::host(paths).await),
-                    Some(Command::Profile { action }) => done(settings::profile(paths, action).await),
-                    Some(Command::Settings { name, value }) => {
-                        done(settings::settings(paths, name, value).await)
-                    }
-                    Some(Command::Agents { action }) => {
-                        done(settings::agents(paths, &reach::folder(cli.cwd)?, action).await)
-                    }
-                    Some(Command::Mcp { action }) => done(servers::run(paths, cli.cwd, action).await),
-                    Some(Command::ToolServer { thread, home, delegate }) => {
-                        let paths = home.map_or_else(|| paths.clone(), Paths::at);
-                        done(mcp::serve(&paths, thread, delegate.unwrap_or(true)).await)
-                    }
-                    Some(Command::RunToolServer { source, project, home, name }) => {
-                        let paths = home.map_or_else(|| paths.clone(), Paths::at);
-                        // (Does not come back on systems where the tool
-                        // server takes this process's place.)
-                        std::process::exit(servers::launch(&paths, &source, project.as_deref(), &name))
-                    }
-                    Some(Command::Skills(command)) => {
-                        done(skills::run(paths, &reach::folder(cli.cwd)?, command).await)
-                    }
-                    Some(Command::Review(command)) => done(review::run(paths, command).await),
-                    Some(Command::Rewind(command)) => done(rewind::run(paths, command).await),
-                    Some(Command::Library(command)) => done(library::run(paths, command).await),
-                    Some(Command::Automation(command)) => {
-                        done(automation::run(paths, cli.cwd, command).await)
-                    }
-                    Some(Command::Update(args)) => done(update::run(paths, args).await),
-                    Some(Command::Uninstall(args)) => done(uninstall::run(paths, args).await),
-                    Some(Command::EngineProcess { stay: false, wait: false }) => {
-                        done(octet_engine::serve(paths.clone()).await)
-                    }
-                    Some(Command::EngineProcess { stay: false, wait: true }) => {
-                        done(octet_engine::serve_waiting(paths.clone()).await)
-                    }
-                    Some(Command::EngineProcess { stay: true, .. }) => {
-                        done(octet_engine::serve_staying(paths.clone()).await)
-                    }
-                    Some(Command::RunnerProcess { thread }) => {
-                        // What the thread's AI starts from here on is the
-                        // thread's: its servers are listed by it.
-                        let _mark = octet_engine::programs::mark(paths, &thread, "runner")
-                            .map_err(|err| eprintln!("could not mark this thread's programs: {err:#}"))
-                            .ok();
-                        done(octet_runner::run(paths.clone(), thread).await)
-                    }
-                    Some(
-                        Command::Version
-                        | Command::Release(_)
-                        | Command::Install(_)
-                        | Command::Transcribe { .. }
-                        | Command::GuardHook { .. }
-                        | Command::StatusLine { .. }
-                        | Command::Confined { .. },
-                    ) => unreachable!(),
-                }
-            });
-            // Background tasks (connection readers) must not hold the exit up.
-            runtime.shutdown_background();
-            outcome
+            // Windows gives the main thread a 1 MiB stack (vs 8 MiB on
+            // Linux/macOS). Match the 8 MiB stack on both the driving thread
+            // and Tokio workers, and heap-box each subcommand's future so
+            // debug builds never overflow the stack.
+            const STACK_BYTES: usize = 8 * 1024 * 1024;
+            let paths = paths.clone();
+            let cwd = cli.cwd;
+            let handle = std::thread::Builder::new()
+                .name("octet-main".into())
+                .stack_size(STACK_BYTES)
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .thread_stack_size(STACK_BYTES)
+                        .build()?;
+                    let outcome = runtime.block_on(command_future(paths, cwd, command));
+                    // Background tasks (connection readers) must not hold the exit up.
+                    runtime.shutdown_background();
+                    outcome
+                })?;
+            match handle.join() {
+                Ok(outcome) => outcome,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         }
+    }
+}
+
+fn command_future(
+    paths: Paths,
+    cwd: Option<PathBuf>,
+    command: Option<Command>,
+) -> Pin<Box<dyn Future<Output = Result<Outcome>>>> {
+    let done = |result: Result<()>| result.map(|()| Outcome::Exit(0));
+    match command {
+        None => Box::pin(async move { tui::run(&paths, &reach::folder(cwd)?).await }),
+        Some(Command::Run(args)) => Box::pin(async move { run::run(&paths, args).await.map(Outcome::Exit) }),
+        Some(Command::Send(args)) => {
+            Box::pin(async move { send::run(&paths, args).await.map(Outcome::Exit) })
+        }
+        Some(Command::Threads { all, json }) => {
+            Box::pin(async move { done(info::threads(&paths, all, json).await) })
+        }
+        Some(Command::Account { action }) => Box::pin(async move {
+            done(account::run(&paths, action.unwrap_or(account::AccountAction::List)).await)
+        }),
+        Some(Command::Github { action }) => {
+            Box::pin(
+                async move { done(github::run(&paths, action.unwrap_or(github::GithubAction::List)).await) },
+            )
+        }
+        Some(Command::Project { action }) => {
+            Box::pin(async move { done(github::project(&paths, action).await) })
+        }
+        Some(Command::Server { action }) => Box::pin(async move {
+            let action = match action {
+                Some(action) => action,
+                None => project_servers::ServerAction::List { folder: reach::folder(cwd)? },
+            };
+            done(project_servers::run(&paths, action).await)
+        }),
+        Some(Command::Secret { action }) => Box::pin(async move {
+            done(secrets::run(&paths, action.unwrap_or(secrets::SecretAction::List)).await)
+        }),
+        Some(Command::Models { refresh }) => {
+            Box::pin(async move { done(info::models(&paths, refresh).await) })
+        }
+        Some(Command::Engine { action }) => {
+            Box::pin(
+                async move { done(info::engine(&paths, action.unwrap_or(info::EngineAction::Status)).await) },
+            )
+        }
+        Some(Command::Connect { action }) => Box::pin(async move {
+            done(connect::run(&paths, action.unwrap_or(connect::ConnectAction::Status)).await)
+        }),
+        Some(Command::Machines) => Box::pin(async move { done(connect::machines(&paths).await) }),
+        Some(Command::Browser { action }) => Box::pin(async move {
+            done(
+                browser_setup::run(
+                    &paths,
+                    action.unwrap_or(browser_setup::BrowserAction::Status { json: false }),
+                )
+                .await,
+            )
+        }),
+        Some(Command::HubProcess) => Box::pin(async move { done(connect::hub(&paths).await) }),
+        Some(Command::LinkProcess) => Box::pin(async move { done(connect::link(&paths).await) }),
+        Some(Command::Terminals { action }) => {
+            Box::pin(async move { done(terminal::run(&paths, action).await) })
+        }
+        Some(Command::TerminalHost(args)) => {
+            Box::pin(async move { done(terminal::host(&paths, args).await) })
+        }
+        // (The multi-threaded runtime is what keeps the browser
+        // alive on Linux: see `browser::Helper::open`.)
+        Some(Command::BrowserHost) => Box::pin(async move { done(browser::host(&paths).await) }),
+        Some(Command::Profile { action }) => {
+            Box::pin(async move { done(settings::profile(&paths, action).await) })
+        }
+        Some(Command::Settings { name, value }) => {
+            Box::pin(async move { done(settings::settings(&paths, name, value).await) })
+        }
+        Some(Command::Agents { action }) => {
+            Box::pin(async move { done(settings::agents(&paths, &reach::folder(cwd)?, action).await) })
+        }
+        Some(Command::Mcp { action }) => Box::pin(async move {
+            done(
+                servers::run(&paths, cwd, action.unwrap_or(servers::McpAction::List { project: None })).await,
+            )
+        }),
+        Some(Command::OpenUrl { thread, url }) => Box::pin(async move {
+            let validated = validate_open_url(&url)?;
+            if let Ok((client, _)) = octet_engine::connect(&paths).await {
+                let _ = client.browser_open(&thread, octet_engine::BrowserAddress::Address(&validated)).await;
+            }
+            Ok(Outcome::Exit(0))
+        }),
+        Some(Command::ToolServer { thread, home, delegate }) => Box::pin(async move {
+            let paths = home.map_or_else(|| paths.clone(), Paths::at);
+            done(mcp::serve(&paths, thread, delegate.unwrap_or(true)).await)
+        }),
+        Some(Command::RunToolServer { source, project, home, name }) => Box::pin(async move {
+            let paths = home.map_or_else(|| paths.clone(), Paths::at);
+            // (Does not come back on systems where the tool
+            // server takes this process's place.)
+            std::process::exit(servers::launch(&paths, &source, project.as_deref(), &name))
+        }),
+        Some(Command::Skills(command)) => {
+            Box::pin(async move { done(skills::run(&paths, &reach::folder(cwd)?, command).await) })
+        }
+        Some(Command::Review(command)) => Box::pin(async move { done(review::run(&paths, command).await) }),
+        Some(Command::Rewind(command)) => Box::pin(async move { done(rewind::run(&paths, command).await) }),
+        Some(Command::Library(command)) => Box::pin(async move { done(library::run(&paths, command).await) }),
+        Some(Command::Automation(command)) => {
+            Box::pin(async move { done(automation::run(&paths, cwd, command).await) })
+        }
+        Some(Command::Update(args)) => Box::pin(async move { done(update::run(&paths, args).await) }),
+        Some(Command::Uninstall(args)) => Box::pin(async move { done(uninstall::run(&paths, args).await) }),
+        Some(Command::EngineProcess { stay: false, wait: false }) => {
+            Box::pin(async move { done(octet_engine::serve(paths).await) })
+        }
+        Some(Command::EngineProcess { stay: false, wait: true }) => {
+            Box::pin(async move { done(octet_engine::serve_waiting(paths).await) })
+        }
+        Some(Command::EngineProcess { stay: true, .. }) => {
+            Box::pin(async move { done(octet_engine::serve_staying(paths).await) })
+        }
+        Some(Command::RunnerProcess { thread }) => Box::pin(async move {
+            // What the thread's AI starts from here on is the
+            // thread's: its servers are listed by it.
+            let _mark = octet_engine::programs::mark(&paths, &thread, "runner")
+                .map_err(|err| eprintln!("could not mark this thread's programs: {err:#}"))
+                .ok();
+            done(octet_runner::run(paths, thread).await)
+        }),
+        Some(
+            Command::Version
+            | Command::Release(_)
+            | Command::Install(_)
+            | Command::Transcribe { .. }
+            | Command::GuardHook { .. }
+            | Command::StatusLine { .. }
+            | Command::Confined { .. },
+        ) => unreachable!(),
     }
 }
 
@@ -644,14 +735,81 @@ fn hand_over(program: &Path) -> ExitCode {
     }
 }
 
+/// Validate that a URL passed to `octet __open-url` is strictly `http://` or
+/// `https://` with a non-empty host and no control characters.
+fn validate_open_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("Refusing to open URL: expected an http:// or https:// address.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("Refusing to open URL: only http:// and https:// are allowed."))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() {
+        anyhow::bail!("Refusing to open URL: missing host.");
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
     /// Catches commands whose options clash, which would otherwise only show
     /// up when that command is run.
     #[test]
     fn the_command_line_is_consistent() {
         super::Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn bare_group_commands_parse_without_subcommand() {
+        for args in [
+            vec!["octet", "account"],
+            vec!["octet", "github"],
+            vec!["octet", "server"],
+            vec!["octet", "secret"],
+            vec!["octet", "mcp"],
+            vec!["octet", "connect"],
+            vec!["octet", "browser"],
+            vec!["octet", "engine"],
+            vec!["octet", "usage", "--json"],
+            vec!["octet", "usage", "--days", "7", "--json"],
+        ] {
+            let parsed = super::Cli::try_parse_from(&args);
+            assert!(parsed.is_ok(), "failed to parse {args:?}: {:?}", parsed.err());
+        }
+        let parsed = super::Cli::try_parse_from(["octet", "usage", "--json"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(super::Command::Library(super::library::LibraryCommand::Usage { days: 30, json: true }))
+        ));
+    }
+
+    #[test]
+    fn open_url_accepts_only_http_and_https() {
+        assert_eq!(
+            super::validate_open_url("https://example.com/path?a=1").unwrap(),
+            "https://example.com/path?a=1"
+        );
+        assert_eq!(super::validate_open_url("http://localhost:3000/").unwrap(), "http://localhost:3000/");
+        assert_eq!(super::validate_open_url("HTTPS://Example.COM").unwrap(), "HTTPS://Example.COM");
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "ftp://example.com/file",
+            "http://",
+            "https:///no-host",
+            "https://example.com/has space",
+            "https://example.com/\nnewline",
+        ] {
+            assert!(super::validate_open_url(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

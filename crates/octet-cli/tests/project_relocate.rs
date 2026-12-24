@@ -51,11 +51,21 @@ async fn move_thread_project_updates_dir_clears_sessions_and_refuses_worktree_or
     let first_events = h.ask(&thread, "hello in A").await;
     assert!(!answer(&first_events).is_empty());
 
-    // Move to Project B -> project_dir updates to B, backend_sessions cleared, next message runs in B.
+    // Move to Project B -> project_dir updates to B, backend_sessions cleared, updated_at preserved, next message runs in B.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let before_move = loop {
+        let snap = h.client.threads(false).await.unwrap().into_iter().find(|t| t.meta.id == thread).unwrap();
+        if snap.meta.status == ThreadStatus::Idle {
+            break snap;
+        }
+        assert!(std::time::Instant::now() < deadline, "thread never returned to Idle");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     let moved = h.client.move_thread_project(&thread, &project_b).await.unwrap();
     assert_eq!(moved.meta.project_dir, canon_b);
     assert!(!moved.meta.no_project);
     assert!(moved.meta.backend_sessions.is_empty(), "backend_sessions should be cleared on move");
+    assert_eq!(moved.meta.updated_at, before_move.meta.updated_at, "updated_at should be preserved on move");
 
     // Next turn genuinely runs in Project B's working directory.
     let write_events = h.ask(&thread, "[write:moved.txt=in-project-b]").await;
@@ -183,6 +193,11 @@ async fn relocate_project_migrates_threads_settings_automations_and_repairs_work
         thread_id: None,
         effort: None,
         last_error: None,
+        gate_command: None,
+        quiet_if_unchanged: false,
+        single_pin: false,
+        follow_model: false,
+        last_gate_skipped_at: None,
     };
     h.client.put_automation(automation).await.unwrap();
 

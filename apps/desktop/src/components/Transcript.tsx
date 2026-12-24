@@ -5,17 +5,19 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { browserAsk, browserTool, type BrowserAskKind } from "../lib/browser";
 import { BY_OCTET, failureTitle } from "../lib/carryon";
 import { copyText } from "../lib/clipboard";
-import { formatQuote } from "../lib/quote";
+import { toggleDictation } from "../lib/dictation";
+import { formatQuote, rangeTouchesThinking } from "../lib/quote";
 import { formatSideQuote } from "../lib/sidequestion";
 import { addToUnsent } from "../lib/unsent";
 import { duration, keepsItsPlace, opensByItself, stabilizeTimeline, timeline, workSteps, workSummary, type Entry } from "../lib/timeline";
 import { targetLabel } from "../lib/format";
 import { isNarrow } from "../lib/narrow";
-import { atTheComputer } from "../lib/phone";
+import { atTheComputer, dictationOffered } from "../lib/phone";
 import { dimmedFrom, goBackTo } from "../lib/goingback";
 import {
   accountsOf,
   approve,
+  can,
   canForceStop,
   canSideQuestion,
   catalogOf,
@@ -118,7 +120,7 @@ const ItemView = memo(function ItemView({
         );
       }
       return (
-        <div className="item item-user" data-key={at}>
+        <div className="item item-user" data-key={at} data-user-turn="true">
           <div className="bubble">
             {item.steer && <span className="steer-tag">steered</span>}
             <SentText thread={thread} text={item.text} steer={item.steer === true} />
@@ -382,7 +384,7 @@ export function WorkingTimer({ startedAt }: { startedAt: string | null }) {
 function Thinking({ text, at }: { text: string; at: number }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="item item-detail" data-key={at}>
+    <div className="item item-detail" data-key={at} data-thinking="true">
       <button type="button" className="detail-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="detail-main">
           <span className="detail-name">Thought</span>
@@ -985,7 +987,7 @@ export function WorkGroup({
                   <Fragment key={item.key}>{draw(item)}</Fragment>
                 ))}
                 {segment.liveThinking && (
-                  <div className="item item-detail item-live-thinking">
+                  <div className="item item-detail item-live-thinking" data-thinking="true">
                     <div className="detail-head detail-head-static">
                       <span className="detail-main">
                         <span className="detail-name live-shine">Thinking</span>
@@ -1127,7 +1129,7 @@ export function Transcript({
       }
       const range = selection.getRangeAt(0);
       const anchor = range.commonAncestorContainer;
-      if (!container.contains(anchor)) {
+      if (!container.contains(anchor) || rangeTouchesThinking(range, container)) {
         setQuotePill(null);
         return;
       }
@@ -1187,16 +1189,66 @@ export function Transcript({
     openSideQuestionWithQuote(id, quoted);
   };
 
+  const canVoice = useStore((state) => can(state, "voice") && dictationOffered(can(state, "dictation")));
+
+  const applyDictateReply = () => {
+    applyQuote();
+    toggleDictation(id);
+  };
+
   // A different thread starts at its end again.
   useEffect(() => {
     setShown(PAGE);
     following.current = true;
   }, [id]);
 
+  // Step through user turns via customizable prev/next turn shortcuts (`octet:jump-turn`).
+  useEffect(() => {
+    const onJumpTurn = (event: Event) => {
+      const detail = (event as CustomEvent<{ direction: "prev" | "next" }>).detail;
+      const element = scroller.current;
+      if (!element || !detail) return;
+      const turns = [...element.querySelectorAll<HTMLElement>("[data-user-turn]")];
+      if (turns.length === 0) return;
+      const containerTop = element.getBoundingClientRect().top;
+      let target: HTMLElement | undefined;
+      if (detail.direction === "prev") {
+        for (let i = turns.length - 1; i >= 0; i -= 1) {
+          if (turns[i]!.getBoundingClientRect().top - containerTop < -8) {
+            target = turns[i];
+            break;
+          }
+        }
+        target ??= turns[0];
+      } else {
+        for (let i = 0; i < turns.length; i += 1) {
+          if (turns[i]!.getBoundingClientRect().top - containerTop > 8) {
+            target = turns[i];
+            break;
+          }
+        }
+        target ??= turns[turns.length - 1];
+      }
+      if (target) {
+        following.current = false;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    };
+    window.addEventListener("octet:jump-turn", onJumpTurn);
+    return () => window.removeEventListener("octet:jump-turn", onJumpTurn);
+  }, []);
+
   const items = transcript.items;
   useLayoutEffect(() => {
-    const element = scroller.current;
-    if (element && following.current) element.scrollTop = element.scrollHeight;
+    if (!following.current) return;
+    let rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      const element = scroller.current;
+      if (element && following.current) element.scrollTop = element.scrollHeight;
+    });
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+    };
   }, [id, items.length, transcript.streaming.length, transcript.thinking.length, loaded, shown]);
 
   // In the phone layout the keyboard opening makes the conversation lower: what was at its end stays there.
@@ -1387,7 +1439,7 @@ export function Transcript({
           </div>
         )}
         {!hasLiveWork && liveThinking !== "" && (
-          <div className="live-status" aria-live="polite">
+          <div className="live-status" aria-live="polite" data-thinking="true">
             <span className="live-status-label live-shine">Thinking</span>
             <span className="detail-summary">{lastLine(liveThinking)}</span>
           </div>
@@ -1419,6 +1471,11 @@ export function Transcript({
           <button type="button" className="quote-pill-action" onClick={applyQuote}>
             Quote
           </button>
+          {canVoice && change && (
+            <button type="button" className="quote-pill-action" onClick={applyDictateReply}>
+              Dictate reply
+            </button>
+          )}
           {hasSideQuestion && (
             <button type="button" className="quote-pill-action" onClick={applySideQuestion}>
               Ask side question

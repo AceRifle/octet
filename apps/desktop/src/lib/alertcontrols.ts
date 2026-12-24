@@ -24,6 +24,35 @@ export function alertPrefsOf(settings: Pick<Settings, "alert_prefs"> | null | un
   };
 }
 
+export type AlertPreset = "all" | "needs_you" | "off";
+export type AlertPresetState = AlertPreset | "custom";
+
+/** Which one-click preset matches the current notification settings. */
+export function alertPresetOf(notifications: boolean, prefs: AlertPrefs): AlertPresetState {
+  if (!notifications) return "off";
+  if (prefs.finished && prefs.approval && prefs.failed && prefs.out_of_usage) return "all";
+  if (!prefs.finished && prefs.approval && prefs.failed && prefs.out_of_usage) return "needs_you";
+  return "custom";
+}
+
+/** Patch to apply a one-click notification preset (preserving `quiet_at_desktop`). */
+export function applyAlertPreset(preset: AlertPreset): {
+  notifications: boolean;
+  alert_prefs?: Partial<AlertPrefs>;
+} {
+  if (preset === "off") return { notifications: false };
+  if (preset === "needs_you") {
+    return {
+      notifications: true,
+      alert_prefs: { finished: false, approval: true, failed: true, out_of_usage: true },
+    };
+  }
+  return {
+    notifications: true,
+    alert_prefs: { finished: true, approval: true, failed: true, out_of_usage: true },
+  };
+}
+
 /**
  * Create a throttled desktop-presence reporter: calls `send()` at most once
  * per `intervalMs` while `!isHidden()`.

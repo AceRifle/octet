@@ -219,6 +219,7 @@ async fn start(name: &str, pages: &Pages, claude: &Path, codex: &Path, env: &[(&
         "OCTET_PROVIDER_FRESH_SECS",
         "OCTET_PROVIDER_REST_SECS",
         "OCTET_PROVIDER_UPDATE_SECS",
+        "OCTET_PROVIDER_SOAK_SECS",
     ] {
         all.push((name.into(), String::new()));
     }
@@ -754,6 +755,47 @@ async fn a_claude_thread_with_background_work_is_not_put_to_rest() {
     let after = wait_version(&h, "claude", |v| v.in_use.is_none() && v.idle_threads == 1).await;
     assert!(after.in_use.is_none(), "{after:?}");
     assert_eq!(after.idle_threads, 1, "{after:?}");
+
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_engine_with_auto_update_providers_updates_after_the_soak_window() {
+    let pages = Pages::start();
+    pages.set(CLAUDE_LATEST, 200, "2.1.400");
+    pages.set(CODEX_LATEST, 200, r#"{"tag_name":"rust-v0.169.0"}"#);
+    let root = scratch("auto-soak");
+    let claude = program(&native_claude(&root), "2.1.326 (Claude Code)");
+    let codex = program(&npm_codex(&root), "codex-cli 0.169.0");
+    let written = cue(&claude, "version").display().to_string();
+    updates_as(&claude, &format!("say=Updating Claude Code...\nto=2.1.400\nwrite={written}\n"));
+
+    let h = start(
+        "upkeep-auto-soak",
+        &pages,
+        &claude,
+        &codex,
+        &[("OCTET_PROVIDER_SOAK_SECS", "1"), ("OCTET_PROVIDER_KEEP_SECS", "1")],
+    )
+    .await;
+    h.account("claude", "mine").await;
+
+    // Strictly opt-in by default: disabled until explicitly switched on.
+    let mut settings = h.client.settings().await.unwrap();
+    assert!(!settings.auto_update_providers, "auto_update_providers must default to false");
+
+    // Opt in: passive check discovers installed + newest, waits the 1s soak, and
+    // updates the stand-in CLI automatically without a manual ProviderUpdate request.
+    settings.auto_update_providers = true;
+    h.client.set_settings(settings).await.unwrap();
+
+    let updated = wait_version(&h, "claude", |v| v.installed.as_deref() == Some("2.1.400")).await;
+    assert_eq!(updated.installed.as_deref(), Some("2.1.400"));
+    assert!(
+        calls(&claude).iter().any(|args| args.as_slice() == ["update"]),
+        "expected stand-in `claude update` to run automatically, saw {:?}",
+        calls(&claude)
+    );
 
     h.finish().await;
 }

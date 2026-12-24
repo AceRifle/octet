@@ -82,8 +82,16 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 /// The words that are not flags or their values, after `tunnel`.
 fn words(args: &[String]) -> Vec<String> {
-    const WITH_VALUE: [&str; 7] =
-        ["--config", "--origincert", "--metrics", "--loglevel", "--credentials-file", "-o", "--output"];
+    const WITH_VALUE: [&str; 8] = [
+        "--config",
+        "--origincert",
+        "--metrics",
+        "--loglevel",
+        "--protocol",
+        "--credentials-file",
+        "-o",
+        "--output",
+    ];
     let mut out = Vec::new();
     let mut words = args.iter().skip(1);
     while let Some(word) = words.next() {

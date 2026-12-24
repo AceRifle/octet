@@ -12,7 +12,7 @@ import {
   UNTRIED_TAG,
   type SubscriptionEntry,
 } from "../lib/accounts";
-import { alertPrefsOf } from "../lib/alertcontrols";
+import { alertPrefsOf, alertPresetOf, applyAlertPreset } from "../lib/alertcontrols";
 import { LONGEST_CHOICES, LONGEST_TITLE, longestOf, WAIT_TITLE, waitOn } from "../lib/carryon";
 import { HERE_LEAD } from "../lib/elsewhere";
 import { isImeEvent } from "../lib/ime";
@@ -21,7 +21,12 @@ import { GUARD_TITLE, guardOn } from "../lib/guard";
 import { WRITTEN_TITLE, writtenOn } from "../lib/written";
 import { KEEPS_TITLE, keepsMemoryOn } from "../lib/keepsmemory";
 import { CODEX_SHARED_TITLE, codexSharedOn, sharingText } from "../lib/codexshared";
-import { PROVIDER_UPDATES_TITLE, providerUpdatesOn } from "../lib/providerupdates";
+import {
+  AUTO_UPDATE_PROVIDERS_TITLE,
+  autoUpdateProvidersOn,
+  PROVIDER_UPDATES_TITLE,
+  providerUpdatesOn,
+} from "../lib/providerupdates";
 import {
   AUTO_UPDATE_TITLE,
   autoUpdateOn,
@@ -56,6 +61,7 @@ import {
   checkAllOtherOctetUpdates,
   checkForUpdate,
   chooseEnterSteers,
+  chooseFinishSound,
   getState,
   installUpdate,
   loadAgents,
@@ -85,7 +91,7 @@ import {
   type SettingsTab,
 } from "../lib/store";
 import { ENTER_STEERS_TITLE } from "../lib/queue";
-import { finishSoundEnabled, playFinishSound, setFinishSoundEnabled } from "../lib/sound";
+import { playFinishSound, useFinishSound } from "../lib/sound";
 import { API_KEYS_ON_A_COMPUTER, atTheComputer, NONE_ON, onIos, STAY_CONNECTED, STAY_CONNECTED_COST, UPDATES_ON_IOS, UPDATES_THROUGH_CONNECT } from "../lib/phone";
 import { ACCOUNTS, AGENTS, AUTO_COMPACT_TEXTS, GENERAL, sectionLabel, SECTIONS, SKILLS, thingTarget, UPDATES } from "../lib/settingstexts";
 import {
@@ -213,7 +219,8 @@ export function SettingsView() {
 
 function General() {
   const settings = useStore((state) => state.settings);
-  const [finishSound, setFinishSound] = useState(() => finishSoundEnabled());
+  const finishSound = useFinishSound();
+  const enterSteers = useStore((state) => state.enterSteers);
   // Only an engine that knows the switch is offered it (the table says which).
   const canStayOn = useShown(GENERAL.stayOn);
   const canGuard = useShown(GENERAL.guard);
@@ -227,14 +234,10 @@ function General() {
   const canLookForVersions = useShown(GENERAL.programUpdates);
   // (On a phone these are the switches of the computer that stands in, named.)
   const awake = useText(GENERAL.awake).title;
+  const awakeOnAcOnly = useText(GENERAL.awakeOnAcOnly).title;
   const quietAtDesktopLabel = useText(GENERAL.alertQuietAtDesktop).title;
   if (settings === null) {
-    return (
-      <>
-        <Loading />
-        <OnThisDevice />
-      </>
-    );
+    return <Loading />;
   }
   return (
     <section>
@@ -245,6 +248,13 @@ function General() {
             label={GENERAL.failover.title}
             checked={settings.failover}
             onChange={(failover) => changeSettings({ failover })}
+          />
+        </Row>
+        <Row text={GENERAL.failoverReturn}>
+          <Switch
+            label={GENERAL.failoverReturn.title}
+            checked={settings.failover_return_to_primary === true}
+            onChange={(failover_return_to_primary) => changeSettings({ failover_return_to_primary })}
           />
         </Row>
         {canCarryOn && (
@@ -282,10 +292,42 @@ function General() {
         </Row>
         {canAlertControlsSetting && (() => {
           const prefs = alertPrefsOf(settings);
+          const activePreset = alertPresetOf(settings.notifications, prefs);
           const setPref = (patch: Partial<typeof prefs>) =>
             changeSettings({ alert_prefs: { ...prefs, ...patch } });
           return (
             <>
+              <Row text={GENERAL.alertPreset}>
+                <div className="setting-inline" role="group" aria-label={GENERAL.alertPreset.title}>
+                  {(
+                    [
+                      ["all", "All alerts"],
+                      ["needs_you", "Only when a thread needs you"],
+                      ["off", "Off"],
+                    ] as const
+                  ).map(([presetId, label]) => (
+                    <Button
+                      key={presetId}
+                      size="small"
+                      kind={activePreset === presetId ? "primary" : "quiet"}
+                      aria-pressed={activePreset === presetId}
+                      onClick={() => {
+                        const patch = applyAlertPreset(presetId);
+                        changeSettings(
+                          patch.alert_prefs !== undefined
+                            ? {
+                                notifications: patch.notifications,
+                                alert_prefs: { ...prefs, ...patch.alert_prefs },
+                              }
+                            : { notifications: patch.notifications },
+                        );
+                      }}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              </Row>
               <Row text={GENERAL.alertQuietAtDesktop}>
                 <Switch
                   label={quietAtDesktopLabel}
@@ -337,10 +379,7 @@ function General() {
             <Switch
               label={GENERAL.finish_sound.title}
               checked={finishSound}
-              onChange={(on) => {
-                setFinishSound(on);
-                setFinishSoundEnabled(on);
-              }}
+              onChange={(on) => chooseFinishSound(on)}
             />
           </div>
         </Row>
@@ -351,6 +390,15 @@ function General() {
             onChange={(keep_awake) => changeSettings({ keep_awake })}
           />
         </Row>
+        {settings.keep_awake && (
+          <Row text={GENERAL.awakeOnAcOnly}>
+            <Switch
+              label={awakeOnAcOnly}
+              checked={settings.keep_awake_on_ac_only === true}
+              onChange={(keep_awake_on_ac_only) => changeSettings({ keep_awake_on_ac_only })}
+            />
+          </Row>
+        )}
         <Row text={GENERAL.subAgents}>
           <Switch
             label={GENERAL.subAgents.title}
@@ -395,6 +443,15 @@ function General() {
             />
           </Row>
         )}
+        {canLookForVersions && providerUpdatesOn(settings) && (
+          <Row text={GENERAL.autoProgramUpdates}>
+            <Switch
+              label={AUTO_UPDATE_PROVIDERS_TITLE}
+              checked={autoUpdateProvidersOn(settings)}
+              onChange={(auto_update_providers) => changeSettings({ auto_update_providers })}
+            />
+          </Row>
+        )}
         {canGuard && (
           <Row text={GENERAL.guard}>
             <Switch label={GUARD_TITLE} checked={guardOn(settings)} onChange={(guard) => changeSettings({ guard })} />
@@ -409,12 +466,119 @@ function General() {
             />
           </Row>
         )}
+        <Row text={GENERAL.enterSteers}>
+          <Switch label={ENTER_STEERS_TITLE} checked={enterSteers} onChange={chooseEnterSteers} />
+        </Row>
+        <Row text={GENERAL.fastSteer}>
+          <Switch
+            label={GENERAL.fastSteer.title}
+            checked={settings.fast_steer === true}
+            onChange={(fast_steer) => changeSettings({ fast_steer })}
+          />
+        </Row>
+        <SideQuestionModelRow settings={settings} />
+        <Row text={GENERAL.resizeImages}>
+          <Switch
+            label={GENERAL.resizeImages.title}
+            checked={settings.resize_images === true}
+            onChange={(resize_images) => changeSettings({ resize_images })}
+          />
+        </Row>
       </div>
-      <OnThisDevice />
       <p className="settings-foot">
         Threads keep working when this window is closed. Open Octet again to see how they are doing.
       </p>
     </section>
+  );
+}
+
+function SideQuestionModelRow({ settings }: { settings: Settings }) {
+  const catalog = useStore((state) => state.catalog);
+  const canSide = useStore((state) => can(state, "side_question"));
+  if (!canSide) return null;
+  const current = settings.side_question_target ?? null;
+  const value = current ? `${current.provider}::${current.model}` : "";
+  const matchedProvider = current ? catalog.find((entry) => entry.provider === current.provider) : undefined;
+  const matchedModel = current ? matchedProvider?.models.find((m) => m.id === current.model) : undefined;
+  const hasCurrentInCatalog = matchedModel !== undefined;
+  const efforts = matchedModel && current && matchedModel.efforts.length > 0 ? effortChoices(matchedModel, current) : [];
+  const effortValue = matchedModel && current ? shownEffort(matchedModel, current) : "";
+  return (
+    <Row text={GENERAL.sideQuestionModel}>
+      <div className="side-question-setting-controls" style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <select
+          className="select"
+          aria-label={GENERAL.sideQuestionModel.title}
+          value={value}
+          onChange={(event) => {
+            const raw = event.target.value;
+            if (raw === "") {
+              void changeSettings({ side_question_target: null });
+              return;
+            }
+            const sep = raw.indexOf("::");
+            if (sep <= 0) return;
+            const nextProvider = raw.slice(0, sep);
+            const nextModelId = raw.slice(sep + 2);
+            const nextModel = catalog
+              .find((entry) => entry.provider === nextProvider)
+              ?.models.find((m) => m.id === nextModelId);
+            const prevEffort = current?.effort;
+            const keepEffort =
+              prevEffort != null && nextModel !== undefined && nextModel.efforts.includes(prevEffort)
+                ? prevEffort
+                : undefined;
+            void changeSettings({
+              side_question_target: {
+                provider: nextProvider,
+                model: nextModelId,
+                ...(keepEffort !== undefined ? { effort: keepEffort } : {}),
+              },
+            });
+          }}
+        >
+          <option value="">Follow thread</option>
+          {current !== null && !hasCurrentInCatalog && (
+            <option value={value}>
+              {current.provider} / {current.model}
+            </option>
+          )}
+          {catalog
+            .filter((entry) => entry.models.length > 0)
+            .map((entry) => (
+              <optgroup key={entry.provider} label={entry.name || entry.provider}>
+                {entry.models.map((m) => (
+                  <option key={`${entry.provider}::${m.id}`} value={`${entry.provider}::${m.id}`}>
+                    {m.name?.trim() || m.id}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+        </select>
+        {current !== null && efforts.length > 0 && (
+          <select
+            className="select"
+            aria-label="Default effort for side questions"
+            value={effortValue}
+            onChange={(event) => {
+              const nextEffort = event.target.value || undefined;
+              void changeSettings({
+                side_question_target: {
+                  ...current,
+                  ...(nextEffort !== undefined ? { effort: nextEffort } : { effort: undefined }),
+                },
+              });
+            }}
+          >
+            {efforts.map(([val, label]) => (
+              <option key={val} value={val}>
+                {label}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+    </Row>
   );
 }
 
@@ -499,21 +663,6 @@ function AutoCompactRows({ settings }: { settings: Settings }) {
           </div>
         </div>
       )}
-    </>
-  );
-}
-
-/** What is chosen for this device only, kept in this window's storage rather than by the engine. */
-function OnThisDevice() {
-  const enterSteers = useStore((state) => state.enterSteers);
-  return (
-    <>
-      <SubHead text={GENERAL.onThisDevice} />
-      <div className="card">
-        <Row text={GENERAL.enterSteers}>
-          <Switch label={ENTER_STEERS_TITLE} checked={enterSteers} onChange={chooseEnterSteers} />
-        </Row>
-      </div>
     </>
   );
 }
@@ -1594,6 +1743,8 @@ function Agents() {
   const [agents, setAgents] = useState<AgentInfo[] | null>(null);
   /** The agent in the editor; "" for a new one; `null` for none. */
   const [editing, setEditing] = useState<string | null>(null);
+  const [newTierName, setNewTierName] = useState("");
+  const [newTierTarget, setNewTierTarget] = useState("");
 
   useEffect(() => {
     let current = true;
@@ -1615,6 +1766,21 @@ function Agents() {
     changeSettings({ agent_models });
   };
   const names = agents.map((agent) => agent.name);
+  const tiers = Object.entries(settings.router_tiers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const cleanNewTier = newTierName.trim().replace(/^tier\//i, "").trim();
+  const canAddTier = cleanNewTier !== "" && newTierTarget.trim() !== "" && tiers.length < 32;
+  const setTier = (name: string, target: string) => {
+    const router_tiers = { ...(settings.router_tiers ?? {}) };
+    if (target.trim() === "") delete router_tiers[name];
+    else router_tiers[name] = target.trim();
+    changeSettings({ router_tiers });
+  };
+  const addTier = () => {
+    if (!canAddTier) return;
+    setTier(cleanNewTier, newTierTarget);
+    setNewTierName("");
+    setNewTierTarget("");
+  };
 
   return (
     <section>
@@ -1693,6 +1859,61 @@ function Agents() {
           );
         })}
         {agents.length === 0 && <p className="provider-empty">No agents were found.</p>}
+      </div>
+      <div className="card" style={{ marginTop: "16px" }}>
+        <Row text={AGENTS.routerTiers}>{tiers.length > 0 ? <span className="tag">{tiers.length}</span> : null}</Row>
+        {tiers.map(([name, target]) => (
+          <div className="setting" key={name}>
+            <div className="setting-text">
+              <p className="setting-title">
+                <code>tier/{name}</code>
+              </p>
+            </div>
+            <div className="setting-control">
+              <select
+                className="select"
+                value={target}
+                aria-label={`Model for tier ${name}`}
+                onChange={(event) => setTier(name, event.target.value)}
+              >
+                <ModelOptions chosen={target} />
+              </select>
+              <IconButton icon="x" size={14} label={`Remove tier ${name}`} onClick={() => setTier(name, "")} />
+            </div>
+          </div>
+        ))}
+        <div className="setting">
+          <div className="setting-text">
+            <input
+              type="text"
+              className="text-input"
+              placeholder="Tier name (e.g. fast)"
+              aria-label="New tier name"
+              value={newTierName}
+              onChange={(event) => setNewTierName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && canAddTier) {
+                  event.preventDefault();
+                  addTier();
+                }
+              }}
+            />
+          </div>
+          <div className="setting-control">
+            <select
+              className="select"
+              value={newTierTarget}
+              aria-label="Target model or profile for new tier"
+              onChange={(event) => setNewTierTarget(event.target.value)}
+            >
+              <option value="">Choose model or profile…</option>
+              <ModelOptions chosen={newTierTarget} />
+            </select>
+            <Button size="small" disabled={!canAddTier} onClick={addTier}>
+              Add
+            </Button>
+          </div>
+        </div>
       </div>
       {edits ? (
         <>

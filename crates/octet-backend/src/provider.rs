@@ -517,6 +517,7 @@ pub const CURSOR: ProviderSpec = ProviderSpec {
     // The documentation names no variable that moves the login.
     profile_env: "",
     acp_args: &["acp"],
+    acp_flags_if_listed: &["--disable-project-configs", "--trust"],
     sign_in_args: &["login"],
     // Install page: https://cursor.com/docs/cli/installation
     install_hint: "Install it from https://cursor.com/docs/cli/installation",
@@ -537,6 +538,10 @@ pub const OPENCODE: ProviderSpec = ProviderSpec {
     // `OPENCODE_DB` moves its database only, not the whole folder: not used.
     profile_env: "",
     acp_args: &["acp"],
+    // Disable OpenCode 2's built-in interactive `question` tool in headless
+    // ACP mode so sessions never stall; Octet's own `ask` MCP tool handles
+    // questions cleanly.
+    env: &[("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"question":"deny"}}"#)],
     // Sign-in command: https://opencode.ai/docs/cli/providers/
     sign_in_args: &["auth", "login"],
     // The install page itself was not found; this is the vendor's site.
@@ -977,7 +982,9 @@ mod tests {
         // Only telemetry is switched off, never its asking (no
         // `--dangerously-skip-permissions`): Octet's guard sees every request.
         assert_eq!(spec.acp_flags_if_listed, ["--disable-telemetry"]);
-        assert!(PROVIDERS.iter().all(|other| other.id == spec.id || other.acp_flags_if_listed.is_empty()));
+        assert!(PROVIDERS.iter().all(|other| {
+            matches!(other.id, "antigravity" | "cursor") || other.acp_flags_if_listed.is_empty()
+        }));
         assert!(!spec.has_profiles(), "one account per computer");
         assert_eq!(spec.env, [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]);
         assert!(!spec.env.iter().any(|(name, _)| ["SSH_CONNECTION", "BROWSER", "GEMINI_HOME"]
@@ -1253,5 +1260,24 @@ mod tests {
         assert!(spec.upkeep.is_none());
         assert_eq!(resolve_provider_id("pi"), Some("pi"));
         assert_eq!(resolve_provider_id("pi-coding-agent"), Some("pi"));
+    }
+
+    #[test]
+    fn cursor_passes_worktree_and_project_config_safety_flags_when_listed() {
+        let spec = provider("cursor").expect("cursor is registered");
+        assert!(spec.acp_flags_if_listed.contains(&"--disable-project-configs"));
+        assert!(spec.acp_flags_if_listed.contains(&"--trust"));
+    }
+
+    #[test]
+    fn opencode_disables_interactive_question_tool_in_headless_acp_mode() {
+        let spec = provider("opencode").expect("opencode is registered");
+        assert!(
+            spec.env
+                .iter()
+                .any(|&(k, v)| k == "OPENCODE_CONFIG_CONTENT" && v == r#"{"permission":{"question":"deny"}}"#),
+            "expected OPENCODE_CONFIG_CONTENT in OPENCODE.env, got {:?}",
+            spec.env
+        );
     }
 }

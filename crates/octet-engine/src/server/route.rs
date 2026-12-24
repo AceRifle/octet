@@ -12,7 +12,39 @@ use octet_routing::route::{validate_profile, Candidate};
 
 use super::*;
 
+/// Minimum elapsed time after a primary account's `exhausted_until` reset
+/// before auto-returning a failed-over profile thread to row 0.
+const PRIMARY_RETURN_GRACE_SECS: i64 = 60;
+/// Minimum cooldown between automatic returns to primary per thread to prevent
+/// thrashing if limits immediately re-trigger.
+const PRIMARY_RETURN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
 impl Engine {
+    /// Row 0 of the thread's Model Profile, if it follows one.
+    fn primary_row_of(&self, meta: &ThreadMeta) -> Option<Target> {
+        let alias = meta.profile.as_deref()?;
+        self.profile(alias).ok()?.rows.first().cloned()
+    }
+
+    /// Find an available account for `primary` (row 0) whose `exhausted_until`
+    /// (if any) passed at least `PRIMARY_RETURN_GRACE_SECS` ago.
+    fn primary_ready_candidate(
+        &self,
+        plan: &Plan,
+        primary: &Target,
+        now: DateTime<Utc>,
+    ) -> Option<Candidate> {
+        let grace = chrono::Duration::seconds(PRIMARY_RETURN_GRACE_SECS);
+        plan.candidates(&self.accounts)
+            .find(|(row, account)| {
+                *row == primary
+                    && !account.paused
+                    && account.is_available(now)
+                    && account.exhausted_until.is_none_or(|until| now >= until + grace)
+            })
+            .map(|(target, account)| Candidate { target: target.clone(), account: account.id.clone() })
+    }
+
     pub(super) fn profile(&self, alias: &str) -> Result<&Profile> {
         let alias = alias.trim();
         self.profiles.iter().find(|profile| profile.alias.eq_ignore_ascii_case(alias)).ok_or_else(|| {
@@ -73,6 +105,31 @@ impl Engine {
             return Ok(());
         }
         let now = Utc::now();
+        // Opt-in auto-return: if this profile thread previously failed over
+        // away from row 0, return to row 0 once its primary account is ready
+        // again (+60s grace) and the per-thread 10-minute cooldown has passed.
+        if self.settings.failover_return_to_primary
+            && meta.profile.is_some()
+            && meta.failed_over_from.is_some()
+            && self.last_primary_return.get(thread).is_none_or(|at| at.elapsed() >= PRIMARY_RETURN_COOLDOWN)
+        {
+            if let Some(primary) = self.primary_row_of(&meta) {
+                if let Some(candidate) = self.primary_ready_candidate(&plan, &primary, now) {
+                    let model_name = candidate.target.model.clone();
+                    let snapshot = self.thread_mut(thread)?;
+                    snapshot.meta.target = candidate.target;
+                    snapshot.meta.account = Some(candidate.account);
+                    snapshot.meta.failed_over_from = None;
+                    self.last_primary_return.insert(thread.to_string(), Instant::now());
+                    self.settings_changed(thread);
+                    self.say(
+                        thread,
+                        format!("Returned to primary model {model_name} now that its limit has reset."),
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let stays = meta.account.as_ref().is_some_and(|id| {
             plan.covers(&self.accounts, &meta.target, id)
                 && self.account(id).is_ok_and(|a| a.is_available(now))
@@ -82,7 +139,12 @@ impl Engine {
         }
         match plan.pick(&self.accounts, now) {
             Some(next) => {
+                let primary = self.primary_row_of(&meta);
                 let snapshot = self.thread_mut(thread)?;
+                snapshot.meta.failed_over_from = match primary {
+                    Some(row0) if next.target != row0 => Some(row0),
+                    _ => None,
+                };
                 snapshot.meta.target = next.target;
                 snapshot.meta.account = Some(next.account);
                 self.settings_changed(thread);
@@ -186,7 +248,12 @@ impl Engine {
         };
         let note = format!("{from} Carrying on with {to}.");
 
+        let primary = self.primary_row_of(&meta);
         if let Some(snapshot) = self.threads.get_mut(thread) {
+            snapshot.meta.failed_over_from = match primary {
+                Some(row0) if next.target != row0 => Some(row0),
+                _ => None,
+            };
             snapshot.meta.target = next.target;
             snapshot.meta.account = Some(next.account);
         }
@@ -211,6 +278,7 @@ impl Engine {
         let _ = self.store.set_setting("last_profile", &Some(alias.clone()));
         let snapshot = self.thread_mut(thread)?;
         snapshot.meta.profile = Some(alias);
+        snapshot.meta.failed_over_from = None;
         // A thread in the middle of a turn finishes it where it is.
         if let Some(start) = start.filter(|_| !meta.status.is_busy()) {
             snapshot.meta.target = start.target;
@@ -280,12 +348,31 @@ impl Engine {
         self.shared_changed();
     }
 
-    pub(super) fn set_settings(&mut self, mut settings: Settings) -> Result<Response> {
+    pub(super) fn set_settings(&mut self, settings: Settings) -> Result<Response> {
+        self.save_settings(settings, true)
+    }
+
+    /// Save updated settings. `keep_removed_builtins` is true for window
+    /// requests (`Request::SetSettings`), which may hold an older copy of
+    /// `removed_builtins`, and false when Connect's shared set updates it.
+    pub(super) fn save_settings(
+        &mut self,
+        mut settings: Settings,
+        keep_removed_builtins: bool,
+    ) -> Result<Response> {
         settings.voice = bounded_voice(settings.voice);
-        // Which of Octet's own agents, skills and commands were removed is
-        // changed only by the library requests: a window sends the whole
-        // settings back and may hold an older copy of that list.
-        settings.removed_builtins = self.settings.removed_builtins.clone();
+        settings.shortcuts = bounded_shortcuts(settings.shortcuts);
+        settings.voice_languages = bounded_voice_languages(settings.voice_languages);
+        settings.router_tiers = bounded_router_tiers(settings.router_tiers);
+        settings.github_owner_rules = bounded_github_owner_rules(settings.github_owner_rules);
+        settings.favorite_models = bounded_favorite_models(settings.favorite_models);
+        settings.local_setting_overrides.retain(|name| octet_core::shared::SETTINGS.contains(&name.as_str()));
+        if keep_removed_builtins {
+            // Which of Octet's own agents, skills and commands were removed is
+            // changed only by the library requests (or Connect's shared set): a
+            // window sends the whole settings back and may hold an older copy.
+            settings.removed_builtins = self.settings.removed_builtins.clone();
+        }
         settings.project_extra_dirs = self.settings.project_extra_dirs.clone();
         if let Some(dir) = &settings.projects_dir {
             if !dir.is_absolute() {
@@ -317,16 +404,22 @@ impl Engine {
             self.self_update.nudge_auto();
         }
         // Some switches are the same on all the person's machines, and a
-        // tool server that is (no longer) kept here changes what is shared.
-        if before.local_mcp_servers != self.settings.local_mcp_servers {
+        // tool server or locally overridden setting changes what is shared.
+        if before.local_mcp_servers != self.settings.local_mcp_servers
+            || before.local_setting_overrides != self.settings.local_setting_overrides
+        {
             self.shared_changed();
         } else {
             self.shared_switches_changed(&before);
         }
         // Live runners learn about switches that concern them.
+        let removed_changed = before.removed_builtins != self.settings.removed_builtins;
         let live: Vec<String> = self.runners.keys().cloned().collect();
         for thread in live {
             self.settings_changed(&thread);
+            if removed_changed {
+                self.refresh_instructions(&thread);
+            }
         }
         Ok(Response::Settings(self.settings.clone()))
     }
@@ -370,6 +463,137 @@ const VOICE_NAME_CHARS: usize = 40;
 const VOICE_WORD_CHARS: usize = 60;
 /// The most words for dictation that are kept.
 const VOICE_WORDS: usize = 200;
+
+/// The most custom shortcut overrides kept in settings.
+const SHORTCUTS_MAX: usize = 64;
+/// Maximum character length of a shortcut id or combo string.
+const SHORTCUT_CHARS: usize = 64;
+/// Maximum number of spoken dictation languages kept in settings.
+const VOICE_LANGUAGES_MAX: usize = 20;
+/// Maximum number of named sub-agent model router tiers kept in settings.
+const ROUTER_TIERS_MAX: usize = 32;
+/// Maximum character length of a router tier name.
+const ROUTER_TIER_NAME_CHARS: usize = 40;
+/// Maximum character length of a router tier target model/profile string.
+const ROUTER_TIER_TARGET_CHARS: usize = 120;
+/// Maximum number of per-owner GitHub account auto-selection rules kept in settings.
+const GITHUB_OWNER_RULES_MAX: usize = 64;
+/// Maximum character length of a GitHub owner/org name or account ID in a rule.
+const GITHUB_OWNER_RULE_CHARS: usize = 100;
+/// Maximum number of starred/favorite models kept in settings.
+const FAVORITE_MODELS_MAX: usize = 32;
+/// Maximum character length of a `"provider/model"` favorite key.
+const FAVORITE_MODEL_CHARS: usize = 120;
+
+/// Keep favorite model keys bounded (max 32), trimmed, deduplicated, and well-formed.
+pub(super) fn bounded_favorite_models(models: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in models {
+        let key = raw.trim().to_string();
+        if key.is_empty()
+            || !key.contains('/')
+            || key.chars().count() > FAVORITE_MODEL_CHARS
+            || !seen.insert(key.clone())
+        {
+            continue;
+        }
+        out.push(key);
+        if out.len() >= FAVORITE_MODELS_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// Keep per-owner GitHub account rules bounded (max 64), lowercased, and well-formed.
+pub(super) fn bounded_github_owner_rules(
+    rules: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    rules
+        .into_iter()
+        .filter_map(|(owner, account_id)| {
+            let owner = owner.trim().to_ascii_lowercase();
+            let account_id = account_id.trim().to_string();
+            if owner.is_empty()
+                || account_id.is_empty()
+                || owner.chars().count() > GITHUB_OWNER_RULE_CHARS
+                || account_id.chars().count() > GITHUB_OWNER_RULE_CHARS
+            {
+                return None;
+            }
+            Some((owner, account_id))
+        })
+        .take(GITHUB_OWNER_RULES_MAX)
+        .collect()
+}
+
+/// Keep sub-agent model router tiers bounded (max 32) and well-formed.
+pub(super) fn bounded_router_tiers(
+    tiers: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    tiers
+        .into_iter()
+        .filter_map(|(name, target)| {
+            let name = name.trim().to_string();
+            let target = target.trim().to_string();
+            if name.is_empty()
+                || target.is_empty()
+                || name.chars().count() > ROUTER_TIER_NAME_CHARS
+                || target.chars().count() > ROUTER_TIER_TARGET_CHARS
+            {
+                return None;
+            }
+            Some((name, target))
+        })
+        .take(ROUTER_TIERS_MAX)
+        .collect()
+}
+
+/// Keep custom shortcut overrides small and well-formed.
+pub(super) fn bounded_shortcuts(
+    shortcuts: std::collections::BTreeMap<String, Option<String>>,
+) -> std::collections::BTreeMap<String, Option<String>> {
+    shortcuts
+        .into_iter()
+        .filter_map(|(id, combo)| {
+            let id = id.trim().to_string();
+            if id.is_empty() || id.chars().count() > SHORTCUT_CHARS {
+                return None;
+            }
+            let combo = match combo {
+                None => None,
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() || trimmed.chars().count() > SHORTCUT_CHARS {
+                        return None;
+                    }
+                    Some(trimmed)
+                }
+            };
+            Some((id, combo))
+        })
+        .take(SHORTCUTS_MAX)
+        .collect()
+}
+
+/// Keep spoken dictation language codes small, trimmed, and unique in order.
+pub(super) fn bounded_voice_languages(languages: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for lang in languages {
+        let trimmed = lang.trim().to_string();
+        if trimmed.is_empty() || trimmed.chars().count() > VOICE_NAME_CHARS {
+            continue;
+        }
+        if !out.contains(&trimmed) {
+            out.push(trimmed);
+            if out.len() >= VOICE_LANGUAGES_MAX {
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// How dictation is set up, as it is kept: whatever a window sends, it
 /// stays small. A model or language that is too long to be one is dropped;
@@ -449,5 +673,191 @@ mod tests {
         let words = bounded_voice(Voice { model: None, language: None, words: many }).words;
         assert_eq!(words.len(), 200);
         assert_eq!((words[0].as_str(), words[199].as_str()), ("word0", "word199"));
+    }
+
+    fn test_engine(tag: &str) -> (Engine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("octet-route-{tag}-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let engine = Engine::load(paths, inbox).unwrap();
+        (engine, dir)
+    }
+
+    fn test_account(id: &str, provider: &str, exhausted_until: Option<DateTime<Utc>>) -> Account {
+        Account {
+            id: id.into(),
+            provider: provider.into(),
+            kind: AccountKind::Subscription,
+            label: id.into(),
+            profile_dir: None,
+            identity: None,
+            usage: Vec::new(),
+            exhausted_until,
+            paused: false,
+            base_url: None,
+            created_at: Utc::now(),
+            limit_resets_at: None,
+            sharing: None,
+            usage_checked_at: None,
+            usage_check: false,
+            plan: None,
+            spend: None,
+            signed_out: false,
+            usage_check_failed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn router_tiers_resolve_case_insensitively_and_are_bounded() {
+        let (mut engine, dir) = test_engine("tiers");
+        engine.settings.router_tiers.insert("fast".into(), "claude/haiku".into());
+        engine.settings.router_tiers.insert("Reasoning".into(), "profile/deep".into());
+
+        assert_eq!(engine.resolve_router_tier("tier/fast"), Some("claude/haiku"));
+        assert_eq!(engine.resolve_router_tier("TIER/FAST"), Some("claude/haiku"));
+        assert_eq!(engine.resolve_router_tier("fast"), Some("claude/haiku"));
+        assert_eq!(engine.resolve_router_tier("reasoning"), Some("profile/deep"));
+        assert_eq!(engine.resolve_router_tier("tier/reasoning"), Some("profile/deep"));
+        assert_eq!(engine.resolve_router_tier("tier/unknown"), None);
+
+        let mut huge = BTreeMap::new();
+        for i in 0..40 {
+            huge.insert(format!("tier{i:02}"), "claude/haiku".into());
+        }
+        huge.insert("  ".into(), "claude/haiku".into());
+        huge.insert("empty_target".into(), "   ".into());
+        let kept = bounded_router_tiers(huge);
+        assert_eq!(kept.len(), ROUTER_TIERS_MAX);
+        assert!(!kept.contains_key("empty_target"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failover_return_to_primary_returns_after_grace_and_respects_manual_switch_and_cooldown() {
+        let (mut engine, dir) = test_engine("failover-return");
+        let now = Utc::now();
+        let primary = Target::new("claude", "opus");
+        let fallback = Target::new("codex", "gpt-5");
+        engine.profiles.push(Profile {
+            alias: "coder".into(),
+            rows: vec![primary.clone(), fallback.clone()],
+            accounts: None,
+        });
+        engine.accounts = vec![
+            test_account("a-claude", "claude", Some(now + chrono::Duration::minutes(30))),
+            test_account("a-codex", "codex", None),
+        ];
+        engine.settings.failover_return_to_primary = true;
+
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "t1",
+                "title": "work",
+                "project_dir": dir,
+                "target": primary,
+                "account": "a-claude",
+                "profile": "coder",
+                "permission": "accept_edits",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now,
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("t1".into(), snapshot);
+
+        // 1. Primary is exhausted: route() fails over to row 1 and records failed_over_from.
+        engine.route("t1").unwrap();
+        assert_eq!(engine.threads["t1"].meta.target, fallback);
+        assert_eq!(engine.threads["t1"].meta.account.as_deref(), Some("a-codex"));
+        assert_eq!(engine.threads["t1"].meta.failed_over_from, Some(primary.clone()));
+
+        // 2. Primary reset 30s ago (< 60s grace): stays on fallback.
+        engine.accounts[0].exhausted_until = Some(Utc::now() - chrono::Duration::seconds(30));
+        engine.route("t1").unwrap();
+        assert_eq!(engine.threads["t1"].meta.target, fallback);
+        assert_eq!(engine.threads["t1"].meta.failed_over_from, Some(primary.clone()));
+
+        // 3. Primary reset 90s ago (>= 60s grace): returns to row 0 and emits Info note.
+        engine.accounts[0].exhausted_until = Some(Utc::now() - chrono::Duration::seconds(90));
+        engine.route("t1").unwrap();
+        assert_eq!(engine.threads["t1"].meta.target, primary);
+        assert_eq!(engine.threads["t1"].meta.account.as_deref(), Some("a-claude"));
+        assert_eq!(engine.threads["t1"].meta.failed_over_from, None);
+        let events = eventlog::read(&engine.paths.events_file("t1"), 0).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(&e.kind, EventKind::Info { text } if text.contains("Returned to primary model opus"))),
+            "expected Info note on auto-return: {events:?}"
+        );
+
+        // 4. Fail over again immediately: 10-minute cooldown prevents thrashing back to primary.
+        engine.accounts[0].exhausted_until = Some(Utc::now() + chrono::Duration::minutes(30));
+        engine.route("t1").unwrap();
+        assert_eq!(engine.threads["t1"].meta.target, fallback);
+        engine.accounts[0].exhausted_until = None;
+        engine.route("t1").unwrap();
+        assert_eq!(
+            engine.threads["t1"].meta.target, fallback,
+            "10-minute cooldown must prevent immediate auto-return"
+        );
+
+        // 5. Clear cooldown, then manually switch profile: failed_over_from is cleared so no auto-return.
+        engine.last_primary_return.clear();
+        engine.set_profile("t1", "coder").unwrap();
+        assert_eq!(engine.threads["t1"].meta.failed_over_from, None);
+        engine.threads.get_mut("t1").unwrap().meta.target = fallback.clone();
+        engine.threads.get_mut("t1").unwrap().meta.account = Some("a-codex".into());
+        engine.route("t1").unwrap();
+        assert_eq!(
+            engine.threads["t1"].meta.target, fallback,
+            "manual switch clears failed_over_from and cancels auto-return"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refused_model_error_triggers_throttled_catalog_refresh() {
+        let (mut engine, dir) = test_engine("refused-model");
+        let now = Utc::now();
+        engine.accounts.push(test_account("a-claude", "claude", None));
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "t-refused",
+                "title": "work",
+                "project_dir": dir,
+                "target": { "provider": "claude", "model": "claude-stale-1" },
+                "account": "a-claude",
+                "permission": "accept_edits",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now,
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("t-refused".into(), snapshot);
+
+        assert!(Engine::looks_like_refused_model_error(
+            "Claude Code does not offer a model called claude-stale-1"
+        ));
+        assert!(Engine::looks_like_refused_model_error("API error: model_not_found (code 404)"));
+        assert!(Engine::looks_like_refused_model_error("This model is deprecated"));
+        assert!(!Engine::looks_like_refused_model_error("Network connection timed out"));
+
+        // Unrelated error does not trigger refresh.
+        assert!(!engine.maybe_refresh_catalog_on_refused_model("t-refused", "connection timed out"));
+        assert!(!engine.discovering.contains("claude"));
+
+        // Refused-model error triggers refresh once and throttles immediate repeats.
+        assert!(engine.maybe_refresh_catalog_on_refused_model("t-refused", "model not found: claude-stale-1"));
+        assert!(engine.discovering.contains("claude"));
+        assert!(
+            !engine.maybe_refresh_catalog_on_refused_model("t-refused", "model not found: claude-stale-1"),
+            "second refused-model error must be throttled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

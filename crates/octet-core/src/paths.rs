@@ -141,6 +141,10 @@ impl Paths {
     pub fn mcp_file(&self) -> PathBuf {
         self.root.join("mcp.json")
     }
+    /// Cached `tools/list` metadata for stdio tool servers (never holds secrets).
+    pub fn mcp_cache_dir(&self) -> PathBuf {
+        self.root.join("mcp-cache")
+    }
     /// There while the guard against catastrophic commands is off
     /// (`Settings::guard`, `octet_core::guard::is_on`): the engine keeps it
     /// in step with the setting, and whoever checks a command looks at it.

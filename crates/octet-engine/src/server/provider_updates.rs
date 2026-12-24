@@ -63,6 +63,11 @@ const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// How long an update waits for the idle threads it puts to rest, and for
 /// a look at the models or a one-off run of that program, to be gone.
 const SETTLE_LIMIT: Duration = Duration::from_secs(20);
+/// How long a newly seen release must remain the latest before an opt-in
+/// automatic provider update will install it.
+const SOAK_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// SQLite setting key storing per-provider `(version, first_seen_utc)`.
+const FIRST_SEEN_SETTING: &str = "provider_first_seen";
 
 /// A program found, and the version its `--version` gave (none when it could not be read).
 type FoundRead = (Found, Option<String>);
@@ -70,8 +75,8 @@ type FoundRead = (Found, Option<String>);
 /// The times above; a debug build takes them from `OCTET_PROVIDER_KEEP_SECS`,
 /// `OCTET_PROVIDER_FRESH_SECS`, `OCTET_PROVIDER_REST_SECS`,
 /// `OCTET_PROVIDER_LOOK_SECS`, `OCTET_PROVIDER_VERSION_SECS`,
-/// `OCTET_PROVIDER_UPDATE_SECS`, `OCTET_PROVIDER_SETTLE_SECS` and
-/// `OCTET_PROVIDER_FETCH_SECS` (for the tests).
+/// `OCTET_PROVIDER_UPDATE_SECS`, `OCTET_PROVIDER_SETTLE_SECS`,
+/// `OCTET_PROVIDER_FETCH_SECS` and `OCTET_PROVIDER_SOAK_SECS` (for the tests).
 #[derive(Clone, Copy)]
 struct Times {
     keep: Duration,
@@ -82,6 +87,7 @@ struct Times {
     update: Duration,
     settle: Duration,
     fetch: Duration,
+    soak: Duration,
 }
 
 impl Times {
@@ -95,6 +101,7 @@ impl Times {
             update: seconds("OCTET_PROVIDER_UPDATE_SECS", UPDATE_LIMIT),
             settle: seconds("OCTET_PROVIDER_SETTLE_SECS", SETTLE_LIMIT),
             fetch: seconds("OCTET_PROVIDER_FETCH_SECS", FETCH_LIMIT),
+            soak: seconds("OCTET_PROVIDER_SOAK_SECS", SOAK_LIMIT),
         }
     }
 }
@@ -157,9 +164,10 @@ pub(super) struct ProviderUpdates {
     /// Pages that could not be read, and when.
     failed: HashMap<Source, Instant>,
     looking: HashSet<Source>,
-    /// The programs being updated, each with the window that asked (also
-    /// while the update waits for the program to be closed: `settling`).
-    updating: HashMap<&'static str, u64>,
+    /// The programs being updated, each with the window that asked (`None`
+    /// for an automatic background update; also while the update waits for the
+    /// program to be closed: `settling`).
+    updating: HashMap<&'static str, Option<u64>>,
     settling: HashMap<&'static str, Settling>,
     /// What every window was last told of each program.
     told: HashMap<String, ProviderVersion>,
@@ -173,6 +181,24 @@ pub(super) struct ProviderUpdates {
     installing: HashSet<&'static str>,
     /// What stops each install or update under way (`upkeep::Stop`).
     stops: HashMap<&'static str, tokio::sync::watch::Sender<bool>>,
+    /// Persisted `(version, first_seen_utc)` per provider for the 24-hour soak.
+    first_seen: BTreeMap<String, (String, DateTime<Utc>)>,
+    /// When the passive auto-update check last triggered `read_installs`.
+    last_auto_check: Option<Instant>,
+    /// Target version for each currently running automatic update.
+    auto_updating: HashMap<&'static str, String>,
+    /// `(provider, version)` pairs whose automatic update failed in this session.
+    auto_failed: HashSet<(String, String)>,
+}
+
+impl ProviderUpdates {
+    /// Load persisted first-seen release timestamps from SQLite.
+    pub(super) fn load(store: &Store) -> Self {
+        let first_seen = store
+            .setting::<BTreeMap<String, (String, DateTime<Utc>)>>(FIRST_SEEN_SETTING)
+            .unwrap_or_default();
+        Self { first_seen, ..Self::default() }
+    }
 }
 
 impl Default for ProviderUpdates {
@@ -193,8 +219,73 @@ impl Default for ProviderUpdates {
             missing: HashSet::new(),
             installing: HashSet::new(),
             stops: HashMap::new(),
+            first_seen: BTreeMap::new(),
+            last_auto_check: None,
+            auto_updating: HashMap::new(),
+            auto_failed: HashSet::new(),
         }
     }
+}
+
+/// Record when `version` was first observed for `provider`. Keeps the existing
+/// timestamp when `version` is unchanged, and resets it when a different
+/// version supersedes it. Returns `true` if the map was modified.
+fn record_first_seen(
+    first_seen: &mut BTreeMap<String, (String, DateTime<Utc>)>,
+    provider: &str,
+    version: &str,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if first_seen.get(provider).is_some_and(|(recorded, _)| recorded == version) {
+        return false;
+    }
+    first_seen.insert(provider.to_string(), (version.to_string(), now_utc));
+    true
+}
+
+/// Inputs for deciding whether an automatic provider update may start now.
+struct AutoUpdateCandidate<'a> {
+    provider: &'a str,
+    provider_updates: bool,
+    auto_update_providers: bool,
+    installed: Option<&'a str>,
+    newest: Option<&'a str>,
+    has_way: bool,
+    updating: bool,
+    signing_in: bool,
+    working_threads: usize,
+    first_seen: Option<&'a (String, DateTime<Utc>)>,
+    auto_failed: &'a HashSet<(String, String)>,
+    soak: Duration,
+    now_utc: DateTime<Utc>,
+}
+
+/// Returns `Some(target_version)` when every precondition for an automatic
+/// provider update is met.
+fn auto_update_eligible<'a>(candidate: &AutoUpdateCandidate<'a>) -> Option<&'a str> {
+    if !candidate.provider_updates || !candidate.auto_update_providers {
+        return None;
+    }
+    let inst = candidate.installed?;
+    let new_v = candidate.newest?;
+    if !newer_version(new_v, inst) || !candidate.has_way {
+        return None;
+    }
+    if candidate.updating || candidate.signing_in || candidate.working_threads > 0 {
+        return None;
+    }
+    if candidate.auto_failed.contains(&(candidate.provider.to_string(), new_v.to_string())) {
+        return None;
+    }
+    let (seen_v, first_seen_utc) = candidate.first_seen?;
+    if seen_v != new_v {
+        return None;
+    }
+    let soak = chrono::Duration::from_std(candidate.soak).ok()?;
+    if candidate.now_utc.signed_duration_since(*first_seen_utc) < soak {
+        return None;
+    }
+    Some(new_v)
 }
 
 /// A one-off run of a provider's program, counted while it lasts.
@@ -314,17 +405,22 @@ impl Engine {
         self.tell_provider_versions();
     }
 
+    /// Number of threads of `provider` that are currently working (busy or
+    /// keeping a runner alive for background work).
+    fn working_provider_threads(&self, provider: &str) -> usize {
+        self.threads
+            .values()
+            .filter(|thread| thread.meta.target.provider == provider && self.thread_works(&thread.meta))
+            .count()
+    }
+
     /// Why `spec`'s program cannot be updated now, in one sentence: a
     /// thread of it works (runs a turn, waits for an OK, carries on by
     /// itself, or a message for it is being made ready, or a sub-agent of
     /// it works). None: it can (its idle threads are put to rest first).
     pub(super) fn provider_in_use(&self, spec: &ProviderSpec) -> Option<String> {
         let name = spec.name;
-        let working = self
-            .threads
-            .values()
-            .filter(|thread| thread.meta.target.provider == spec.id && self.thread_works(&thread.meta))
-            .count();
+        let working = self.working_provider_threads(spec.id);
         match working {
             0 => {}
             1 => {
@@ -471,10 +567,33 @@ impl Engine {
     }
 
     fn keep_install(&mut self, spec: &'static ProviderSpec, found: Found, version: Option<String>) {
+        let prev = self.updates.installed.get(spec.id);
+        let install_changed = prev.is_some_and(|before| {
+            before.found.stamp != found.stamp
+                || (before.version.is_some() && version.is_some() && before.version != version)
+        });
+        let sig = found.stamp.signature();
+        let catalog_outdated = self
+            .catalogs
+            .get(spec.id)
+            .is_some_and(|cached| cached.program_stamp.as_deref() != Some(sig.as_str()));
         let way = upkeep::way(spec, &found);
         let source = upkeep::source(spec, &found.install);
+        if let Some(newest) = source.as_ref().and_then(|s| self.updates.newest.get(s)) {
+            let at_utc = newest.at_utc;
+            if record_first_seen(&mut self.updates.first_seen, spec.id, &newest.version, at_utc) {
+                if let Err(err) = self.store.set_setting(FIRST_SEEN_SETTING, &self.updates.first_seen) {
+                    eprintln!("[{at_utc}] could not save {FIRST_SEEN_SETTING}: {err:#}");
+                }
+            }
+        }
         self.updates.missing.remove(spec.id);
         self.updates.installed.insert(spec.id, Installed { found, version, way, source });
+        if (install_changed || catalog_outdated)
+            && self.connected_providers().iter().any(|provider| provider == spec.id)
+        {
+            self.refresh_catalog(spec.id, true);
+        }
     }
 
     /// `spec`'s program was looked for and not found.
@@ -519,10 +638,27 @@ impl Engine {
         self.updates.looking.remove(&source);
         match found {
             Ok(version) => {
+                let now_utc = Utc::now();
                 self.updates.failed.remove(&source);
-                self.updates
-                    .newest
-                    .insert(source, Newest { at: Instant::now(), at_utc: Utc::now(), version });
+                let matched: Vec<&'static str> = self
+                    .updates
+                    .installed
+                    .iter()
+                    .filter(|(_, installed)| installed.source.as_ref() == Some(&source))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut changed = false;
+                for provider in matched {
+                    if record_first_seen(&mut self.updates.first_seen, provider, &version, now_utc) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Err(err) = self.store.set_setting(FIRST_SEEN_SETTING, &self.updates.first_seen) {
+                        eprintln!("[{now_utc}] could not save {FIRST_SEEN_SETTING}: {err:#}");
+                    }
+                }
+                self.updates.newest.insert(source, Newest { at: Instant::now(), at_utc: now_utc, version });
             }
             Err(err) => {
                 // Said to nobody but the log; tried again after a rest.
@@ -533,10 +669,85 @@ impl Engine {
         self.tell_provider_versions();
     }
 
+    /// Periodically check for newer versions of connected providers and
+    /// automatically update idle ones whose newest version has soaked for
+    /// `Times::soak` (24 hours by default) when `Settings::auto_update_providers`
+    /// is switched on.
+    pub(super) fn check_auto_provider_updates(&mut self, now: Instant) {
+        if !self.settings.provider_updates
+            || !self.settings.auto_update_providers
+            || self.stopping
+            || self.quitting.is_some()
+        {
+            return;
+        }
+        let connected = self.connected_providers();
+        let has_connected_upkeep =
+            PROVIDERS.iter().any(|spec| spec.upkeep.is_some() && connected.iter().any(|p| p == spec.id));
+        let check_due = match self.updates.last_auto_check {
+            None => true,
+            Some(last) => now.duration_since(last) >= self.updates.times.keep,
+        };
+        if has_connected_upkeep && check_due && !self.updates.reading {
+            self.updates.last_auto_check = Some(now);
+            self.read_installs(false);
+        }
+
+        let now_utc = Utc::now();
+        let soak = self.updates.times.soak;
+        let ready: Vec<(&'static ProviderSpec, String)> = PROVIDERS
+            .iter()
+            .copied()
+            .filter(|spec| spec.upkeep.is_some())
+            .filter_map(|spec| {
+                let installed = self.updates.installed.get(spec.id)?;
+                let newest = installed
+                    .source
+                    .as_ref()
+                    .and_then(|source| self.updates.newest.get(source))
+                    .map(|entry| entry.version.as_str());
+                let candidate = AutoUpdateCandidate {
+                    provider: spec.id,
+                    provider_updates: self.settings.provider_updates,
+                    auto_update_providers: self.settings.auto_update_providers,
+                    installed: installed.version.as_deref(),
+                    newest,
+                    has_way: installed.way.is_some(),
+                    updating: self.held_by_update(spec.id) || self.updates.installing.contains(spec.id),
+                    signing_in: self.signing_in_to(spec.id) || self.sign_in_terminal_of(spec.id),
+                    working_threads: self.working_provider_threads(spec.id),
+                    first_seen: self.updates.first_seen.get(spec.id),
+                    auto_failed: &self.updates.auto_failed,
+                    soak,
+                    now_utc,
+                };
+                auto_update_eligible(&candidate).map(|target| (spec, target.to_string()))
+            })
+            .collect();
+
+        for (spec, target) in ready {
+            eprintln!("[{now_utc}] starting automatic update of {} to {target} after soak", spec.name);
+            match self.start_provider_update(None, spec.id) {
+                Ok(_) => {
+                    self.updates.auto_updating.insert(spec.id, target);
+                }
+                Err(err) => {
+                    eprintln!("[{now_utc}] could not start automatic update of {}: {err:#}", spec.name);
+                }
+            }
+        }
+    }
+
     /// `Request::ProviderUpdate`: run the command that updates `provider`'s
     /// program, when nothing of it runs. What it prints and how it ends are
     /// told to window `conn`.
     pub(super) fn provider_update(&mut self, conn: u64, provider: &str) -> Result<Response> {
+        self.start_provider_update(Some(conn), provider)
+    }
+
+    /// Start updating `provider`'s program (`conn: Some` for a window request,
+    /// `None` for an automatic background update).
+    fn start_provider_update(&mut self, conn: Option<u64>, provider: &str) -> Result<Response> {
         let Some(spec) = octet_backend::provider::resolve_provider(provider) else {
             bail!("Octet does not know a subscription called `{provider}`.");
         };
@@ -622,6 +833,7 @@ impl Engine {
                     self.updates.installed.get(provider).and_then(|installed| installed.version.clone());
                 self.tell_update(provider, Vec::new(), Some(ProviderUpdateEnd { ok: false, version, text }));
                 self.updates.updating.remove(provider);
+                self.updates.auto_updating.remove(provider);
                 self.updates.stops.remove(provider);
                 self.tell_provider_versions();
                 self.start_next_runners();
@@ -654,7 +866,7 @@ impl Engine {
     }
 
     fn tell_update(&self, provider: &str, lines: Vec<String>, end: Option<ProviderUpdateEnd>) {
-        let Some(conn) = self.updates.updating.get(provider) else { return };
+        let Some(Some(conn)) = self.updates.updating.get(provider) else { return };
         let progress = ProviderUpdateProgress { provider: provider.to_string(), lines, end };
         if let Some(ui) = self.uis.get(conn) {
             push(&ui.tx, &EngineFrame::Notify(Notification::ProviderUpdate(progress)));
@@ -704,6 +916,11 @@ impl Engine {
         eprintln!("[{}] the update of {name} ended: {text}", Utc::now());
         self.tell_update(spec.id, Vec::new(), Some(ProviderUpdateEnd { ok, version: version.clone(), text }));
         self.updates.updating.remove(spec.id);
+        if let Some(target) = self.updates.auto_updating.remove(spec.id) {
+            if !ok || version.as_deref().is_none_or(|now| newer_version(&target, now)) {
+                self.updates.auto_failed.insert((spec.id.to_string(), target));
+            }
+        }
         self.updates.stops.remove(spec.id);
         match found {
             Some(found) => self.keep_install(spec, found, version),
@@ -771,6 +988,7 @@ mod tests {
             update: UPDATE_LIMIT,
             settle: SETTLE_LIMIT,
             fetch: FETCH_LIMIT,
+            soak: SOAK_LIMIT,
         }
     }
 
@@ -804,5 +1022,111 @@ mod tests {
         assert_eq!(in_words(Duration::from_secs(60)), "a minute");
         assert_eq!(in_words(Duration::from_secs(30)), "30 seconds");
         assert_eq!(in_words(Duration::from_secs(90)), "90 seconds");
+    }
+
+    #[test]
+    fn first_seen_persists_for_same_version_and_resets_for_newer_version() {
+        let dir = std::env::temp_dir().join(format!("provider-first-seen-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("octet.db")).unwrap();
+
+        let t0 = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z").unwrap().with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::hours(12);
+        let t2 = t0 + chrono::Duration::hours(25);
+
+        let mut map = BTreeMap::new();
+        assert!(record_first_seen(&mut map, "claude", "2.1.400", t0));
+        assert_eq!(map.get("claude"), Some(&("2.1.400".to_string(), t0)));
+
+        // Seeing the same version later keeps the original timestamp.
+        assert!(!record_first_seen(&mut map, "claude", "2.1.400", t1));
+        assert_eq!(map.get("claude"), Some(&("2.1.400".to_string(), t0)));
+
+        // Persists across engine restarts via SQLite.
+        store.set_setting(FIRST_SEEN_SETTING, &map).unwrap();
+        let mut reloaded = ProviderUpdates::load(&store);
+        assert_eq!(reloaded.first_seen.get("claude"), Some(&("2.1.400".to_string(), t0)));
+        assert!(!record_first_seen(&mut reloaded.first_seen, "claude", "2.1.400", t2));
+        assert_eq!(reloaded.first_seen.get("claude"), Some(&("2.1.400".to_string(), t0)));
+
+        // A newer version supersedes the older one and resets the soak timestamp.
+        assert!(record_first_seen(&mut reloaded.first_seen, "claude", "2.1.401", t2));
+        assert_eq!(reloaded.first_seen.get("claude"), Some(&("2.1.401".to_string(), t2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_update_eligibility_enforces_opt_in_soak_idle_and_failure_tracking() {
+        let seen_at = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z").unwrap().with_timezone(&Utc);
+        let first_seen = ("2.1.400".to_string(), seen_at);
+        let empty_failed = HashSet::new();
+
+        let base = |now_utc: DateTime<Utc>| AutoUpdateCandidate {
+            provider: "claude",
+            provider_updates: true,
+            auto_update_providers: true,
+            installed: Some("2.1.326"),
+            newest: Some("2.1.400"),
+            has_way: true,
+            updating: false,
+            signing_in: false,
+            working_threads: 0,
+            first_seen: Some(&first_seen),
+            auto_failed: &empty_failed,
+            soak: SOAK_LIMIT,
+            now_utc,
+        };
+
+        // Before 24-hour soak elapses: not eligible.
+        let before_soak = seen_at + chrono::Duration::hours(23) + chrono::Duration::minutes(59);
+        assert_eq!(auto_update_eligible(&base(before_soak)), None);
+
+        // Once 24-hour soak elapses and all threads are idle: eligible.
+        let after_soak = seen_at + chrono::Duration::hours(24);
+        assert_eq!(auto_update_eligible(&base(after_soak)), Some("2.1.400"));
+
+        // Opt-in switch off: never eligible.
+        let mut opt_out = base(after_soak);
+        opt_out.auto_update_providers = false;
+        assert_eq!(auto_update_eligible(&opt_out), None);
+
+        // Master provider_updates switch off: never eligible.
+        let mut updates_off = base(after_soak);
+        updates_off.provider_updates = false;
+        assert_eq!(auto_update_eligible(&updates_off), None);
+
+        // Busy thread of that provider: never eligible.
+        let mut busy = base(after_soak);
+        busy.working_threads = 1;
+        assert_eq!(auto_update_eligible(&busy), None);
+
+        // Already updating, signing in, or no update way: never eligible.
+        let mut updating = base(after_soak);
+        updating.updating = true;
+        assert_eq!(auto_update_eligible(&updating), None);
+
+        let mut signing_in = base(after_soak);
+        signing_in.signing_in = true;
+        assert_eq!(auto_update_eligible(&signing_in), None);
+
+        let mut no_way = base(after_soak);
+        no_way.has_way = false;
+        assert_eq!(auto_update_eligible(&no_way), None);
+
+        // Failed (provider, version) is not retried for the same version.
+        let mut failed = HashSet::new();
+        failed.insert(("claude".to_string(), "2.1.400".to_string()));
+        let mut after_failure = base(after_soak);
+        after_failure.auto_failed = &failed;
+        assert_eq!(auto_update_eligible(&after_failure), None);
+
+        // A newer version is eligible once its own soak elapses.
+        let newer_seen = ("2.1.401".to_string(), after_soak);
+        let mut newer = base(after_soak + chrono::Duration::hours(24));
+        newer.newest = Some("2.1.401");
+        newer.first_seen = Some(&newer_seen);
+        newer.auto_failed = &failed;
+        assert_eq!(auto_update_eligible(&newer), Some("2.1.401"));
     }
 }

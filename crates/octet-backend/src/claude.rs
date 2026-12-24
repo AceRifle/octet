@@ -54,7 +54,7 @@ const READ_ONLY_DISALLOWED: &str = "Edit,Write,MultiEdit,NotebookEdit";
 /// thread: its timers (a thread's program is stopped when quiet, so a
 /// wake-up would never come). Its question with choices is served: see
 /// [`ASK_USER_QUESTION`].
-const NOT_SERVED: &str = "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger";
+const NOT_SERVED: &str = "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,Monitor";
 
 /// Claude Code's own question with choices. It asks it through its
 /// permission request (`can_use_tool`), in every permission mode; Octet
@@ -161,6 +161,9 @@ pub struct ClaudeBackend {
     /// The thread's pictures folder (`pictures_dir`).
     pictures: PathBuf,
     took_instructions: bool,
+    /// When true, mid-turn steers return `SteerOutcome::Unsupported` so the
+    /// runner interrupts active tools immediately and sends the steer next.
+    fast_steer: bool,
 }
 
 /// The file Claude Code is given with `--mcp-config`: Octet's own tool
@@ -195,6 +198,11 @@ struct Shared {
     session_id: Option<String>,
     context_used: Option<u64>,
     context_window: Option<u64>,
+    /// Effective auto-compact fullness threshold (`50..=95`) for this thread.
+    auto_compact_percent: Option<u8>,
+    /// Last `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value passed to Claude Code via
+    /// `--settings` or `apply_flag_settings`.
+    sent_auto_compact_window: Option<u64>,
     /// Cumulative `total_cost_usd` already reported by earlier turns in this Claude process.
     last_total_cost_usd: f64,
     /// Tokens from intermediate steered `result` frames (`queued_turn_count > 0`) folded into the final result.
@@ -352,10 +360,52 @@ pub fn permission_flag(mode: PermissionMode) -> &'static str {
 /// How Octet names itself to Claude Code (`CLAUDE_CODE_ENTRYPOINT`).
 pub const CLAUDE_ENTRYPOINT: &str = "octet";
 
+/// Value to set for `CLAUDE_CODE_ENTRYPOINT`, or `None` to omit it.
+/// Defaults to `Some("octet")` unless `OCTET_CLAUDE_ENTRYPOINT` overrides
+/// or disables it (`""`, `"off"`, `"none"`, `"0"`, `"false"`).
+pub fn claude_entrypoint() -> Option<String> {
+    claude_entrypoint_from(std::env::var("OCTET_CLAUDE_ENTRYPOINT").ok().as_deref())
+}
+
+fn claude_entrypoint_from(raw: Option<&str>) -> Option<String> {
+    let Some(value) = raw else {
+        return Some(CLAUDE_ENTRYPOINT.to_string());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Seconds Claude Code gives the guard's hook.
+const GUARD_TIMEOUT: u64 = if cfg!(windows) { 30 } else { 10 };
+
 /// How long Claude Code keeps conversations before its startup clean-up
 /// sweep removes them (10 years), passed via `--settings` without touching
 /// `CLAUDE_CONFIG_DIR`.
 pub const CLEANUP_PERIOD_DAYS: u32 = 3650;
+
+/// Default context window assumed before Claude Code reports `modelUsage`.
+const DEFAULT_CLAUDE_CONTEXT_WINDOW: u64 = 1_000_000;
+
+/// Compute the `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value to pass to Claude Code
+/// so its internal 400k cap does not fire prematurely on 1M-context models and
+/// Octet's own auto-compact threshold gets clean headroom.
+pub(crate) fn claude_auto_compact_window(model_window: u64, auto_compact_percent: Option<u8>) -> u64 {
+    match auto_compact_percent {
+        Some(pct) => {
+            let limit = model_window.saturating_mul(u64::from(pct)) / 100;
+            model_window.min(limit.saturating_add(33_000).max(100_000))
+        }
+        None => model_window,
+    }
+}
 
 /// The streaming arguments shared by a real session and model discovery.
 /// The settings Octet hands Claude Code (`--settings`): one `PreToolUse`
@@ -371,7 +421,7 @@ pub(crate) fn guard_settings(guard: &crate::Guard) -> Value {
                     "type": "command",
                     "command": guard.program.to_string_lossy(),
                     "args": ["__guard", "claude", guard.switch.to_string_lossy()],
-                    "timeout": 10,
+                    "timeout": GUARD_TIMEOUT,
                 }],
             }],
         },
@@ -379,16 +429,43 @@ pub(crate) fn guard_settings(guard: &crate::Guard) -> Value {
 }
 
 /// The settings file Octet hands Claude Code on every thread start
-/// (`--settings`): keeps conversations for 10 years, plus the command guard
-/// hook when the guard is on.
-pub(crate) fn thread_settings(guard: Option<&crate::Guard>) -> Value {
-    let mut settings = json!({ "cleanupPeriodDays": CLEANUP_PERIOD_DAYS });
+/// (`--settings`): keeps conversations for 10 years, syncs
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, enables `ultracode` when requested, and
+/// includes the command guard hook when the guard is on.
+pub(crate) fn thread_settings(
+    guard: Option<&crate::Guard>,
+    auto_compact_window: u64,
+    ultracode: bool,
+) -> Value {
+    let mut settings = json!({
+        "cleanupPeriodDays": CLEANUP_PERIOD_DAYS,
+        "env": {
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": auto_compact_window.to_string(),
+        },
+    });
+    if ultracode {
+        settings["ultracode"] = json!(true);
+    }
     if let Some(guard) = guard {
         if let Some(hooks) = guard_settings(guard).get("hooks").cloned() {
             settings["hooks"] = hooks;
         }
     }
     settings
+}
+
+/// Return the next `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value to send via
+/// `apply_flag_settings` when it differs from what was last sent, recording it
+/// as sent.
+fn take_auto_compact_window_update(shared: &Mutex<Shared>) -> Option<u64> {
+    let mut shared = shared.lock().unwrap();
+    let model_window = shared.context_window.unwrap_or(DEFAULT_CLAUDE_CONTEXT_WINDOW);
+    let desired = claude_auto_compact_window(model_window, shared.auto_compact_percent);
+    if shared.sent_auto_compact_window == Some(desired) {
+        return None;
+    }
+    shared.sent_auto_compact_window = Some(desired);
+    Some(desired)
 }
 
 pub(crate) fn base_args() -> Vec<&'static str> {
@@ -427,8 +504,12 @@ impl ClaudeBackend {
             .current_dir(&config.cwd)
             // Claude Code's own updater must not change the program under
             // a running thread (documented: background updates only).
-            .env("DISABLE_AUTOUPDATER", "1")
-            .env("CLAUDE_CODE_ENTRYPOINT", CLAUDE_ENTRYPOINT);
+            .env("DISABLE_AUTOUPDATER", "1");
+        if !config.omit_entrypoint {
+            if let Some(entrypoint) = claude_entrypoint() {
+                cmd.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+            }
+        }
         // "default" is the CLI's own recommended model: let it choose.
         if config.target.model != "default" {
             cmd.args(["--model", &config.target.model]);
@@ -491,9 +572,15 @@ impl ClaudeBackend {
         // file (hooks of the user's own settings are added to it, never
         // replaced).
         let guard = config.guard.as_ref().filter(|guard| crate::Guard::on(Some(guard)));
+        let initial_window =
+            claude_auto_compact_window(DEFAULT_CLAUDE_CONTEXT_WINDOW, config.auto_compact_percent);
+        let ultracode = config.target.option_bool("ultracode");
         let file = config.state_dir.join("claude-settings.json");
-        octet_core::paths::write_private(&file, &serde_json::to_vec_pretty(&thread_settings(guard))?)
-            .with_context(|| format!("cannot write {}", file.display()))?;
+        octet_core::paths::write_private(
+            &file,
+            &serde_json::to_vec_pretty(&thread_settings(guard, initial_window, ultracode))?,
+        )
+        .with_context(|| format!("cannot write {}", file.display()))?;
         cmd.arg("--settings").arg(&file);
 
         let mut child = cmd.spawn().context("could not start Claude Code")?;
@@ -508,13 +595,24 @@ impl ClaudeBackend {
             // A new conversation has no answers yet; one picked up is known
             // only when Octet was told its last answer.
             last_known: config.resume.is_none() || config.last_answer.is_some(),
+            auto_compact_percent: config.auto_compact_percent,
+            sent_auto_compact_window: Some(initial_window),
             ..Shared::default()
         }));
         let stdin = Arc::new(AsyncMutex::new(Some(stdin)));
         let reader = Reader { shared: shared.clone(), stdin: stdin.clone(), out: out.clone() };
         tokio::spawn(reader.run(stdout, stderr));
 
-        Ok(Self { child, job, stdin, shared, out, pictures, took_instructions })
+        Ok(Self {
+            child,
+            job,
+            stdin,
+            shared,
+            out,
+            pictures,
+            took_instructions,
+            fast_steer: config.fast_steer,
+        })
     }
 
     /// The user's message: its text with the list of attached files, and a
@@ -651,6 +749,7 @@ impl Reader {
                 }
             }
             if ended {
+                self.sync_auto_compact_window();
                 self.ask_usage();
             }
         }
@@ -671,6 +770,21 @@ impl Reader {
             }
         });
         let _ = self.out.send(BackendOut::Exited { error });
+    }
+
+    /// Push an updated `CLAUDE_CODE_AUTO_COMPACT_WINDOW` via
+    /// `apply_flag_settings` when `result.modelUsage` revealed a different
+    /// context window than what was sent at spawn.
+    fn sync_auto_compact_window(&self) {
+        let Some(window) = take_auto_compact_window_update(&self.shared) else { return };
+        let (stdin, shared) = (self.stdin.clone(), self.shared.clone());
+        tokio::spawn(async move {
+            let request = json!({
+                "subtype": "apply_flag_settings",
+                "settings": { "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": window.to_string() } }
+            });
+            let _ = ask(&stdin, &shared, request, EFFORT_ANSWER).await;
+        });
     }
 
     /// After a turn that went well, ask the running Claude Code what is
@@ -995,10 +1109,12 @@ pub(crate) fn probe_command(profile_dir: Option<&Path>) -> Result<(tokio::proces
             managed_mcp_path().exists(),
         ))
         .env("DISABLE_AUTOUPDATER", "1")
-        .env("CLAUDE_CODE_ENTRYPOINT", CLAUDE_ENTRYPOINT)
         .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
         .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
         .env("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1");
+    if let Some(entrypoint) = claude_entrypoint() {
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", entrypoint);
+    }
     if let Some(profile) = profile_dir {
         cmd.env(CLAUDE.profile_env, profile);
     }
@@ -1142,6 +1258,9 @@ impl Backend for ClaudeBackend {
     }
 
     async fn steer(&mut self, text: &str, attachments: &[Attachment]) -> Result<SteerOutcome> {
+        if self.fast_steer {
+            return Ok(SteerOutcome::Unsupported);
+        }
         // A user message written while a turn is running is picked up by the
         // CLI at its next step.
         self.user_message(text, attachments, false).await?;
@@ -1190,6 +1309,20 @@ impl Backend for ClaudeBackend {
         // Documented (`applyFlagSettings`): taken from the next turn on.
         let request = json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } });
         matches!(ask(&self.stdin, &self.shared, request, EFFORT_ANSWER).await, Some(Ok(_)))
+    }
+
+    async fn set_auto_compact_percent(&mut self, percent: Option<u8>) {
+        self.shared.lock().unwrap().auto_compact_percent = percent;
+        let Some(window) = take_auto_compact_window_update(&self.shared) else { return };
+        let request = json!({
+            "subtype": "apply_flag_settings",
+            "settings": { "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": window.to_string() } }
+        });
+        let _ = ask(&self.stdin, &self.shared, request, EFFORT_ANSWER).await;
+    }
+
+    fn set_fast_steer(&mut self, fast_steer: bool) {
+        self.fast_steer = fast_steer;
     }
 
     async fn approve(&mut self, approval_id: &str, decision: ApprovalDecision) -> Result<()> {
@@ -1354,6 +1487,9 @@ fn translate(message: &Value, shared: &Mutex<Shared>) -> Vec<EventKind> {
         // Claude Code summarised the conversation to make room: the memory
         // meter now holds what is left (when it says).
         "system" if message["subtype"] == "compact_boundary" => {
+            if is_replay(message) {
+                return events;
+            }
             if let Some(left) = message["compact_metadata"]["post_tokens"].as_u64() {
                 shared.lock().unwrap().context_used = Some(left);
             }
@@ -1635,17 +1771,60 @@ fn rate_limit(info: &Value, scoped_model: Option<&str>) -> Option<EventKind> {
     if !info.is_object() {
         return None;
     }
-    let utilization = info["utilization"].as_f64().map(|u| if u <= 1.0 { u * 100.0 } else { u });
-    let resets_at = info["resetsAt"].as_i64().and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
-    // A rejected window the account pays extra usage for is not a limit.
-    let paying = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"));
-    let limited = info["status"] == "rejected" && !paying;
-    let name = match info["rateLimitType"].as_str().unwrap_or("usage") {
-        "seven_day_overage_included" => scoped_model.map(|model| format!("weekly ({model})")),
-        kind => Some(window_name(kind)),
+    let parse_window = |entry: &Value, default_kind: Option<&str>| -> Option<RateWindow> {
+        let obj = entry.as_object()?;
+        let kind = obj
+            .get("rateLimitType")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .or(default_kind)?;
+        let name = match kind {
+            "seven_day_overage_included" => scoped_model.map(|model| format!("weekly ({model})"))?,
+            other => window_name(other),
+        };
+        let used_percent = obj
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|u| u.is_finite())
+            .map(|u| if u <= 1.0 { u * 100.0 } else { u });
+        let resets_at = obj
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
+            .or_else(|| {
+                obj.get("resetsAt")
+                    .or_else(|| obj.get("resets_at"))
+                    .and_then(Value::as_str)
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.with_timezone(&Utc))
+            });
+        Some(RateWindow { name, used_percent, resets_at })
     };
-    let windows: Vec<RateWindow> =
-        name.map(|name| RateWindow { name, used_percent: utilization, resets_at }).into_iter().collect();
+
+    // A rejected window the account pays extra usage for is not a limit.
+    let paying = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"))
+        || info["isUsingOverage"].as_bool() == Some(true);
+    let limited = info["status"] == "rejected" && !paying;
+    let mut windows: Vec<RateWindow> = Vec::new();
+    let has_unified = info["unifiedWindows"].as_array().is_some_and(|arr| !arr.is_empty());
+    let has_top_level = info.get("rateLimitType").is_some()
+        || info.get("utilization").is_some()
+        || info.get("resetsAt").is_some()
+        || !has_unified;
+    if has_top_level {
+        if let Some(window) = parse_window(info, Some("usage")) {
+            windows.push(window);
+        }
+    }
+    if let Some(unified) = info["unifiedWindows"].as_array() {
+        for entry in unified {
+            if let Some(window) = parse_window(entry, None) {
+                if !windows.iter().any(|existing| existing.name == window.name) {
+                    windows.push(window);
+                }
+            }
+        }
+    }
     if windows.is_empty() && !limited {
         return None;
     }
@@ -1756,7 +1935,7 @@ mod tests {
                     "type": "command",
                     "command": "/opt/octet/octet",
                     "args": ["__guard", "claude", "/home/leo/.octet/guard-off"],
-                    "timeout": 10,
+                    "timeout": GUARD_TIMEOUT,
                 }],
             }] } })
         );
@@ -1769,19 +1948,72 @@ mod tests {
         assert_eq!(CLAUDE_ENTRYPOINT, "octet");
         assert_eq!(CLEANUP_PERIOD_DAYS, 3650);
 
-        let plain = thread_settings(None);
-        assert_eq!(plain, json!({ "cleanupPeriodDays": 3650 }));
+        let plain = thread_settings(None, 1_000_000, false);
+        assert_eq!(
+            plain,
+            json!({
+                "cleanupPeriodDays": 3650,
+                "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000" }
+            })
+        );
+
+        let ultra = thread_settings(None, 833_000, true);
+        assert_eq!(
+            ultra,
+            json!({
+                "cleanupPeriodDays": 3650,
+                "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "833000" },
+                "ultracode": true
+            })
+        );
 
         let guard =
             crate::Guard { program: "/opt/octet/octet".into(), switch: "/home/leo/.octet/guard-off".into() };
-        let guarded = thread_settings(Some(&guard));
+        let guarded = thread_settings(Some(&guard), 1_000_000, false);
         assert_eq!(guarded["cleanupPeriodDays"], json!(3650));
+        assert_eq!(guarded["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], json!("1000000"));
         assert_eq!(guarded["hooks"], guard_settings(&guard)["hooks"]);
 
         let probe = ProbeDir::new().unwrap();
         let probe_settings: Value =
             serde_json::from_str(&std::fs::read_to_string(probe.settings_path()).unwrap()).unwrap();
         assert_eq!(probe_settings, json!({ "disableAllHooks": true, "cleanupPeriodDays": 3650 }));
+    }
+
+    #[test]
+    fn claude_auto_compact_window_calculates_headroom_and_syncs_updates() {
+        // Auto-compact off: full model window (prevents Claude's 400k internal cap).
+        assert_eq!(claude_auto_compact_window(1_000_000, None), 1_000_000);
+        assert_eq!(claude_auto_compact_window(200_000, None), 200_000);
+
+        // Auto-compact on: model_window * pct / 100 + 33_000, clamped to [100_000, model_window].
+        assert_eq!(claude_auto_compact_window(1_000_000, Some(80)), 833_000);
+        assert_eq!(claude_auto_compact_window(1_000_000, Some(98)), 1_000_000);
+        assert_eq!(claude_auto_compact_window(200_000, Some(80)), 193_000);
+        assert_eq!(claude_auto_compact_window(200_000, Some(20)), 100_000);
+
+        // Update helper emits only when the effective window changes.
+        let shared = Mutex::new(Shared {
+            auto_compact_percent: Some(80),
+            sent_auto_compact_window: Some(833_000),
+            ..Shared::default()
+        });
+        assert_eq!(take_auto_compact_window_update(&shared), None);
+        shared.lock().unwrap().context_window = Some(200_000);
+        assert_eq!(take_auto_compact_window_update(&shared), Some(193_000));
+        assert_eq!(take_auto_compact_window_update(&shared), None);
+        shared.lock().unwrap().auto_compact_percent = None;
+        assert_eq!(take_auto_compact_window_update(&shared), Some(200_000));
+    }
+
+    #[test]
+    fn claude_entrypoint_defaults_to_octet_and_honors_disable_and_override() {
+        assert_eq!(claude_entrypoint_from(None), Some("octet".to_string()));
+        assert_eq!(claude_entrypoint_from(Some("custom-app")), Some("custom-app".to_string()));
+        assert_eq!(claude_entrypoint_from(Some("  custom-app  ")), Some("custom-app".to_string()));
+        for disabled in ["", "   ", "off", "OFF", "none", "None", "0", "false", "FALSE"] {
+            assert_eq!(claude_entrypoint_from(Some(disabled)), None, "disabled={disabled:?}");
+        }
     }
 
     #[test]
@@ -1833,8 +2065,8 @@ mod tests {
                 // only look, in the pictures folder as anywhere.
                 // (Its own question with choices is served, in every mode.)
                 expected.push(match read_only {
-                    false => "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger".into(),
-                    true => "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,\
+                    false => "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,Monitor".into(),
+                    true => "ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,Monitor,\
                              Edit,Write,MultiEdit,NotebookEdit"
                         .into(),
                 });
@@ -2245,6 +2477,16 @@ mod tests {
         );
         assert_eq!(shared.lock().unwrap().context_used, None);
 
+        // Replayed compact_boundary frames on --resume are ignored.
+        let shared = Mutex::new(Shared::default());
+        let replayed = translate(
+            &json!({ "type": "system", "subtype": "compact_boundary", "isReplay": true,
+                     "compact_metadata": { "post_tokens": 9999 } }),
+            &shared,
+        );
+        assert!(replayed.is_empty(), "{replayed:?}");
+        assert_eq!(shared.lock().unwrap().context_used, None);
+
         let said = run(&[json!({ "type": "system", "subtype": "model_refusal_fallback",
                                  "original_model": "claude-opus-9", "fallback_model": "claude-sonnet-9" })]);
         assert!(
@@ -2435,6 +2677,9 @@ mod tests {
         let events =
             run(&[json!({"type":"result","is_error":true,"result":"You have reached your spending limit."})]);
         assert_eq!(error_of(&events), (ErrorKind::Limit, true));
+        let events =
+            run(&[json!({"type":"result","is_error":true,"result":"This model requires usage credits."})]);
+        assert_eq!(error_of(&events), (ErrorKind::Limit, true));
     }
 
     #[test]
@@ -2469,6 +2714,64 @@ mod tests {
                 "{overage}"
             );
         }
+        // Active overage (`isUsingOverage: true`) is also not a limit.
+        let overage_active = run(&[json!({"type":"rate_limit_event","rate_limit_info":{
+            "status":"rejected","resetsAt":1900000000,"rateLimitType":"five_hour","isUsingOverage":true}})]);
+        assert!(matches!(&overage_active[0], EventKind::RateLimit { limited: false, .. }));
+
+        // `unifiedWindows` entries are parsed alongside the top-level window and deduplicated by name.
+        let unified = run(&[json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","rateLimitType":"five_hour","utilization":0.35,"resetsAt":1900000000,
+        "unifiedWindows":[
+            {"rateLimitType":"five_hour","utilization":0.35,"resetsAt":1900000000},
+            {"rateLimitType":"seven_day","utilization":0.6,"resetsAt":1900500000},
+            {"name":"seven_day_sonnet","utilization":22.5,"resetsAt":1900600000}
+        ]}})]);
+        match &unified[0] {
+            EventKind::RateLimit { windows, limited: false } => {
+                let named: Vec<(&str, Option<f64>)> =
+                    windows.iter().map(|w| (w.name.as_str(), w.used_percent)).collect();
+                assert_eq!(
+                    named,
+                    [("5 hour", Some(35.0)), ("weekly", Some(60.0)), ("weekly (Sonnet)", Some(22.5))]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_steer_returns_unsupported_while_default_injects() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/c", "more"]);
+            c
+        } else {
+            tokio::process::Command::new("cat")
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn dummy stdin sink");
+        let stdin = child.stdin.take().expect("stdin");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut backend = ClaudeBackend {
+            child,
+            job: None,
+            stdin: Arc::new(AsyncMutex::new(Some(stdin))),
+            shared: Arc::new(Mutex::new(Shared::default())),
+            out: tx,
+            pictures: std::env::temp_dir(),
+            took_instructions: false,
+            fast_steer: false,
+        };
+        // Default soft-steer injects into the live turn.
+        assert_eq!(backend.steer("keep going", &[]).await.unwrap(), SteerOutcome::Injected);
+        // Fast steer returns Unsupported so Runner interrupts active tools immediately.
+        backend.set_fast_steer(true);
+        assert_eq!(backend.steer("stop and switch", &[]).await.unwrap(), SteerOutcome::Unsupported);
+        backend.force_kill().await;
     }
 
     #[test]

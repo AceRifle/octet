@@ -49,6 +49,9 @@ pub struct McpServer {
     pub name: String,
     pub source: McpSource,
     pub transport: McpTransport,
+    /// Start this stdio server immediately instead of waiting for the first
+    /// tool call (opt-out of the lazy cache proxy).
+    pub eager: bool,
 }
 
 /// The values of `env` and `headers` are secrets: only their names show.
@@ -278,7 +281,7 @@ impl McpServer {
                 McpTransport::Http { url: expand(url, lookup)?, headers: all(headers)? }
             }
         };
-        Ok(McpServer { name: self.name.clone(), source: self.source, transport })
+        Ok(McpServer { name: self.name.clone(), source: self.source, transport, eager: self.eager })
     }
 }
 
@@ -354,6 +357,7 @@ pub(crate) mod testing {
                     args: vec!["-y".into(), "notes server".into()],
                     env: [("TOKEN".to_string(), ENV_SECRET.to_string())].into(),
                 },
+                eager: false,
             },
             McpServer {
                 name: "docs".into(),
@@ -362,6 +366,7 @@ pub(crate) mod testing {
                     url: "https://example.com/mcp".into(),
                     headers: [("Authorization".to_string(), HEADER_SECRET_VALUE.to_string())].into(),
                 },
+                eager: false,
             },
         ]
     }
@@ -391,6 +396,7 @@ mod tests {
                 args: args.iter().map(|arg| arg.to_string()).collect(),
                 env: env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
             },
+            eager: false,
         }
     }
 
@@ -410,6 +416,7 @@ mod tests {
                 url: "https://example.com/mcp".into(),
                 headers: [("Authorization".to_string(), "Bearer s3cret-value".to_string())].into(),
             },
+            eager: false,
         };
         assert_eq!((web.summary().as_str(), web.kind()), ("https://example.com/mcp", "http"));
         assert_eq!(web.keys(), ["Authorization"]);
@@ -519,6 +526,7 @@ mod tests {
                 url: "https://${HOST}/mcp".into(),
                 headers: [("Authorization".to_string(), header.to_string())].into(),
             },
+            eager: false,
         };
         let (handed, left_out) =
             hand_over(&[mine.clone(), theirs, web("Bearer ${TOKEN}")], Some(&launcher), &lookup);

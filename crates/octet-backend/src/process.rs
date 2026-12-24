@@ -138,7 +138,7 @@ fn is_leak(name: &str) -> bool {
         "OPENCODE_",
     ];
     let upper = name.to_uppercase();
-    PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+    upper == "FORCE_CODE_TERMINAL" || PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
 }
 
 /// How long a vendor program started for a short question gets to end by itself
@@ -974,6 +974,15 @@ mod tests {
         // `find_acp(&VIBE)` respects the fence and fails cleanly.
         let fenced = find_acp(&crate::provider::VIBE).unwrap_err().to_string();
         assert!(fenced.contains("OCTET_VIBE_BIN"), "{fenced}");
+    }
+
+    #[test]
+    fn is_leak_strips_force_code_terminal_case_insensitively() {
+        assert!(is_leak("FORCE_CODE_TERMINAL"));
+        assert!(is_leak("force_code_terminal"));
+        assert!(is_leak("Force_Code_Terminal"));
+        assert!(!is_leak("FORCE_CODE_TERMINAL_EXTRA"));
+        assert!(!is_leak("PATH"));
     }
 
     #[cfg(windows)]

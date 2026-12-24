@@ -89,6 +89,11 @@ fn automation(project: &Path, name: &str, prompt: &str, schedule: Schedule) -> A
         thread_id: None,
         effort: None,
         last_error: None,
+        gate_command: None,
+        quiet_if_unchanged: false,
+        single_pin: false,
+        follow_model: false,
+        last_gate_skipped_at: None,
     }
 }
 

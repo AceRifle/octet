@@ -993,7 +993,12 @@ async fn a_machine_that_is_off_is_read_from_connects_copy_until_it_is_back() {
     let found = app.connect.request(search, Some(machine.id())).await;
     assert!(matches!(&found, Ok(Response::SearchHits(hits)) if hits.len() == 1), "{found:?}");
     // Anything else gets the copy's sentence, at once.
-    let send = Request::Send { thread: "t1".into(), text: "And the beans?".into(), attachments: Vec::new() };
+    let send = Request::Send {
+        thread: "t1".into(),
+        text: "And the beans?".into(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    };
     let refused = app.connect.request(send, Some(machine.id())).await.unwrap_err();
     assert_eq!(refused, "Server is off. Connect's copy of its conversations can only be read.");
     // A picture that was kept is still shown; another one is not, with a sentence.

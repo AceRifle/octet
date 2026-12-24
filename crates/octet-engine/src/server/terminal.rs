@@ -130,7 +130,17 @@ impl Engine {
             "--rows",
             rows_text.as_str(),
         ];
-        proc::spawn_detached(&exe, &args, &[("OCTET_HOME", &home)], &log)
+        #[cfg(target_os = "linux")]
+        let browser_wrapper = write_linux_open_url_wrapper(&self.paths.thread_dir(&thread), &exe, &thread);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut envs: Vec<(&str, &str)> = vec![("OCTET_HOME", &home)];
+        #[cfg(target_os = "linux")]
+        let browser_wrapper_str = browser_wrapper.as_ref().map(|p| p.to_string_lossy().into_owned());
+        #[cfg(target_os = "linux")]
+        if let Some(ref wrapper) = browser_wrapper_str {
+            envs.push(("BROWSER", wrapper.as_str()));
+        }
+        proc::spawn_detached(&exe, &args, &envs, &log)
             .map_err(|err| anyhow!("Octet could not open a terminal ({}): {err}", exe.display()))?;
         // Filled in by the host when it connects.
         let info = TerminalInfo {
@@ -480,9 +490,48 @@ impl Engine {
     }
 }
 
+/// Safely single-quote a string for POSIX `/bin/sh` (`'` becomes `'\''`).
+#[cfg(any(target_os = "linux", test))]
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Build the POSIX `/bin/sh` wrapper script used as `BROWSER` in Linux thread
+/// terminals so tools opening URLs route into that thread's built-in browser.
+#[cfg(any(target_os = "linux", test))]
+fn linux_open_url_script(octet_bin: &std::path::Path, thread_id: &str) -> String {
+    let bin = shell_quote_single(&octet_bin.to_string_lossy());
+    let tid = shell_quote_single(thread_id);
+    format!("#!/bin/sh\nexec {bin} __open-url --thread {tid} \"$1\"\n")
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_open_url_wrapper(
+    thread_dir: &std::path::Path,
+    octet_bin: &std::path::Path,
+    thread_id: &str,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(thread_dir).ok()?;
+    let script_path = thread_dir.join("open-url.sh");
+    let content = linux_open_url_script(octet_bin, thread_id);
+    std::fs::write(&script_path, content).ok()?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).ok()?;
+    Some(script_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_open_url_script_quotes_paths_and_thread_ids_safely() {
+        let script = linux_open_url_script(std::path::Path::new("/home/user/my's app/octet"), "tid-123'abc");
+        assert_eq!(
+            script,
+            "#!/bin/sh\nexec '/home/user/my'\\''s app/octet' __open-url --thread 'tid-123'\\''abc' \"$1\"\n"
+        );
+    }
 
     #[test]
     fn what_a_terminal_printed_is_kept_up_to_a_limit() {

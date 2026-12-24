@@ -1750,13 +1750,30 @@ mod claude {
 
     /// The models (and `account`), as `initialize` lists them.
     fn models() -> Value {
-        let mut response = json!({ "models": [
-            { "value": "default", "displayName": "Default (recommended)", "description": "Fake Opus",
-              "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
-            { "value": "sonnet", "displayName": "Sonnet", "description": "Fake Sonnet",
-              "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
-            { "value": "haiku", "displayName": "Haiku", "description": "Fake Haiku", "supportsEffort": false }
-        ]});
+        let mut response = if octet_home().is_some_and(|home| home.join("fake-claude-5-6").is_file()) {
+            json!({ "models": [
+                { "value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)",
+                  "description": "Use the default model (currently Opus 5.6)",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                { "value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus",
+                  "description": "Opus 5.6",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                { "value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet",
+                  "description": "Sonnet 5.6",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                { "value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku",
+                  "description": "Haiku 5.5",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] }
+            ]})
+        } else {
+            json!({ "models": [
+                { "value": "default", "displayName": "Default (recommended)", "description": "Fake Opus",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
+                { "value": "sonnet", "displayName": "Sonnet", "description": "Fake Sonnet",
+                  "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] },
+                { "value": "haiku", "displayName": "Haiku", "description": "Fake Haiku", "supportsEffort": false }
+            ]})
+        };
         let account = match usage_cue().as_str() {
             "signed-out" | "expired" => Some(json!({ "tokenSource": "none", "apiProvider": "firstParty" })),
             "old-signed-out" => None,

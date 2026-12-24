@@ -204,6 +204,35 @@ fn commits(count: u32) -> String {
     }
 }
 
+/// Parse the lowercased GitHub owner/org name from an HTTPS or SSH git remote
+/// URL (for example `https://github.com/Acme/repo.git`, `git@github.com:Acme/repo.git`,
+/// or `ssh://git@github.com/Acme/repo`).
+pub(super) fn owner_from_remote(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some((_, rest)) = trimmed.split_once("://") {
+        let (_, path) = rest.split_once('/')?;
+        path
+    } else if let Some((host, path)) = trimmed.split_once(':') {
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+    let mut parts = path.trim_start_matches('/').split('/');
+    let owner = parts.next()?.trim();
+    let repo_raw = parts.next()?.trim();
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(owner.to_ascii_lowercase())
+}
+
 /// How often a project's remote is fetched for its work.
 fn fetch_every() -> Duration {
     super::pull_requests::seconds("OCTET_FETCH_EVERY_SECS", FETCH_EVERY)
@@ -226,10 +255,29 @@ impl Engine {
     }
 
     /// The account the project in `project_dir` runs as, if it has one
-    /// (and it is still there).
+    /// (and it is still there). Falls back to `Settings::github_owner_rules`
+    /// when no explicit per-project account is set.
     pub(super) fn run_as(&self, project_dir: &Path) -> Option<RunAs> {
-        let id = self.projects.github_account_of(&key(project_dir))?;
-        self.github_kept(&id).ok().map(|kept| self.run_as_kept(kept))
+        let project_key = key(project_dir);
+        if let Some(id) = self.projects.github_account_of(&project_key) {
+            return self.github_kept(&id).ok().map(|kept| self.run_as_kept(kept));
+        }
+        if self.settings.github_owner_rules.is_empty() {
+            return None;
+        }
+        let owner =
+            self.projects.repository_of(&project_key).map(|repo| repo.owner.to_ascii_lowercase()).or_else(
+                || {
+                    let remotes = hub::remotes(project_dir);
+                    remotes
+                        .iter()
+                        .find(|remote| remote.name == "origin")
+                        .or_else(|| remotes.first())
+                        .and_then(|remote| owner_from_remote(&remote.url))
+                },
+            )?;
+        let account_id = self.settings.github_owner_rules.get(&owner)?;
+        self.github_kept(account_id).ok().map(|kept| self.run_as_kept(kept))
     }
 
     /// The account the clone or listing names, by id.
@@ -722,6 +770,68 @@ mod tests {
         assert!(run_as.for_address("git@github.com:me/app.git").unwrap().is_none());
         assert!(run_as.for_address("https://gitlab.com/me/app.git").unwrap().is_none());
         assert!(token_for(None, &repo, None).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn owner_from_remote_parses_https_ssh_and_normalizes_case() {
+        assert_eq!(owner_from_remote("https://github.com/Acme/Repo.git").as_deref(), Some("acme"));
+        assert_eq!(owner_from_remote("https://github.com/Acme/Repo").as_deref(), Some("acme"));
+        assert_eq!(owner_from_remote("git@github.com:My-Org/service.git").as_deref(), Some("my-org"));
+        assert_eq!(owner_from_remote("ssh://git@github.com/TeamAlpha/web").as_deref(), Some("teamalpha"));
+        assert_eq!(owner_from_remote("https://user@github.com/Corp/api.git").as_deref(), Some("corp"));
+        assert_eq!(owner_from_remote("not-a-url"), None);
+        assert_eq!(owner_from_remote("https://github.com/only-owner"), None);
+        assert_eq!(owner_from_remote(""), None);
+    }
+
+    #[tokio::test]
+    async fn github_owner_rules_auto_selects_account_and_explicit_project_account_wins() {
+        let scratch = std::env::temp_dir().join(format!("octet-gh-rules-{}", octet_core::new_id()));
+        let repo = scratch.join("acme-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        };
+        run_git(&["init", "--quiet"]);
+        run_git(&["remote", "add", "origin", "https://github.com/AcmeCorp/widget.git"]);
+
+        let paths = Paths::at(scratch.join("home"));
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        engine.github.accounts.push(Kept {
+            id: "gh-work".into(),
+            label: "Work".into(),
+            host: GITHUB_COM.into(),
+            login: "work-user".into(),
+            kind: GithubAccountKind::Gh,
+        });
+        engine.github.accounts.push(Kept {
+            id: "gh-personal".into(),
+            label: "Personal".into(),
+            host: GITHUB_COM.into(),
+            login: "me".into(),
+            kind: GithubAccountKind::Gh,
+        });
+
+        // No rule and no explicit account -> None.
+        assert!(engine.run_as(&repo).is_none());
+
+        // Rule matching "acmecorp" -> selects gh-work automatically.
+        let mut s = engine.settings.clone();
+        s.github_owner_rules.insert("AcmeCorp".into(), "gh-work".into());
+        engine.save_settings(s, true).unwrap();
+        let matched = engine.run_as(&repo).expect("rule should auto-select gh-work");
+        assert_eq!(matched.id, "gh-work");
+
+        // Explicit per-project account overrides the owner rule.
+        engine.projects.set_github_for_test(&repo, None, Some("gh-personal".into()));
+        let explicit = engine.run_as(&repo).expect("explicit project account should win");
+        assert_eq!(explicit.id, "gh-personal");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

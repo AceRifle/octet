@@ -470,6 +470,7 @@ impl Client {
             thread: thread.to_string(),
             text: text.to_string(),
             attachments: attachments.to_vec(),
+            wait_for_helpers: false,
         })
         .await
     }
@@ -644,6 +645,12 @@ impl Client {
             project_dir: project_dir.to_path_buf(),
         })
         .await
+    }
+
+    /// Move an idle folder-mode thread into its own git worktree copy
+    /// (capability `promote_worktree`).
+    pub async fn promote_worktree(&self, thread: &str) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::ThreadPromoteWorktree { thread: thread.to_string() }).await
     }
 
     /// Re-point a project whose folder moved on disk from `from` to `to`

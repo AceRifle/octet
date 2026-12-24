@@ -257,7 +257,12 @@ fn as_json(events: &[Event]) -> Vec<serde_json::Value> {
 }
 
 fn send(thread: &str, text: &str) -> Request {
-    Request::Send { thread: thread.to_string(), text: text.to_string(), attachments: Vec::new() }
+    Request::Send {
+        thread: thread.to_string(),
+        text: text.to_string(),
+        attachments: Vec::new(),
+        wait_for_helpers: false,
+    }
 }
 
 fn rename(thread: &str, title: &str) -> Request {

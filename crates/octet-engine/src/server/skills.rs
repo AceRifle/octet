@@ -302,7 +302,9 @@ impl Engine {
     }
 
     /// Trigger automatic compaction after a completed turn when context fullness
-    /// reaches the effective threshold for the thread's provider.
+    /// reaches the effective threshold for the thread's provider, or when a
+    /// continuing (`reuse_thread`) Claude automation has >= 200k tokens and its
+    /// next run will miss the prompt cache.
     pub(super) fn maybe_auto_compact(
         &mut self,
         thread: &str,
@@ -317,10 +319,7 @@ impl Engine {
             return;
         }
         let Some(usage) = usage else { return };
-        let (Some(used), Some(window)) = (usage.context_used, usage.context_window) else { return };
-        if window == 0 {
-            return;
-        }
+        let Some(used) = usage.context_used else { return };
         let Some(snapshot) = self.threads.get(thread) else { return };
         let child_busy = self
             .threads
@@ -336,8 +335,16 @@ impl Engine {
         {
             return;
         }
-        let Some(threshold) = self.settings.auto_compact_for(&snapshot.meta.target.provider) else { return };
-        if used.saturating_mul(100) / window < u64::from(threshold) {
+        let threshold_hit = usage.context_window.is_some_and(|window| {
+            window > 0
+                && self
+                    .settings
+                    .auto_compact_for(&snapshot.meta.target.provider)
+                    .is_some_and(|threshold| used.saturating_mul(100) / window >= u64::from(threshold))
+        });
+        let automation = snapshot.meta.automation.as_deref().and_then(|id| self.automations.get(id));
+        let warm_hit = should_warm_compact_automation(&snapshot.meta, automation, used, Utc::now());
+        if !threshold_hit && !warm_hit {
             return;
         }
         if !self.has_history(thread) {
@@ -367,6 +374,35 @@ impl Engine {
         self.command_runner(thread, RunnerCommand::Clear, true)?;
         Ok(Response::Ok)
     }
+}
+
+/// Context threshold (tokens) above which warm post-run compaction is
+/// triggered for continuing Claude automations whose next run will miss cache.
+pub(super) const WARM_COMPACT_MIN_TOKENS: u64 = 200_000;
+
+/// Whether a continuing (`reuse_thread`) Claude automation thread should be
+/// compacted right after a completed turn while its prompt cache is still warm,
+/// because the next scheduled run will happen after the prompt cache expires.
+pub(super) fn should_warm_compact_automation(
+    meta: &ThreadMeta,
+    automation: Option<&octet_core::proto::Automation>,
+    context_used: u64,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(auto) = automation else { return false };
+    if !auto.reuse_thread {
+        return false;
+    }
+    if context_used < WARM_COMPACT_MIN_TOKENS {
+        return false;
+    }
+    let lead_minutes = match meta.target.provider.as_str() {
+        "claude" => 55,
+        "anthropic-api" => 4,
+        _ => return false,
+    };
+    let Some(next_run) = auto.next_run else { return false };
+    next_run.signed_duration_since(now) > chrono::Duration::minutes(lead_minutes)
 }
 
 /// Write the user's own house rules as they are given, or remove them
@@ -446,5 +482,79 @@ mod tests {
             "# Runtime\n\nThread ID: t-3\nProvider: custom-provider\nModel: m1\n\
              Only mention these runtime details if the user asks."
         );
+    }
+
+    #[test]
+    fn warm_post_run_compaction_for_continuing_claude_automations() {
+        let now = "2026-12-23T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let make_meta = |provider: &str| -> ThreadMeta {
+            serde_json::from_value(serde_json::json!({
+                "id": "th-auto",
+                "title": "Auto",
+                "project_dir": ".",
+                "target": { "provider": provider, "model": "claude-sonnet-4" },
+                "automation": "auto-1",
+                "created_at": "2026-12-23T09:00:00Z",
+                "updated_at": "2026-12-23T10:00:00Z"
+            }))
+            .unwrap()
+        };
+        let make_auto = |reuse_thread: bool, next_run: Option<DateTime<Utc>>| octet_core::proto::Automation {
+            id: "auto-1".into(),
+            name: "Nightly".into(),
+            prompt: "Run".into(),
+            project_dir: PathBuf::from("."),
+            target: None,
+            profile: None,
+            permission: None,
+            isolation: Isolation::Folder,
+            schedule: octet_core::proto::Schedule::Every { minutes: 120 },
+            enabled: true,
+            last_run: Some(now),
+            last_thread: Some("th-auto".into()),
+            next_run,
+            reuse_thread,
+            thread_id: Some("th-auto".into()),
+            effort: None,
+            last_error: None,
+            gate_command: None,
+            quiet_if_unchanged: false,
+            single_pin: false,
+            follow_model: false,
+            last_gate_skipped_at: None,
+        };
+
+        let claude = make_meta("claude");
+        let api = make_meta("anthropic-api");
+        let codex = make_meta("codex");
+
+        // Claude subscription: > 55m away and >= 200k tokens -> true.
+        let auto_60m = make_auto(true, Some(now + chrono::Duration::minutes(60)));
+        assert!(should_warm_compact_automation(&claude, Some(&auto_60m), 200_000, now));
+
+        // Exactly 55m away -> false (must be > 55m).
+        let auto_55m = make_auto(true, Some(now + chrono::Duration::minutes(55)));
+        assert!(!should_warm_compact_automation(&claude, Some(&auto_55m), 250_000, now));
+
+        // Under 200k tokens -> false.
+        assert!(!should_warm_compact_automation(&claude, Some(&auto_60m), 199_999, now));
+
+        // reuse_thread = false -> false.
+        let auto_no_reuse = make_auto(false, Some(now + chrono::Duration::minutes(120)));
+        assert!(!should_warm_compact_automation(&claude, Some(&auto_no_reuse), 250_000, now));
+
+        // Anthropic API: > 4m away -> true; <= 4m away -> false.
+        let auto_5m = make_auto(true, Some(now + chrono::Duration::minutes(5)));
+        let auto_4m = make_auto(true, Some(now + chrono::Duration::minutes(4)));
+        assert!(should_warm_compact_automation(&api, Some(&auto_5m), 200_000, now));
+        assert!(!should_warm_compact_automation(&api, Some(&auto_4m), 200_000, now));
+
+        // Non-Claude provider -> false.
+        assert!(!should_warm_compact_automation(&codex, Some(&auto_60m), 250_000, now));
+
+        // No next_run or no automation -> false.
+        let auto_none = make_auto(true, None);
+        assert!(!should_warm_compact_automation(&claude, Some(&auto_none), 250_000, now));
+        assert!(!should_warm_compact_automation(&claude, None, 250_000, now));
     }
 }

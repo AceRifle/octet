@@ -1,6 +1,15 @@
 // Gentle Web Audio chime played when a thread finishes an answer (toggleable in Settings).
 
+import { useSyncExternalStore } from "react";
+
 export const FINISH_SOUND_KEY = "octet.sound.finish";
+
+let cached: boolean | undefined;
+const listeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of listeners) listener();
+}
 
 function storage(): Storage | null {
   try {
@@ -10,8 +19,7 @@ function storage(): Storage | null {
   }
 }
 
-/** Whether the finish chime is enabled (defaults to true so it works out of the box). */
-export function finishSoundEnabled(): boolean {
+function readStored(): boolean {
   const store = storage();
   if (!store) return true;
   try {
@@ -21,15 +29,43 @@ export function finishSoundEnabled(): boolean {
   }
 }
 
-/** Persist the finish chime preference in localStorage. */
-export function setFinishSoundEnabled(on: boolean): void {
+/** Whether the finish chime is enabled (defaults to true so it works out of the box). */
+export function finishSoundEnabled(): boolean {
   const store = storage();
-  if (!store) return;
-  try {
-    store.setItem(FINISH_SOUND_KEY, on ? "on" : "off");
-  } catch {
-    // Ignore storage errors.
+  if (store) {
+    try {
+      const raw = store.getItem(FINISH_SOUND_KEY);
+      if (raw === "on" || raw === "off") return raw !== "off";
+    } catch {
+      // Fall back to in-memory state.
+    }
   }
+  return cached ?? readStored();
+}
+
+/** Persist the finish chime preference in memory + localStorage and notify subscribers. */
+export function setFinishSoundEnabled(on: boolean): void {
+  cached = on;
+  const store = storage();
+  if (store) {
+    try {
+      store.setItem(FINISH_SOUND_KEY, on ? "on" : "off");
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+  notify();
+}
+
+/** Subscribe to finish-chime changes (including synced updates from Connect). */
+export function subscribeFinishSound(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** React hook for the current finish-chime preference. */
+export function useFinishSound(): boolean {
+  return useSyncExternalStore(subscribeFinishSound, finishSoundEnabled, finishSoundEnabled);
 }
 
 type AudioContextCtor = new () => AudioContext;

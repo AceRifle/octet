@@ -127,7 +127,7 @@ fn hook_trust_hash(command: &str) -> String {
 }
 
 /// Seconds Codex gives the guard's hook.
-const GUARD_TIMEOUT: u64 = 10;
+const GUARD_TIMEOUT: u64 = if cfg!(windows) { 30 } else { 10 };
 
 /// Whether a path can go into the hook's command line as it is. Codex
 /// hands that line to `cmd /C` on Windows, where `%`, `"`, `^` and `!`
@@ -168,6 +168,70 @@ pub(crate) fn guard_override(guard: &crate::Guard) -> Option<Vec<String>> {
 pub(crate) const GUARD_NOT_GIVEN: &str =
     "Octet's guard could not be given to this Codex; commands run as Codex itself allows.";
 
+/// Minimum Codex CLI version required to use `model` safely.
+/// Sending `gpt-6.3-*` to Codex `< 0.177.3` causes a runaway compaction loop.
+pub(crate) fn codex_model_min_version(model: &str) -> Option<(u64, u64, u64)> {
+    model.trim().to_ascii_lowercase().starts_with("gpt-6.3-").then_some((0, 177, 3))
+}
+
+/// Extract the first `major.minor.patch` semver triple from `s` (for example
+/// `"0.177.3"`, `"codex-cli/0.177.3"`, or `"v0.177.3-beta.1"`).
+pub(crate) fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_digit()) {
+            continue;
+        }
+        let mut parts = s[i..].splitn(3, '.');
+        let major_s = parts.next()?;
+        let minor_s = parts.next()?;
+        let patch_rest = parts.next()?;
+        if major_s.is_empty()
+            || !major_s.bytes().all(|b| b.is_ascii_digit())
+            || minor_s.is_empty()
+            || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let patch_s: String = patch_rest.chars().take_while(char::is_ascii_digit).collect();
+        if patch_s.is_empty() {
+            continue;
+        }
+        if let (Ok(maj), Ok(min), Ok(pat)) = (major_s.parse(), minor_s.parse(), patch_s.parse()) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// Extract the Codex CLI version reported in its `initialize` response.
+fn codex_init_version(init: &Value) -> Option<(u64, u64, u64)> {
+    init["serverInfo"]["version"]
+        .as_str()
+        .and_then(parse_semver)
+        .or_else(|| init["userAgent"].as_str().and_then(parse_semver))
+}
+
+/// Refuse to start a turn with a model whose minimum Codex CLI version is
+/// newer than the running CLI's reported version.
+fn check_codex_model_version(model: &str, init: &Value) -> Result<()> {
+    let Some(min) = codex_model_min_version(model) else {
+        return Ok(());
+    };
+    let Some(found) = codex_init_version(init) else {
+        return Ok(());
+    };
+    if found < min {
+        bail!(
+            "Update Codex to {}.{}.{} or newer in Settings → Accounts before using {model}.",
+            min.0,
+            min.1,
+            min.2
+        );
+    }
+    Ok(())
+}
+
 /// Start `codex app-server` and complete the handshake. `before`: settings
 /// for Codex as a whole, given before `app-server`.
 pub(crate) async fn start_server(
@@ -176,16 +240,19 @@ pub(crate) async fn start_server(
     before: &[String],
     overrides: &[String],
     secrets: &[(String, String)],
-) -> Result<Server> {
+) -> Result<(Server, Value)> {
     let cmd = server_command(profile_dir, cwd, before, overrides, secrets)?;
     let rpc::Server { child, rpc, incoming } = rpc::start(cmd, "Codex", false)?;
     let run = crate::process::ShortRun::new(child);
-    if let Err(err) = handshake(&rpc).await {
-        rpc.close().await;
-        run.end().await;
-        return Err(err);
-    }
-    Ok(Server { child: run.into_child(), rpc, incoming })
+    let init = match handshake(&rpc).await {
+        Ok(init) => init,
+        Err(err) => {
+            rpc.close().await;
+            run.end().await;
+            return Err(err);
+        }
+    };
+    Ok((Server { child: run.into_child(), rpc, incoming }, init))
 }
 
 /// Start `codex app-server` for a short question (model list, limits,
@@ -239,18 +306,19 @@ fn server_command(
 }
 
 /// The app-server's startup handshake.
-async fn handshake(rpc: &Rpc) -> Result<()> {
-    rpc.request(
-        "initialize",
-        json!({
-            "clientInfo": { "name": "octet", "title": "Octet", "version": octet_core::VERSION },
-            "capabilities": { "experimentalApi": true }
-        }),
-    )
-    .await
-    .context("Codex did not complete its startup handshake")?;
+async fn handshake(rpc: &Rpc) -> Result<Value> {
+    let init = rpc
+        .request(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "octet", "title": "Octet", "version": octet_core::VERSION },
+                "capabilities": { "experimentalApi": true }
+            }),
+        )
+        .await
+        .context("Codex did not complete its startup handshake")?;
     rpc.notify("initialized", Value::Null).await?;
-    Ok(())
+    Ok(init)
 }
 
 // ───────────────────────── conversations shared by accounts ─────────────────────────
@@ -321,6 +389,9 @@ pub(crate) fn thread_settings(config: &SessionConfig) -> Value {
     if let Some(text) = config.instructions.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         settings["developerInstructions"] = json!(text);
     }
+    if config.target.option_bool("extended_context") {
+        settings["config"] = json!({ "model_context_window": 828_000 });
+    }
     settings
 }
 
@@ -332,8 +403,14 @@ async fn open(
     overrides: &[String],
     secrets: &[(String, String)],
 ) -> Result<Opened> {
-    let server =
+    let (server, init) =
         start_server(config.profile_dir.as_deref(), Some(&config.cwd), before, overrides, secrets).await?;
+    if let Err(err) = check_codex_model_version(&config.target.model, &init) {
+        let run = crate::process::ShortRun::new(server.child);
+        server.rpc.close().await;
+        run.end().await;
+        return Err(err);
+    }
     let settings = thread_settings(config);
     let mut notes = Vec::new();
     let mut resumed = None;
@@ -510,6 +587,10 @@ impl CodexBackend {
             let _ = out.send(BackendOut::Event(EventKind::Info { text }));
         }
         let (mut overrides, secrets) = server_overrides(&handed);
+        if config.target.option_bool("extended_context") {
+            overrides.push("-c".into());
+            overrides.push("model_context_window=828000".into());
+        }
         // Octet's own come last, so nothing can change them.
         overrides.extend(config.tools.as_ref().map(tool_overrides).unwrap_or_default());
         // Only while the guard is on, as for Claude Code; the hook looks
@@ -524,9 +605,13 @@ impl CodexBackend {
         // A Codex that does not take the guard's setting (another form of
         // `hooks`, a config error, an early exit) is started once more
         // without it: the guard must never keep Codex from working. Not
-        // when the program itself is missing.
+        // when the program itself is missing or too old for the chosen model.
         let opened = match open(&config, &before, &overrides, &secrets).await {
-            Err(_) if !before.is_empty() && find_program(&CODEX).is_ok() => {
+            Err(err)
+                if !before.is_empty()
+                    && !err.to_string().starts_with("Update Codex to ")
+                    && find_program(&CODEX).is_ok() =>
+            {
                 let opened = open(&config, &[], &overrides, &secrets).await?;
                 let _ = out.send(BackendOut::Event(EventKind::Info { text: GUARD_NOT_GIVEN.into() }));
                 opened
@@ -625,6 +710,17 @@ impl CodexBackend {
     }
 }
 
+/// Service tier to send on `turn/start`: `ultrafast` takes precedence over `fast` (`priority`).
+fn service_tier(target: &octet_core::model::Target) -> Option<&'static str> {
+    if target.option_bool("ultrafast") {
+        Some("ultrafast")
+    } else if target.option_bool("fast") {
+        Some("priority")
+    } else {
+        None
+    }
+}
+
 #[async_trait]
 impl Backend for CodexBackend {
     fn takes_instructions(&self) -> bool {
@@ -641,8 +737,8 @@ impl Backend for CodexBackend {
         if let Some(effort) = &self.config.target.effort {
             params["effort"] = json!(effort);
         }
-        if self.config.target.option_bool("fast") {
-            params["serviceTier"] = json!("priority");
+        if let Some(tier) = service_tier(&self.config.target) {
+            params["serviceTier"] = json!(tier);
         }
         let result = self.rpc.request("turn/start", params).await?;
         if let Some(turn) = result["turn"]["id"].as_str() {
@@ -993,8 +1089,11 @@ fn translate_notification(method: &str, params: &Value, shared: &Mutex<Shared>) 
             shared.total_input = total_in;
             shared.total_output = total_out;
             shared.usage.context_used = usage["last"]["totalTokens"].as_u64();
-            shared.usage.context_window = usage["modelContextWindow"].as_u64();
+            shared.usage.context_window =
+                usage["modelContextWindow"].as_u64().or_else(|| usage["model_context_window"].as_u64());
         }
+        // Codex 0.177+ informational notifications: nothing to show.
+        "item/reasoning/summaryPartAdded" | "thread/readState/changed" => {}
         "account/rateLimits/updated" => events.extend(rate_limit_event(&params["rateLimits"])),
         "error" => {
             if !params["willRetry"].as_bool().unwrap_or(false) {
@@ -1039,6 +1138,7 @@ fn error_event(error: &Value) -> EventKind {
         .as_str()
         .map(str::to_string)
         .or_else(|| info.as_object().and_then(|map| map.keys().next().cloned()));
+    let text = error["message"].as_str().unwrap_or("Codex reported an error").to_string();
     let (kind, lasting) = match code.as_deref() {
         Some("usageLimitExceeded") => (ErrorKind::Limit, false),
         // A session's budget does not pass with time.
@@ -1052,9 +1152,24 @@ fn error_event(error: &Value) -> EventKind {
             | "responseStreamDisconnected"
             | "responseTooManyFailedAttempts",
         ) => (ErrorKind::Offline, false),
-        _ => (ErrorKind::Backend, false),
+        _ => {
+            let lower = text.to_ascii_lowercase();
+            let http_429 = info
+                .as_object()
+                .and_then(|map| map.values().next())
+                .and_then(|v| v["httpStatusCode"].as_u64())
+                == Some(429);
+            if http_429
+                || lower.contains("429")
+                || lower.contains("too many requests")
+                || lower.contains("rate limit")
+            {
+                (ErrorKind::Overloaded, false)
+            } else {
+                (ErrorKind::Backend, false)
+            }
+        }
     };
-    let text = error["message"].as_str().unwrap_or("Codex reported an error").to_string();
     let message = match kind {
         ErrorKind::Auth => {
             format!(
@@ -1167,21 +1282,24 @@ mod tests {
     fn the_guards_hook_is_trusted_by_the_hash_codex_works_out() {
         // Worked out apart from this code (Python: json.dumps with sorted
         // keys, no spaces, sha256) for the identity Codex 0.169.0 hashes.
-        assert_eq!(
-            hook_trust_hash("'/opt/octet/octet' __guard codex '/home/leo/.octet/guard-off'"),
-            "sha256:f95d23fe41539a102f7029f93f4c1b78a7439de6e7ff554ba4ab6d7f8296fe8d"
-        );
-        assert_eq!(
-            hook_trust_hash(
-                r#""C:\Program Files\Octet\octet.exe" __guard codex "C:\Users\Léo\.octet\guard-off""#
-            ),
-            "sha256:0350bc70f5c158f8db47d5d00bd027d6564069d37450b7679ecf204a89d44e59"
-        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                hook_trust_hash("'/opt/octet/octet' __guard codex '/home/leo/.octet/guard-off'"),
+                "sha256:f95d23fe41539a102f7029f93f4c1b78a7439de6e7ff554ba4ab6d7f8296fe8d"
+            );
+            assert_eq!(
+                hook_trust_hash(
+                    r#""C:\Program Files\Octet\octet.exe" __guard codex "C:\Users\Léo\.octet\guard-off""#
+                ),
+                "sha256:0350bc70f5c158f8db47d5d00bd027d6564069d37450b7679ecf204a89d44e59"
+            );
+        }
         // And the same through serde_json's own sorting, as Codex does it.
         let command = "/a b/octet __guard codex /c";
         let mut identity = json!({
             "matcher": "Bash", "event_name": "pre_tool_use",
-            "hooks": [{ "type": "command", "timeout": 10, "command": command, "async": false }],
+            "hooks": [{ "type": "command", "timeout": GUARD_TIMEOUT, "command": command, "async": false }],
         });
         identity.sort_all_objects();
         use sha2::Digest;
@@ -1200,7 +1318,7 @@ mod tests {
         let command = guard_command(&guard);
         assert!(command.contains("__guard codex"), "{command}");
         let expected = format!(
-            "hooks={{PreToolUse=[{{matcher=\"Bash\",hooks=[{{type=\"command\",command={},timeout=10}}]}}],\
+            "hooks={{PreToolUse=[{{matcher=\"Bash\",hooks=[{{type=\"command\",command={},timeout={GUARD_TIMEOUT}}}]}}],\
              state={{{}={{enabled=true,trusted_hash={}}}}}}}",
             serde_json::to_string(&command).unwrap(),
             serde_json::to_string(&format!("{}:pre_tool_use:0:0", session_flags_source())).unwrap(),
@@ -1565,6 +1683,9 @@ mod tests {
             last_answer: None,
             instructions: None,
             extra_dirs: Vec::new(),
+            omit_entrypoint: false,
+            auto_compact_percent: None,
+            fast_steer: false,
         };
         assert!(thread_settings(&config).get("developerInstructions").is_none());
 
@@ -1662,5 +1783,107 @@ mod tests {
         );
         let u5 = finish(&resumed_mid);
         assert_eq!((u5.input_tokens, u5.output_tokens), (500, 80));
+    }
+
+    #[test]
+    fn codex_model_min_version_and_semver_guard() {
+        assert_eq!(codex_model_min_version("gpt-6.3-astra"), Some((0, 177, 3)));
+        assert_eq!(codex_model_min_version("GPT-6.3-Mini"), Some((0, 177, 3)));
+        assert_eq!(codex_model_min_version("gpt-6.1-sol"), None);
+
+        assert_eq!(parse_semver("0.177.3"), Some((0, 177, 3)));
+        assert_eq!(parse_semver("codex-cli/0.177.2 (Windows)"), Some((0, 177, 2)));
+        assert_eq!(parse_semver("v1.2.3-rc.1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("no version here"), None);
+
+        // Too old via serverInfo.version or userAgent -> refused with plain-language message.
+        let old_info = json!({ "serverInfo": { "version": "0.177.2" } });
+        let err = check_codex_model_version("gpt-6.3-astra", &old_info).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Update Codex to 0.177.3 or newer in Settings → Accounts before using gpt-6.3-astra."
+        );
+        let old_ua = json!({ "userAgent": "codex-cli/0.176.9" });
+        assert!(check_codex_model_version("gpt-6.3-astra", &old_ua).is_err());
+
+        // New enough, or no version reported, or non-6.3 model -> allowed.
+        assert!(check_codex_model_version(
+            "gpt-6.3-astra",
+            &json!({ "serverInfo": { "version": "0.177.3" } })
+        )
+        .is_ok());
+        assert!(check_codex_model_version("gpt-6.3-astra", &json!({ "userAgent": "codex/0.178.0" })).is_ok());
+        assert!(check_codex_model_version("gpt-6.3-astra", &json!({})).is_ok());
+        assert!(check_codex_model_version("gpt-6.1-sol", &old_info).is_ok());
+    }
+
+    #[test]
+    fn codex_service_tier_extended_context_snake_case_window_and_raw_429() {
+        let mut target = octet_core::model::Target::new("codex", "gpt-6.3-astra");
+        assert_eq!(service_tier(&target), None);
+        target.options.insert("fast".into(), json!(true));
+        assert_eq!(service_tier(&target), Some("priority"));
+        target.options.insert("ultrafast".into(), json!(true));
+        assert_eq!(service_tier(&target), Some("ultrafast"));
+
+        let mut config = SessionConfig {
+            cwd: "/work/project".into(),
+            target: target.clone(),
+            permission: PermissionMode::Ask,
+            resume: None,
+            profile_dir: None,
+            read_only: false,
+            tools: None,
+            api: None,
+            state_dir: "/state".into(),
+            temp_root: None,
+            mcp_servers: Vec::new(),
+            mcp_launcher: None,
+            confine: None,
+            guard: None,
+            fork: None,
+            last_answer: None,
+            instructions: None,
+            extra_dirs: Vec::new(),
+            omit_entrypoint: false,
+            auto_compact_percent: None,
+            fast_steer: false,
+        };
+        assert!(thread_settings(&config).get("config").is_none());
+        config.target.options.insert("extended_context".into(), json!(true));
+        assert_eq!(thread_settings(&config)["config"]["model_context_window"], json!(828_000));
+
+        // Both camelCase and snake_case model_context_window are read.
+        let shared = Mutex::new(Shared::default());
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &json!({ "tokenUsage": { "total": { "inputTokens": 10, "outputTokens": 5 }, "last": { "totalTokens": 15 }, "model_context_window": 828_000 } }),
+            &shared,
+        );
+        assert_eq!(shared.lock().unwrap().usage.context_window, Some(828_000));
+        translate_notification(
+            "thread/tokenUsage/updated",
+            &json!({ "tokenUsage": { "total": { "inputTokens": 10, "outputTokens": 5 }, "last": { "totalTokens": 15 }, "modelContextWindow": 200_000 } }),
+            &shared,
+        );
+        assert_eq!(shared.lock().unwrap().usage.context_window, Some(200_000));
+
+        // Informational 0.177+ notifications are silently ignored.
+        assert!(translate_notification("item/reasoning/summaryPartAdded", &json!({}), &shared).is_empty());
+        assert!(translate_notification("thread/readState/changed", &json!({}), &shared).is_empty());
+
+        // Raw 429 / too many requests / rate limit without usageLimitExceeded stays transient Overloaded.
+        for payload in [
+            json!({ "message": "HTTP 429 Too Many Requests", "codexErrorInfo": null }),
+            json!({ "message": "rate limit hit, retry shortly", "codexErrorInfo": "other" }),
+            json!({ "message": "upstream throttle", "codexErrorInfo": { "httpError": { "httpStatusCode": 429 } } }),
+        ] {
+            match error_event(&payload) {
+                EventKind::Error { kind, lasting, .. } => {
+                    assert_eq!((kind, lasting), (ErrorKind::Overloaded, false), "{payload}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 }

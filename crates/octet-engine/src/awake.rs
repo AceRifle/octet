@@ -24,15 +24,50 @@ impl KeepAwake {
     }
 }
 
+/// Whether this computer is currently plugged into AC power (or has no battery,
+/// such as a desktop or VM).
+pub fn on_ac_power() -> bool {
+    platform::on_ac_power()
+}
+
 #[cfg(windows)]
 mod platform {
     use std::sync::mpsc::{channel, Sender};
 
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
     extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
     }
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    pub fn on_ac_power() -> bool {
+        let mut status = SystemPowerStatus {
+            ac_line_status: 255,
+            battery_flag: 0,
+            battery_life_percent: 0,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        // SAFETY: `status` is a valid, properly aligned SYSTEM_POWER_STATUS buffer.
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        if ok == 0 {
+            return true;
+        }
+        // 0 = offline (battery), 1 = online (AC), 255 = unknown (desktop / no battery).
+        status.ac_line_status != 0
+    }
 
     /// Windows ties the request to the thread that made it, so one thread
     /// makes it and then waits until the hold is dropped.
@@ -62,6 +97,17 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::process::{Child, Command, Stdio};
+
+    pub fn on_ac_power() -> bool {
+        let Ok(output) = Command::new("/usr/bin/pmset").args(["-g", "batt"]).stdin(Stdio::null()).output()
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        String::from_utf8_lossy(&output.stdout).contains("AC Power")
+    }
 
     /// On macOS, `caffeinate -i` prevents idle sleep while letting the display
     /// switch off, ending automatically when this process exits.
@@ -93,6 +139,35 @@ mod platform {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 mod platform {
     use std::process::{Child, Command, Stdio};
+
+    pub fn on_ac_power() -> bool {
+        let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+            return true;
+        };
+        let mut saw_supply = false;
+        let mut any_mains_online = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+                continue;
+            };
+            let kind = kind.trim();
+            if kind.eq_ignore_ascii_case("Mains") {
+                saw_supply = true;
+                if let Ok(online) = std::fs::read_to_string(path.join("online")) {
+                    if online.trim() == "1" {
+                        any_mains_online = true;
+                    }
+                }
+            } else if kind.eq_ignore_ascii_case("Battery") {
+                saw_supply = true;
+            }
+        }
+        if !saw_supply {
+            return true;
+        }
+        any_mains_online
+    }
 
     /// On Linux with systemd, a small helper process holds the request for
     /// as long as it lives. Where that is not available nothing is done.

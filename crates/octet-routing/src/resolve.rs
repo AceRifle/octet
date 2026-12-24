@@ -115,6 +115,78 @@ pub fn with_effort(mut target: Target, catalogs: &[ProviderCatalog], effort: Opt
     target
 }
 
+/// Parse a model ID into `(family, normalized_version, bracket_suffix)`.
+///
+/// Examples:
+/// - `claude-opus-5-5` -> `("claude-opus", [5, 5], "")`
+/// - `claude-sonnet-5-5[1m]` -> `("claude-sonnet", [5, 5], "[1m]")`
+/// - `gpt-6-sol` -> `("gpt-sol", [6], "")`
+/// - `gpt-6.1-sol` -> `("gpt-sol", [6, 1], "")`
+/// - `gpt-6.3-astra` -> `("gpt-astra", [6, 3], "")`
+fn parse_model_family(id: &str) -> Option<(String, Vec<u64>, String)> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (base, suffix) = match trimmed.rfind('[') {
+        Some(idx) if trimmed.ends_with(']') => (&trimmed[..idx], &trimmed[idx..]),
+        _ => (trimmed, ""),
+    };
+    let mut family_parts: Vec<String> = Vec::new();
+    let mut version: Vec<u64> = Vec::new();
+    for segment in base.split('-') {
+        if segment.is_empty() {
+            continue;
+        }
+        let is_version_segment = segment.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !segment.starts_with('.')
+            && !segment.ends_with('.')
+            && !segment.contains("..");
+        if is_version_segment {
+            let mut parsed = Vec::new();
+            for part in segment.split('.') {
+                let num = part.parse::<u64>().ok()?;
+                parsed.push(num);
+            }
+            version.extend(parsed);
+        } else {
+            family_parts.push(segment.to_ascii_lowercase());
+        }
+    }
+    if family_parts.is_empty() || version.is_empty() {
+        return None;
+    }
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    Some((family_parts.join("-"), version, suffix.to_ascii_lowercase()))
+}
+
+/// Upgrade `current` strictly upward to the newest model in the exact same
+/// family and bracket suffix present in `catalog.models`. Never downgrades, and
+/// returns `current` unchanged when no strictly newer match exists.
+pub fn follow_model_family(current: &str, catalog: &ProviderCatalog) -> String {
+    let Some((family, current_ver, suffix)) = parse_model_family(current) else {
+        return current.to_string();
+    };
+    let mut best: Option<(Vec<u64>, &str)> = None;
+    for model in &catalog.models {
+        let Some((cand_family, cand_ver, cand_suffix)) = parse_model_family(&model.id) else {
+            continue;
+        };
+        if cand_family != family || cand_suffix != suffix {
+            continue;
+        }
+        if cand_ver <= current_ver {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_ver, _)| cand_ver > *best_ver) {
+            best = Some((cand_ver, model.id.as_str()));
+        }
+    }
+    best.map_or_else(|| current.to_string(), |(_, id)| id.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +271,40 @@ mod tests {
         assert_eq!(with_effort(target.clone(), &catalogs, Some("High")).effort.as_deref(), Some("high"));
         assert_eq!(with_effort(target.clone(), &catalogs, Some("ultra")).effort, None);
         assert_eq!(with_effort(target, &catalogs, None).effort, None);
+    }
+
+    #[test]
+    fn follow_model_family_upgrades_strictly_upward_within_same_family_and_suffix() {
+        let model = |id: &str| ModelInfo { id: id.into(), name: id.into(), ..ModelInfo::default() };
+        let claude = ProviderCatalog {
+            provider: "claude".into(),
+            name: "Claude".into(),
+            models: vec![
+                model("claude-opus-5-5"),
+                model("claude-opus-5-6"),
+                model("claude-sonnet-5-5[1m]"),
+                model("claude-sonnet-5-6[1m]"),
+                model("claude-sonnet-5-7"),
+                model("claude-haiku-6-0"),
+            ],
+        };
+        assert_eq!(follow_model_family("claude-opus-5-5", &claude), "claude-opus-5-6");
+        // Preserves [1m] suffix and does not jump to 5-7 without [1m].
+        assert_eq!(follow_model_family("claude-sonnet-5-5[1m]", &claude), "claude-sonnet-5-6[1m]");
+        // Never downgrades.
+        assert_eq!(follow_model_family("claude-opus-5-7", &claude), "claude-opus-5-7");
+        // Ignores other families even with higher version numbers.
+        assert_eq!(follow_model_family("claude-opus-5-6", &claude), "claude-opus-5-6");
+        // Unversioned aliases stay unchanged.
+        assert_eq!(follow_model_family("opus", &claude), "opus");
+
+        let codex = ProviderCatalog {
+            provider: "codex".into(),
+            name: "Codex".into(),
+            models: vec![model("gpt-6-sol"), model("gpt-6.1-sol"), model("gpt-6.3-astra")],
+        };
+        assert_eq!(follow_model_family("gpt-6-sol", &codex), "gpt-6.1-sol");
+        assert_eq!(follow_model_family("gpt-6.1-sol", &codex), "gpt-6.1-sol");
+        assert_eq!(follow_model_family("gpt-6.2-sol", &codex), "gpt-6.2-sol");
     }
 }
