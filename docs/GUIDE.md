@@ -393,8 +393,9 @@ side:
   offers a one-click *Restart now* bar (and *Restart into ‹version›* in
   *Settings → Updates*); if you close the app later, the background engine
   switches over on its own.
-- **Switching automatic updates off** is per computer: *Settings → Updates →
-  Update Octet automatically* or `octet settings auto-update off`.
+- **Switching automatic updates off:** *Settings → Updates → Update Octet
+  automatically* or `octet settings auto-update off` (synced across your
+  Connect computers).
 
 You can also check or update any computer on demand: in the app via the update
 bar or *Settings → Updates*, or in a terminal with `/update` or `octet update`.
@@ -431,11 +432,15 @@ works the button is greyed and says why; threads that only wait are put
 to rest first (the question says so) and wake on your next message, in the
 same conversation. When the app opens and a newer version is known, one
 notice in the corner says so, with an *Update* button, once per version.
-Nothing is ever updated without that press. `octet account list` ends
-with the same versions ("The AI programs:"). The switch *Look for new
-versions of the AI programs* in *Settings → General* (`octet settings
-provider-updates off`) stops the looking, the buttons and the notice, on
-that computer.
+Nothing is ever updated without that press unless you switch on *Update AI
+programs automatically after 24 hours* (`auto_update_providers`), right
+under *Look for new versions of the AI programs* in *Settings → General*.
+It is off by default; when on, Octet waits 24 hours after a release is
+first seen and updates the program automatically only when no threads of
+that program are working. `octet account list` ends with the same versions
+("The AI programs:"). The switch *Look for new versions of the AI
+programs* in *Settings → General* (`octet settings provider-updates off`)
+stops the looking, the buttons and the notice.
 
 **Another computer's programs** (new in 1.5.0). *Settings → Connect →
 Computers* shows, under each computer that has 1.5.0, the version of its
@@ -506,9 +511,13 @@ names and where to delete them
   AI program it uses (its name shows when you point at it). The
   thread that changed last is on top. *Show*, the first small button beside
   the search, arranges them *By project* instead (under a heading per
-  project folder, with *No project* last), chooses whose threads are listed
+  project folder, with *No project* last, collapse/expand all buttons for
+  project headings, and dragging a thread onto a project heading to move
+  it there), chooses whose threads are listed
   once you have [another computer](#octet-connect), and has *Bring in a
-  chat…*. Helpers a thread started appear under it, a step in. Pinned
+  chat…*. Threads waiting for your permission or answer stay in a sticky
+  *Needs you* panel above the list. Helpers a thread started appear under
+  it, a step in. Pinned
   threads stay at the top; archived ones are folded away under *Archived*
   at the bottom. Above the list: search (Ctrl+Shift+F), *New thread in a
   folder…*, *New thread* (Ctrl+N), and a *to look at* count for threads
@@ -526,14 +535,19 @@ names and where to delete them
   terminals, the browser and the changes (with the number of changed files
   on its corner); pointing at one says which. Under it the
   conversation, in one column: your messages at the right, the AI's
-  answers as plain text, with a copy button under each. The work of a turn
+  answers as plain text, with a copy button under each. File paths in
+  messages — including cited inline-code paths, even outside folders
+  already added as Octet projects — are clickable links that open the
+  file. The work of a turn
   (commands, file changes, what it thought) is folded under one line,
   *Worked for 2m 14s* (or the number of steps when the time is not known);
   it stays open while the AI works, when it asks something, and when
   something in it failed. Click the line to open or close it. Selecting
   text in a message offers *Quote* (to paste it as a quote into the message
-  box) and *Ask side question* (to open a side question beside the thread on
-  its own model, reading the thread's history without changing the thread;
+  box), *Dictate reply* (to quote it and start dictating right away), and
+  *Ask side question* (to open a side question beside the thread on
+  its own model — with an optional default model and effort in Settings —
+  reading the thread's history without changing the thread;
   `/btw` opens one too). When the AI
   needs your permission, the question stays in sight, with *Allow*, *Allow
   for this thread* and *Deny*. When an account is signed out, a *Sign in
@@ -560,8 +574,8 @@ names and where to delete them
   becomes *Queue* (the message waits and is sent when the current step is
   done; Enter) or *Steer* (it is pushed into the running work right away;
   Ctrl+Enter). A Ctrl-click on that button does the other one; *Enter
-  steers* in *Settings → General* swaps the two keys, on that device only;
-  pointing at the button says which key does what. Type `/` for skills and
+  steers* in *Settings → General* swaps the two keys (synced across your
+  Connect devices); pointing at the button says which key does what. Type `/` for skills and
   commands; the paperclip at the left attaches files; the microphone
   writes down what you say ([Dictation](#dictation)). A very large paste
   goes with the message as a file instead ([Attachments](#attachments)).
@@ -584,7 +598,8 @@ names and where to delete them
   picks the account) and each account by its initials; then a search
   (*Search models...*), a line that says what the entry is (*Claude Code ·
   Subscription · Personal*, *Anthropic API · API key · paid per use*,
-  *Automatic · Octet picks the account*), the models (*Untried* marks one
+  *Automatic · Octet picks the account*), the models (star any model with
+  `★` to pin it to your favorites; *Untried* marks one
   not yet tried with the real program), and at the right the effort and
   options such as Fast mode. A thread that runs on an API key has a muted
   *API* after the effort on the button in the box, and pointing at it says
@@ -608,11 +623,13 @@ names and where to delete them
   the arrows and Enter; Escape closes it. A device that may only look is
   offered nothing that changes a thread.
 - **Keyboard shortcuts and sound:** `Ctrl+Tab` cycles through recently used
-  threads, a shortcut jumps back to your last message, and *Send and go to
-  next thread* moves straight on after sending. Every shortcut can be
-  changed or unassigned in *Settings → General → Keyboard shortcuts*. A
-  soft sound plays when a thread finishes and can be turned off in
-  *Settings → General*.
+  threads, `Ctrl+F` finds text in the open thread (as well as searching
+  Settings or finding on a browser page), and shortcuts jump between
+  previous and next turns, jump back to your last message, cycle reasoning
+  effort, and *Send and go to next thread* right after sending. Every
+  shortcut can be changed or unassigned in *Settings → General → Keyboard
+  shortcuts*. A soft sound plays when a thread finishes and can be turned
+  off in *Settings → General*.
 - **Terminal** (or Ctrl+`): your own terminal in the folder the thread
   works in, below the conversation — PowerShell on Windows — for running
   things yourself. A thread can have several, one tab each. Like threads,
@@ -692,7 +709,7 @@ Keys in the app:
 | Ctrl+' | the thread's browser |
 | Ctrl+M | dictation |
 | F6 | with the browser taken over: its address bar |
-| Ctrl+F | in Settings: its search; with the browser taken over: find on the page |
+| Ctrl+F | in a thread: find in the conversation; in Settings: its search; with the browser taken over: find on the page |
 | Ctrl+Shift+R | with the browser taken over: hard reload |
 | Ctrl+plus, Ctrl+minus, Ctrl+0 | with the browser taken over: zoom in, out, back to 100% |
 | Esc | close what is open (the palette, a dialog, Settings); throw a dictation away |
@@ -787,15 +804,21 @@ small print.
 ### Steering and stopping
 
 While the AI is working you can keep typing: the message waits in the queue
-and is sent when the current step is done. *Steer* (Ctrl+Enter in the app,
+and is sent when the current step is done. Tick **Wait for sub-agents**
+(Hard Queue) on a queued message if you want it to wait until any running
+sub-agents finish before sending. *Steer* (Ctrl+Enter in the app,
 or a Ctrl-click on the round *Queue* button; Ctrl+S or `/steer` in the
-terminal) pushes it into the running work right away. *Stop* (the round
-square button in the app, Esc in the terminal, `/stop`) ends the running
-answer.
+terminal) pushes it into the running work right away — with **Fast steer
+interrupts running tools** switched on in *Settings → General*, steering
+interrupts running tools so your message takes effect immediately. *Stop*
+(the round square button in the app, Esc in the terminal, `/stop`) ends the
+running answer.
 With a Claude Code that can (version 2.1.219 or newer), Stop also empties
 Claude Code's own queue of messages steered in that it has not taken yet,
 so nothing you sent turns up later on its own; if it still holds some, the
-thread says so in one line.
+thread says so in one line. On an idle Claude thread whose prompt cache has
+expired, a suggestion chip offers to free up memory (`/compact`) before
+your next message.
 
 After a stop, an answer that failed, or a restart of Octet, what is still in
 the queue is **held**: nothing is sent until you say so. The terminal shows
@@ -897,7 +920,8 @@ In the app: *Go back to here* on one of your messages. In the terminal:
 
 **Forking** starts a new thread from that point (or from where the thread
 stands now), with the conversation and files up to there, and leaves the
-original alone: *Fork from here*, `/fork`, `octet fork <thread>`.
+original alone: *Fork from here*, `/fork` (in the desktop app's message box
+or the terminal), or `octet fork <thread>`.
 
 Recording files needs the project to be a git repository. Outside git you
 can still go back in the conversation.
@@ -980,9 +1004,10 @@ strip under a new thread's message box (or `/isolation`, or `--isolation` on `oc
 - **The project folder.**
 - **Its own copy.**
 
-This is decided at the thread's first message and does not change
-afterwards. A copy needs the project to be a git repository with at least
-one commit.
+This is chosen at the thread's first message; an idle thread working in the
+project folder can also be promoted later with **Move to its own copy**,
+giving it its own git worktree copy even after messages exist. A copy needs
+the project to be a git repository with at least one commit.
 
 **A copy that is ready to work in.** A copy holds what git keeps, so files
 git ignores (`.env`, installed packages, build output) are not in it. Two
@@ -1056,8 +1081,9 @@ colour (open, draft, merged or closed) on the thread's card in the list,
 and with its state in words in the *Details* card. A click opens it in your
 browser; the thread's menu (a click on its title, or a right-click on its
 card) has *Open* ▸ *Pull request* and *Copy* ▸ *Pull request link*. The
-pull request panel also lists its checks (with *Re-run* for failing checks)
-and lets you bring review comments straight into the chat.
+pull request panel also lists its checks (with *Re-run* for failing
+checks, plus *View log* and *Send log to chat* for failing GitHub Actions
+checks) and lets you bring review comments straight into the chat.
 
 Octet asks GitHub's own program, the [GitHub CLI](https://cli.github.com)
 (`gh`), as you have it installed and signed in: `gh pr view` in the
@@ -1138,8 +1164,10 @@ screen (`/attach clear` empties the list); `octet run "task" --attach
   home), and Claude Code is given that one folder to read from, so opening
   a picture never needs your yes.
 - A picture larger than 7 MB is not given as a picture: it goes as an
-  ordinary file, and a line in the thread says so. Octet does not shrink
-  pictures. (Codex, which reads the file itself, takes them up to 10 MB.)
+  ordinary file, and a line in the thread says so. By default Octet does
+  not shrink pictures; switch on *Resize large pasted images* in Settings
+  to scale large pasted images down to at most 2048 px. (Codex, which reads
+  the file itself, takes them up to 10 MB.)
 - On an API-key account, when the service refuses the pictures (a model
   that cannot see pictures, or pictures it finds too large), Octet says so
   in one line, carries on without them, and the thread keeps working.
@@ -1148,9 +1176,14 @@ screen (`/attach clear` empties the list); `octet run "task" --attach
 - A thread on another of your computers gets its files sent there first;
   see [Files for a thread on another computer](#files-for-a-thread-on-another-computer).
 - Pasting very large text (32 KB or more) into the app's message box
-  attaches it as a text file, `pasted-1.txt`, instead of filling the
-  message (and the AI's memory). A quiet line says so, with *Undo*, which
-  puts the text into the box after all. This works on the phone too.
+  attaches it as a text file, `pasted-1.txt` (with its line count shown on
+  the chip), instead of filling the message (and the AI's memory). A quiet
+  line says so, with *Undo*, which puts the text into the box after all.
+  This works on the phone too.
+- Pasting an API key or other credential into the app's message box
+  replaces it inline with `$secret(...)` and offers to save it to
+  [Secrets](#secrets-the-ai-can-use-by-name) or paste it as plain text
+  instead (`Ctrl+Shift+V` pastes as plain text directly without the prompt).
 
 None of this has been tried with the real programs or real keys yet.
 
@@ -1180,10 +1213,13 @@ again switches dictation off.
 
 Dictating:
 
-- Press the microphone in the message box, or Ctrl+M, and speak. A meter
-  and a clock show that Octet is listening. Press again (or *Done*) when
-  you have finished: a moment later the words are in the message box,
-  where the cursor is.
+- Press the microphone in the message box, or Ctrl+M, and speak (or select
+  text in a message and choose *Dictate reply* to quote it and start
+  recording right away). A meter and a clock show that Octet is listening.
+  Press again, press `Enter`, or click *Done* when you have finished: a
+  moment later the words are in the message box, where the cursor is. If
+  transcription fails, a one-click *Retry* button lets you try the
+  recording again.
 - Esc, or *Throw away*, drops what was said. Nothing is written.
 - The words are never sent by themselves. Correct what was misheard, then
   press Enter as usual. What you typed while Octet was writing down is
@@ -1386,8 +1422,9 @@ What has and has not been tried is under
 - **Commands** are markdown files in `.octet/commands` (in your
   home folder or the project), a project's `.claude/commands`, or Codex's
   prompts folder. `/name what you typed` sends the file's text, with
-  `$ARGUMENTS` replaced by what you typed. `/init` is built in: it studies
-  the project and writes its `AGENTS.md`.
+  `$ARGUMENTS` replaced by what you typed. `/init` (studies the project and
+  writes its `AGENTS.md`) and `/swarm` (coordinates parallel sub-agents on
+  a task) are built in.
 - **Changing, removing and adding them in the app.** In *Settings → Skills
   and rules* (skills and commands) and *Settings → Agents*, every skill,
   command and agent of yours or of Octet's has *Edit* (the pencil) and
@@ -1496,18 +1533,23 @@ file `hooks.json` in the `.octet` folder in your home folder:
   are not Octet's), and pull requests. If Octet is ended halfway, it
   finishes at its next start. The thread leaves every window and device at
   once; one that was open shows a new thread instead.
-- **Bring in chats from Claude Code and Codex.** Octet lists the
-  conversations those programs keep on this computer and turns one into a
-  thread, which you can then continue on any model: *Bring in a chat…*
-  under *Show* above the app's thread list, `/import`, `octet import` (the
-  list) and `octet import <id>`.
-- **Usage.** *Settings → Usage* (or `/usage`, `octet usage --days 30`) shows
+- **Bring in a chat.** Octet lists conversations kept on this computer by
+  Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi, and T3 Code and
+  turns one into a thread, which you can then continue on any model:
+  *Bring in a chat…* under *Show* above the app's thread list, `/import`,
+  `octet import` (the list) and `octet import <id>`.
+- **Usage.** *Settings → Usage* (or `/usage`, `octet usage --days 30`, or
+  `octet usage --json` for scripts) shows
   what was used per day, model and account, where each account's limits
   stand now (with pace, such as when a limit will run out at the current
   rate, and a 7-day timeline of resets). Cost is shown only where the service reported one; Octet does
   not guess prices. The short runs that [write thread names and
   suggestions](#names-and-suggestions-written-by-a-small-model) are not in
   these totals.
+- **Quick CLI status and lists.** Running a bare command group —
+  `octet account`, `octet mcp`, `octet secret`, `octet connect`,
+  `octet browser`, `octet engine`, `octet github`, or `octet server` —
+  defaults to its `list` or `status` subcommand.
 - **The usage card.** The chart button at the foot of the thread list
   opens a small card over the list: per AI program its mark and name, per
   account (named when a program has several) its limits, each with a bar,
@@ -1584,7 +1626,10 @@ Rows can name any connected service, subscription or API key; for an
 API-key account "out of usage" means the service says the credit is used
 up.
 
-In the app, *Settings → Model Profiles* edits them. *Add a model* adds the
+In the app, *Settings → Model Profiles* edits them. Switch on *Return to
+primary model after limit reset* on a profile if you want threads that fell
+back to a lower row to move back up to the primary model once its limit
+resets. *Add a model* adds the
 first model that is not in the list yet (greyed once every model is);
 two rows with the same model, effort and options are both marked *Already
 in the list*, and the profile cannot be saved until one goes. The effort a
@@ -1644,7 +1689,7 @@ what was said.
 
 **The switch** `codex-shared` (on at first; `octet settings codex-shared
 off`, or *Codex accounts share their conversations* in *Settings →
-General*) stays with each computer. Off, no account joins any more and a
+General*) is shared across your Connect computers. Off, no account joins any more and a
 thread that moves to another account is told what was said, as before;
 accounts that joined already stay joined, and each still carries on in its
 own threads.
@@ -1736,7 +1781,9 @@ for it — in your message ("have the code-reviewer check this on codex") or
 in instructions you wrote. Small tasks it does itself. Octet comes with six:
 `explorer`, `planner`, `code-reviewer`, `security-reviewer` (these four
 only read), `debugger` and `test-writer`. `/agents` lists them; `/agents
-model code-reviewer gemini flash` chooses the model one runs on. Your own
+model code-reviewer gemini flash` chooses the model one runs on. You can
+also define *Model router tiers* (`tier/<name>`) so an agent or task
+routes to a named tier of models instead of one fixed model. Your own
 agents are markdown files in `.octet/agents` or `.claude/agents`; in the
 app, *Settings → Agents* changes, removes and adds them, Octet's own
 included ([above](#-commands-skills-working-rules-memory)). A sub-agent
@@ -1771,6 +1818,11 @@ or an address on the web.
   listed but not started until you allow that project once (*Allow for this
   project*, or `octet mcp trust` in its folder). The yes is for the project
   folder: later changes to its `.mcp.json` are not asked about again.
+- **Start on demand, or right away.** Stdio tool servers start lazily on
+  demand when a thread calls one of their tools, caching their tool list
+  (without any secrets) so the AI knows what is available without keeping
+  idle servers running. Switch on *Start right away* (`eager`) for a
+  server that should launch as soon as a thread starts.
 - **Switch one off** with its switch in the app, or
   `octet mcp disable <name>` (`enable` brings it back).
 - **Test one** with *Test*, or `octet mcp test <name>`: Octet starts it,
@@ -1847,8 +1899,17 @@ write a summary".
   minutes), at a time of day by this computer's clock (`--at 09:00`),
   on the days you name or every day, or **once** at a chosen date and time
   (`--once`). An automation can start a new thread each time or reuse the
-  same thread with a fresh conversation each run, and can set its own
-  reasoning effort.
+  same thread with a fresh conversation each run, set its own reasoning
+  effort, *Follow model family* (so it tracks the newest model in that
+  family), or *Pin to one computer* when you use Connect.
+- **Gate command and quiet runs:** an optional *Gate command* runs before
+  the AI starts — if it exits non-zero, the run is skipped without waking
+  the AI. With *Quiet if unchanged* (`OCTET_QUIET`), runs that report
+  nothing new stay quiet instead of raising a notification.
+- **Power and alerts:** under *Settings → General*, *Only while plugged
+  into power* (`keep_awake_on_ac_only`) limits keep-awake to AC power, and
+  quick notification presets (*All alerts*, *Only when a thread needs
+  you*, *Off*) set your alert preferences in one click.
 - **Where a run works:** by default in its own copy of the project when the
   project is a git repository, so your folder is untouched until you merge.
 - **What it may do:** *Ask every time* unless you choose otherwise — a run
@@ -1916,9 +1977,11 @@ or a token you made on GitHub and paste here.
 
 - **Settings → Accounts → GitHub** lists your accounts: each one's name,
   its login, and how it is kept (*from the GitHub program on this
-  computer*, or *a token kept by Octet*). One that can no longer be used
-  says *No longer usable*. *Remove* asks first (*Projects that use it will
-  push as before, without an account.*).
+  computer*, or *a token kept by Octet*). *GitHub owner rules* let you map
+  a repository owner or organisation to a GitHub account so projects under
+  that owner pick the right account automatically. One that can no longer
+  be used says *No longer usable*. *Remove* asks first (*Projects that use
+  it will push as before, without an account.*).
 - **Add** has two ways. *Use a login of the GitHub program* lists the
   logins `gh` already has; each is added with one click (Octet asks `gh`
   for its token each time and never changes `gh`'s logins). *Paste a
@@ -2694,22 +2757,23 @@ What you set up on one computer is on the others within seconds:
 
 | Shared: one set for all your computers | Stays with each computer | Stays with each device |
 |---|---|---|
-| Model Profiles | the **sign-ins** to subscriptions (only *which* there are is told; [below](#subscriptions-each-computer-signs-in-itself)) | which service dictation uses, and its languages |
-| the switches `failover`, `notifications`, `sub-agents`, `house-rules`, `guard`, `wait-for-reset`, `written-names`, and `longest-wait` | `keep-awake`, `start-with-computer`, `stay-on`, `claude-keeps-memory`, `codex-shared`, `provider-updates` (and the conversations the Codex accounts share) | how the app looks, which thread was open, *Enter steers* |
-| the models your agents run on | *What Connect may do here* | *Run on*, the last choice |
-| which skills and which tool servers are switched off | the speech models downloaded | |
-| the working rules | hooks (`hooks.json`): a command that makes sense on the PC may not on the server | |
-| your own skills, agents and commands (in the `.octet` folder in your home folder) | automations (each runs on its own computer) | |
-| your own words for dictation | project folders and what is in them; which projects' tool servers you allowed | |
-| **API-key accounts**, with their keys, sealed | where cloned projects go, and which set-up commands are allowed | |
-| your own **tool servers**, with their tokens, sealed | a tool server marked *Only on this computer* | |
-| | an account's *Set aside*, its usage and its limits | |
-| | which of Octet's own agents, skills and commands you removed | |
+| Model Profiles | the **sign-ins** to subscriptions (only *which* there are is told; [below](#subscriptions-each-computer-signs-in-itself)) | which service and microphone dictation uses |
+| the switches `failover`, `notifications`, `alert-prefs`, `sub-agents`, `house-rules`, `guard`, `wait-for-reset`, `written-names`, `longest-wait`, `auto-compact`, `keep-awake`, `claude-keeps-memory`, `codex-shared`, `provider-updates`, and `auto-update` | `start-with-computer`, `stay-on` | which thread was open, pane widths |
+| app preferences: *Finish sound*, *Enter steers*, *Keyboard shortcuts*, diff layout (unified or split), thread list arrangement, archived thread visibility/search, and dictation languages | *What Connect may do here* | *Run on*, the last choice |
+| the models your agents run on | the speech models downloaded | |
+| which skills and which tool servers are switched off, and which built-in skills/agents/commands you removed | hooks (`hooks.json`): a command that makes sense on the PC may not on the server | |
+| the working rules | automations (each runs on its own computer) | |
+| your own skills, agents and commands (in the `.octet` folder in your home folder) | project folders and what is in them; which projects' tool servers you allowed | |
+| your own words for dictation | where cloned projects go, and which set-up commands are allowed | |
+| **API-key accounts**, with their keys, sealed | a tool server marked *Only on this computer* | |
+| your own **tool servers**, with their tokens, sealed | an account's *Set aside*, its usage and its limits | |
 | | the threads themselves (Connect keeps a copy to read, [above](#reading-a-computer-that-is-off)) | |
 
 A switch counts as a choice of yours only once it differs from how Octet
 comes: a freshly installed computer does not push its built-in values onto
-the others.
+the others. For any shared setting you want to differ on one machine,
+*Keep different on this computer* lets that machine override the shared
+value locally without changing your other computers.
 
 **How a change travels.** The link on each computer looks every few
 seconds at what this computer has. A change goes to Connect, which tells
@@ -3387,10 +3451,9 @@ do not need to drive it from elsewhere.
   folder, nested git repositories inside the folder are left out, and
   never-committed files not named in `.gitignore` travel (sealed, only to
   your own computer).
-- **Not shared:** hooks, automations, `keep-awake`,
-  `claude-keeps-memory`, the speech models, the dictation service and its
-  languages, *Enter steers*, and the app's look (each stays
-  with its computer or device, on purpose or for now; the
+- **Not shared:** hooks, automations, `start-with-computer`, `stay-on`,
+  the downloaded speech models, the dictation service and microphone, and
+  pane layout (each stays with its computer or device on purpose; the
   [table](#one-set-of-settings-for-all-your-computers) says which).
 - **When the computer Connect runs on is off**, nothing is kept in step
   and no copy can be read: the copy lives there.
@@ -4915,9 +4978,12 @@ on.
 
 With [Octet Connect](#one-set-of-settings-for-all-your-computers),
 `failover`, `notifications`, `sub-agents`, `house-rules`, `guard`,
-`wait-for-reset` and `written-names` are one set for all your computers: changed on one, they
-change on the others. `keep-awake`, `start-with-computer`, `stay-on`,
-`claude-keeps-memory`, `codex-shared`, `provider-updates` and `auto-update` stay with each computer.
+`wait-for-reset`, `written-names`, `keep-awake`, `claude-keeps-memory`,
+`codex-shared`, `provider-updates` and `auto-update` (as well as app
+preferences like shortcuts, sound, *Enter steers*, diff layout and
+dictation languages) are one set for all your computers: changed on one,
+they change on the others. `start-with-computer` and `stay-on` stay with
+each computer.
 
 `longest-wait` is not an on/off switch: it says how far away a limit's
 reset may be for Octet to wait for it, `6h`, `24h` (at first) or `none`
@@ -4995,8 +5061,8 @@ octet search <words> --everywhere    on all your computers, those that are off i
 octet export <thread>           the conversation as Markdown (-o <file>)
 octet pin <thread>              keep a thread at the top of the list
 octet unpin <thread>
-octet usage                     what was used lately, per model and account (--days 30)
-octet import                    list your Claude Code and Codex chats
+octet usage                     what was used lately, per model and account (--days 30, --json)
+octet import                    list chats from Claude Code, Codex, Cursor, OpenCode, Antigravity, Pi, and T3 Code
 octet import <id>               bring one in as a thread
 
 octet automation list           your automations and when each runs next
@@ -5095,6 +5161,9 @@ after Ctrl+C) and `"exit"`. `--attach <file>` sends a file along, and
 `octet run`.
 
 A thread is named by its id (as `octet threads` shows it) or its title.
+Bare command groups (`octet account`, `octet mcp`, `octet secret`,
+`octet connect`, `octet browser`, `octet engine`, `octet github`,
+`octet server`) default to `list` or `status`.
 `octet <command> --help` explains each one. `--cwd <folder>` makes any
 command act on another project folder than the current one, and
 `--on <machine>` makes it work with another of your computers
@@ -5241,6 +5310,15 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **Pull request checks and review comments:** on a real GitHub PR with a failing check and review comments, verify *Re-run* and bringing review comments into the chat.
 - **macOS `.app` version-check guard:** the path guard rejecting `*.app/Contents/MacOS/` binaries is unit-tested, but has not been run on a real Mac.
 
+**New in 1.9.2** (tried in automated tests and desktop flow tests against stand-ins; live vendor programs, multi-PC Connect, Cloudflare tunnels, and physical macOS/Linux/battery hardware below have not been tried for real yet)
+
+- **Automatic model catalog refresh:** open the model picker after updating Claude Code or Codex (or after 15 minutes) to confirm newly released models appear without restarting Octet.
+- **Settings synced across Connect & per-machine overrides:** toggle app preferences (shortcuts, sound, *Enter steers*, diff layout, favorite models, etc.) on one PC and confirm they sync to another Connect machine, while any setting marked *Keep different on this computer* stays local without resetting other machines.
+- **Lazy stdio MCP startup:** with a stdio MCP server configured, confirm tool listing is instant on subsequent threads without spawning the server until a tool is actually called, and that *Start right away* (`eager`) restores eager startup when needed.
+- **Cloudflare HTTP/2 fallback & sleep/wake recovery:** on a machine running `octet connect publish` or resuming from sleep / VPN switches, verify idle Claude/Codex runners recycle cleanly and a flapping QUIC tunnel switches to HTTP/2.
+- **PR failing check logs, worktree promotion, expanded imports, and GitHub owner rules:** on a real GitHub PR with a failing Actions check, test *View log* and *Send log to chat*; promote a folder-mode thread with *Move to its own copy*; import a chat from Cursor/OpenCode/Antigravity/Pi/T3 Code; and verify automatic GitHub account selection by repo owner.
+- **Opt-in 24-hour-soak AI CLI auto-updates, AC-only keep-awake, and Linux terminal `BROWSER`:** verify battery-vs-AC keep-awake on a laptop, `BROWSER` URL opening inside a Linux thread terminal, and automatic CLI updates after 24 hours when enabled.
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5248,7 +5326,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.9.1.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.9.2.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
@@ -5717,7 +5795,8 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 **Attachments and tool servers**
 
 - A picture over 7 MB is sent as an ordinary file, not as a picture; Octet
-  does not shrink pictures. Claude Code gets every picture as a path in
+  does not shrink pictures by default (unless *Resize large pasted images*
+  is switched on in Settings). Claude Code gets every picture as a path in
   the thread's pictures folder and opens it with its Read tool; that it
   reads there without asking (the folder is given with `--add-dir`) has
   not been tried with the real program. A picture over 7 MB goes by its
