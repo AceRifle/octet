@@ -801,7 +801,7 @@ async fn fetch_script(
             format!("{}", err.without_url())
         }
     };
-    let mut response = client.get(parsed).send().await.map_err(&why)?;
+    let mut response = client.get(parsed).send().await.map_err(why)?;
     if !response.status().is_success() {
         return Err(format!("it answered {}", response.status()));
     }
@@ -814,7 +814,7 @@ async fn fetch_script(
         return Err("it answered with a web page, not a script".to_string());
     }
     let mut body = Vec::new();
-    while let Some(piece) = response.chunk().await.map_err(&why)? {
+    while let Some(piece) = response.chunk().await.map_err(why)? {
         body.extend_from_slice(&piece);
         if body.len() > MOST_SCRIPT {
             return Err(format!("it is larger than {} MB", MOST_SCRIPT / (1024 * 1024)));

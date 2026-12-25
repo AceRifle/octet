@@ -385,9 +385,9 @@ impl ChildJob {
     }
 }
 
-#[cfg(windows)]
 impl Drop for ChildJob {
     fn drop(&mut self) {
+        #[cfg(windows)]
         // SAFETY: `self.handle` is owned by this `ChildJob` and closed once.
         unsafe {
             win_job::CloseHandle(self.handle);

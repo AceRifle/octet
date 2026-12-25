@@ -365,7 +365,8 @@ impl Tab {
             let right = xs.iter().cloned().fold(f64::MIN, f64::max).min(width);
             let top = ys.iter().cloned().fold(f64::MAX, f64::min).max(0.0);
             let bottom = ys.iter().cloned().fold(f64::MIN, f64::max).min(height);
-            (right - left >= 1.0 && bottom - top >= 1.0).then(|| ((left + right) / 2.0, (top + bottom) / 2.0))
+            (right - left >= 1.0 && bottom - top >= 1.0)
+                .then_some(((left + right) / 2.0, (top + bottom) / 2.0))
         });
         let Some((x, y)) = point else {
             return Err(Error::Refused(format!(
