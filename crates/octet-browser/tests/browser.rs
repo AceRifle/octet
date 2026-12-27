@@ -1069,6 +1069,7 @@ async fn a_slow_watcher_gets_one_picture_per_acknowledgement(browser: Arc<Browse
     until_moving(&mut stream).await;
     let moving_size = octet_browser::moving(stream.full_size());
     let mut waits = Vec::new();
+    let mut moving_rounds = 0usize;
     let mut acked = Instant::now();
     for round in 0..7 {
         let frame = tokio::time::timeout(LOAD, stream.next())
@@ -1077,10 +1078,16 @@ async fn a_slow_watcher_gets_one_picture_per_acknowledgement(browser: Arc<Browse
             .unwrap();
         waits.push(acked.elapsed());
         if !frame.sharp {
+            moving_rounds += 1;
             assert_eq!(frame.size, moving_size, "round {round}");
         }
         // What came up to the picture handed out; then nothing while it is
-        // not acknowledged.
+        // not acknowledged. While a moving screencast frame is held, Chrome
+        // already has its 1 in-flight frame (`maxFramesInFlight: 1`) and must
+        // send 0 more; if a busy CPU triggered an early sharp still instead,
+        // Chrome has 0 unacknowledged screencast frames and may send at most
+        // 1 (echo or next animation tick) before `maxFramesInFlight: 1` stops
+        // it — never a backlog.
         while raw.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut made = 0;
@@ -1089,10 +1096,18 @@ async fn a_slow_watcher_gets_one_picture_per_acknowledgement(browser: Arc<Browse
                 made += 1;
             }
         }
-        assert_eq!(made, 0, "round {round}: {made} frame(s) made while the watcher had not acknowledged");
+        if frame.sharp {
+            assert!(
+                made <= 1,
+                "round {round} (early still): {made} frame(s) made while the watcher had not acknowledged"
+            );
+        } else {
+            assert_eq!(made, 0, "round {round}: {made} frame(s) made while the watcher had not acknowledged");
+        }
         stream.ack();
         acked = Instant::now();
     }
+    assert!(moving_rounds > 0, "expected at least one moving screencast frame across 7 rounds");
     println!("stream: a watcher acknowledging every 300 ms, the next picture came {waits:?} after each acknowledgement");
     eval(&tab, "go(false); 1").await;
     stream.stop().await.unwrap();
