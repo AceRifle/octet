@@ -546,6 +546,22 @@ async fn chats_from_claude_code_and_codex_are_brought_in() {
     assert_eq!(h.client.importable(Some("claude")).await.unwrap().len(), 2);
     assert!(h.client.importable(Some("unknown-source")).await.is_err());
 
+    // Wait for background catalog discovery from the stand-in so `ordinary`
+    // and `import` observe the same default target rather than racing across
+    // fallback (`claude-opus-5-6`) vs discovered (`default`).
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !h
+        .client
+        .catalog(false)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.provider == "claude" && c.models.iter().any(|m| m.id == "default"))
+    {
+        assert!(std::time::Instant::now() < deadline, "stand-in claude catalog never arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     // A Claude Code chat becomes a thread with what was typed and answered.
     let ordinary = h.thread().await;
     let defaults = h.snapshot(&ordinary).await.meta;
