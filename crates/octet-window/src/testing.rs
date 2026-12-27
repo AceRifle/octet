@@ -400,6 +400,8 @@ impl Pretend {
                                     steer: false,
                                     attachments: Vec::new(),
                                     by_octet: false,
+                                    from_thread: None,
+                                    from_title: None,
                                 },
                             };
                             let events = vec![raw(serde_json::to_string(&event).unwrap())];

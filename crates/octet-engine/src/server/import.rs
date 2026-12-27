@@ -789,6 +789,8 @@ fn import_log(from: &str, said: Vec<Said>, fallback: DateTime<Utc>) -> Vec<Event
                     steer: false,
                     attachments: Vec::new(),
                     by_octet: false,
+                    from_thread: None,
+                    from_title: None,
                 },
                 false => EventKind::AssistantMessage { text: said.text },
             };
@@ -1211,6 +1213,8 @@ mod tests {
                 steer: false,
                 attachments: Vec::new(),
                 by_octet: false,
+                from_thread: None,
+                from_title: None,
             }
         );
         assert_eq!(log[1].kind, EventKind::AssistantMessage { text: "first answer".into() });

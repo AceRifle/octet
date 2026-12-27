@@ -30,6 +30,7 @@ export function keepsItsPlace(item: Item): boolean {
     item.type === "rewound" ||
     item.type === "cleared" ||
     item.type === "compacted" ||
+    item.type === "agent_notice" ||
     item.type === "user"
   );
 }
@@ -62,6 +63,8 @@ export interface TimelineFacts {
   busy: boolean;
   /** The questions the AI is waiting on. */
   pending: readonly string[];
+  /** The thread is currently compacting rather than running a regular turn. */
+  compacting?: boolean;
 }
 
 /**
@@ -99,7 +102,7 @@ export function timeline(items: readonly Item[], times: readonly TurnTime[], fac
       for (let at = from; at < first; at++) entries.push({ kind: "item", item: items[at]!, index: at });
       const inside = items.slice(first, last + 1).map((item, offset) => ({ item, index: first + offset }));
       const newest = end === items.length;
-      const live = newest && facts.busy;
+      const live = newest && facts.busy && facts.compacting !== true;
       entries.push({
         kind: "work",
         key: items[first]!.key,

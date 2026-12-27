@@ -10,6 +10,8 @@ anyhow.workspace = true
 base64 = "0.22"
 octet-accounts.workspace = true
 chrono.workspace = true
+# Packing workspaces into `.tar.gz` archives for `server_sync`.
+flate2 = "1"
 octet-backend.workspace = true
 octet-browser.workspace = true
 octet-core.workspace = true

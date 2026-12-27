@@ -83,7 +83,7 @@ import { hereLabel, NONE_NAME, sayAbout, standsInNow } from "./words";
 import { WRITTEN_TEXTS, writtenOn } from "./written";
 import { mergeUsage, type MergedUsage, type NotCounted, type UsageFrom } from "./library";
 import { serversOf, type ServerInput } from "./mcp";
-import { localServersWith } from "./shared";
+import { localServersWith, pushOverridePatch, SHARED_SETTINGS } from "./shared";
 import { folderName } from "./format";
 import {
   alreadyThereWords,
@@ -267,7 +267,7 @@ import type {
   Waiting,
 } from "./types";
 import { askAgainNow, lots, PULL_REQUESTS, threadsOn, withThreadGit } from "./pullrequests";
-import { machineUpdateView, newestKnownVersion, SELF_UPDATE } from "./selfupdate";
+import { machineAnswering, machineUpdateView, newestKnownVersion, SELF_UPDATE } from "./selfupdate";
 import {
   inOrder,
   noticeDue,
@@ -275,10 +275,12 @@ import {
   noticeKey,
   noticeText,
   PROVIDER_UPDATES,
+  updatable,
   UPDATE_STARTED,
   withProgress,
   type UpdateRun,
 } from "./providerupdates";
+import type { FleetUpdateTarget } from "./fleetproviders";
 import { INSTALL_STARTED, missingForSignIn, PROVIDER_INSTALL } from "./providerinstall";
 import { thingTarget } from "./settingstexts";
 import {
@@ -380,6 +382,8 @@ export interface VoiceState {
   tried: string | null;
   /** Last failed transcription that can still be retried from memory. */
   failedDictation: { key: string; message: string } | null;
+  /** Most recent grammar/spelling cleanup undo info for the composer chip (in memory only). */
+  lastCleanup: { key: string; raw: string; cleaned: string } | null;
 }
 
 export interface State {
@@ -453,6 +457,8 @@ export interface State {
   reviewing: boolean;
   /** Whether the read-only side question drawer is open beside the active thread. */
   sideQuestionOpen: boolean;
+  /** Whether the live Helpers / swarm overview pane is open beside the active thread. */
+  helpersPaneOpen: boolean;
   /** Active side-question thread id per parent thread id. */
   sideThreadByParent: Record<string, string>;
   /** Unsent side-question draft text per parent thread id. */
@@ -738,6 +744,7 @@ let state: State = {
   usageChecks: [],
   reviewing: false,
   sideQuestionOpen: false,
+  helpersPaneOpen: false,
   sideThreadByParent: {},
   sideDraftByParent: {},
   reviewAt: null,
@@ -791,6 +798,7 @@ let state: State = {
     settingUp: false,
     tried: null,
     failedDictation: null,
+    lastCleanup: null,
   },
   connect: null,
   machines: {},
@@ -1712,10 +1720,19 @@ export function selectThread(thread: string | null, open = true): void {
   if (open && isNarrow()) {
     patch.reviewing = false;
     patch.browsing = false;
+    patch.sideQuestionOpen = false;
+    patch.helpersPaneOpen = false;
     if (thread !== null && state.terminalsShown[thread] === true) {
       const { [thread]: _shown, ...others } = state.terminalsShown;
       patch.terminalsShown = others;
     }
+  } else if (state.helpersPaneOpen && thread !== state.selected) {
+    const hasHelpers =
+      thread !== null &&
+      Object.values(state.threads).some(
+        (entry) => !entry.meta.archived && entry.meta.parent === thread && (entry.meta.side_of ?? null) === null,
+      );
+    if (!hasHelpers) patch.helpersPaneOpen = false;
   }
   const now = thread !== null ? state.threads[thread] : undefined;
   if (thread !== null && now?.meta.unread === true) {
@@ -1815,9 +1832,9 @@ export function backToList(): void {
 
 /** Open or close what the thread on screen changed. */
 export function setReviewing(open: boolean): void {
-  // One side pane at a time: the changes take the place of the browser / side question.
-  if (state.reviewing !== open || (open && (state.browsing || state.sideQuestionOpen))) {
-    set({ reviewing: open, ...(open ? { browsing: false, sideQuestionOpen: false } : {}) });
+  // One side pane at a time: the changes take the place of the browser / side question / helpers.
+  if (state.reviewing !== open || (open && (state.browsing || state.sideQuestionOpen || state.helpersPaneOpen))) {
+    set({ reviewing: open, ...(open ? { browsing: false, sideQuestionOpen: false, helpersPaneOpen: false } : {}) });
   }
 }
 
@@ -1831,6 +1848,7 @@ export function openChangesAt(thread: string, action: GitAction): void {
     reviewing: true,
     browsing: false,
     sideQuestionOpen: false,
+    helpersPaneOpen: false,
     reviewAt: { thread, action, n: (state.reviewAt?.n ?? 0) + 1 },
   };
   if (isNarrow() && state.terminalsShown[thread] === true) {
@@ -1855,7 +1873,7 @@ export function showBrowser(open: boolean): void {
     if (state.browsing) set({ browsing: false });
     return;
   }
-  const patch: Partial<State> = { browsing: true, reviewing: false, sideQuestionOpen: false };
+  const patch: Partial<State> = { browsing: true, reviewing: false, sideQuestionOpen: false, helpersPaneOpen: false };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
     const { [thread]: _shown, ...others } = state.terminalsShown;
@@ -1879,13 +1897,43 @@ export function showSideQuestion(open: boolean): void {
     if (state.sideQuestionOpen) set({ sideQuestionOpen: false });
     return;
   }
-  const patch: Partial<State> = { sideQuestionOpen: true, browsing: false, reviewing: false };
+  const patch: Partial<State> = { sideQuestionOpen: true, browsing: false, reviewing: false, helpersPaneOpen: false };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
     const { [thread]: _shown, ...others } = state.terminalsShown;
     patch.terminalsShown = others;
   }
   set(patch);
+}
+
+/** Open, close, or toggle the live Helpers / swarm overview pane beside the active thread. */
+export function showHelpersPane(open?: boolean): void {
+  const next = open ?? !state.helpersPaneOpen;
+  if (!next) {
+    if (state.helpersPaneOpen) set({ helpersPaneOpen: false });
+    return;
+  }
+  const patch: Partial<State> = {
+    helpersPaneOpen: true,
+    browsing: false,
+    reviewing: false,
+    sideQuestionOpen: false,
+  };
+  const thread = state.selected;
+  if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
+    const { [thread]: _shown, ...others } = state.terminalsShown;
+    patch.terminalsShown = others;
+  }
+  set(patch);
+}
+
+/** Quietly subscribe to an active helper thread's transcript for live activity snippets in the Helpers pane. */
+export function watchHelperTranscript(thread: string): void {
+  if (!(thread in state.threads)) return;
+  if (following.has(thread)) return;
+  void follow(thread).catch(() => {
+    following.delete(thread);
+  });
 }
 
 /** Update the unsent draft text in the side question composer for `parentThread`. */
@@ -4205,6 +4253,40 @@ export async function propose(thread: string, what: Proposal): Promise<{ title: 
   }
 }
 
+/**
+ * Ask the engine (or stand-in computer on a phone) to tidy dictated grammar,
+ * punctuation and technical terms with a small model (`voice_cleanup`).
+ * Always falls back to the original `text` on any error or unsupported engine.
+ */
+export async function cleanupDictation(
+  text: string,
+  thread: string | null,
+  words: readonly string[],
+): Promise<string> {
+  const targetMachine = thread !== null ? (state.home[thread] ?? null) : null;
+  const targetSupports = can(state, "voice_cleanup", targetMachine);
+  if (!targetSupports && !(targetMachine !== null && can(state, "voice_cleanup", null))) {
+    return text;
+  }
+  try {
+    const req: Request = {
+      dictation_cleanup: {
+        text,
+        ...(targetSupports && thread !== null ? { thread } : {}),
+        ...(words.length > 0 ? { words: [...words] } : {}),
+      },
+    };
+    const response = await ask(req, targetSupports ? targetMachine : null);
+    if (has(response, "text")) {
+      const cleaned = response.text.text.trim();
+      if (cleaned !== "") return cleaned;
+    }
+    return text;
+  } catch {
+    return text;
+  }
+}
+
 /** Whether a Suggest button is offered for this thread: its computer's engine writes suggestions, and the switch is on. */
 export function suggests(from: State, thread: string): boolean {
   return can(from, WRITTEN_TEXTS, from.home[thread] ?? null) && writtenOn(from.settings);
@@ -4301,6 +4383,53 @@ export function changeSettings(patch: Partial<Settings>): void {
  */
 export function setToolServerLocal(name: string, local: boolean): void {
   changeSettings({ local_mcp_servers: localServersWith(state.settings?.local_mcp_servers, name, local) });
+}
+
+/**
+ * Push a locally overridden setting's current value on this computer into the
+ * shared Connect set and remove its local override in one atomic `SetSettings`
+ * request so the engine saves both before notifying Connect (`SharedChanged`).
+ */
+export async function pushLocalOverrideToShared(name: string): Promise<boolean> {
+  if (state.settings === null) return false;
+  if (state.connect?.rights === "look") return false;
+  const before = state.settings;
+  const settings: Settings = { ...before, ...pushOverridePatch(before, name) };
+  set({ settings });
+  try {
+    const response = await ask({ set_settings: { settings } });
+    if (has(response, "settings")) set({ settings: response.settings });
+    const label = SHARED_SETTINGS.find((entry) => entry.name === name)?.label ?? name;
+    toast("info", `Pushed ${label} to all computers.`);
+    return true;
+  } catch (err) {
+    set({ settings: before });
+    toast("error", messageOf(err), { title: "Setting was not pushed" });
+    return false;
+  }
+}
+
+/**
+ * Clear every local setting override on this computer so all settings follow
+ * the shared Connect set again.
+ */
+export async function resetAllLocalOverrides(): Promise<boolean> {
+  if (state.settings === null) return false;
+  if (!atTheComputer() && state.connect?.rights === "look") return false;
+  const before = state.settings;
+  if ((before.local_setting_overrides ?? []).length === 0) return true;
+  const settings: Settings = { ...before, local_setting_overrides: [] };
+  set({ settings });
+  try {
+    const response = await ask({ set_settings: { settings } });
+    if (has(response, "settings")) set({ settings: response.settings });
+    toast("info", "All settings now follow your shared Connect settings.");
+    return true;
+  } catch (err) {
+    set({ settings: before });
+    toast("error", messageOf(err), { title: "Settings were not reset" });
+    return false;
+  }
 }
 
 /**
@@ -4440,19 +4569,62 @@ export function installsOn(from: State, machine: string | null): boolean {
   return can(from, PROVIDER_INSTALL, machine);
 }
 
-/** Ask another computer of Connect for its programs (capability `provider_install` there); what changes comes as notifications. */
-export async function loadProgramsThere(machine: string): Promise<void> {
-  if (!installsOn(state, machine)) return;
+/** Ask another computer of Connect for its programs; what changes comes as notifications. */
+export async function loadProgramsThere(machine: string, fresh = false): Promise<void> {
+  if (state.connect?.rights !== "everything") return;
+  if (!can(state, PROVIDER_INSTALL, machine) && !can(state, PROVIDER_UPDATES, machine)) return;
   try {
-    const response = await ask({ provider_versions: {} }, machine);
+    const response = await ask({ provider_versions: fresh ? { fresh: true } : {} }, machine);
     if (!has(response, "provider_versions")) return;
     const before = state.programsThere[machine] ?? NOTHING_THERE;
     let versions = before.versions;
     for (const version of response.provider_versions.found ?? []) versions = { ...versions, [version.provider]: version };
     set({ programsThere: { ...state.programsThere, [machine]: { ...before, versions } } });
   } catch {
-    // Nothing is said: asked again when Connect opens.
+    // Nothing is said: asked again when Connect or Updates opens.
   }
+}
+
+/**
+ * Refresh AI program versions on this computer (when at the computer) and on
+ * every reachable Connect computer in parallel.
+ */
+export async function checkAllFleetProviders(fresh = true): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  if (!onPhone() && can(state, PROVIDER_UPDATES)) {
+    tasks.push(loadProviderVersions(fresh));
+  }
+  if (state.connect?.rights === "everything") {
+    for (const machine of state.connect.machines) {
+      if (machine.here) continue;
+      if (!machineAnswering(machine, state.machines[machine.id])) continue;
+      if (can(state, PROVIDER_UPDATES, machine.id) || can(state, PROVIDER_INSTALL, machine.id)) {
+        tasks.push(loadProgramsThere(machine.id, fresh));
+      }
+    }
+  }
+  await Promise.all(tasks);
+}
+
+/**
+ * Start AI program updates across every eligible target in the fleet, skipping
+ * programs that became busy or in use by a working thread. Each program's live
+ * progress streams into its own `UpdateRun`.
+ */
+export async function updateAllFleetProviders(
+  targets: readonly Pick<FleetUpdateTarget, "machineId" | "provider">[],
+): Promise<void> {
+  const eligible = targets.filter((target) => {
+    if (!updatesOn(state, target.machineId)) return false;
+    const version = programOn(state, target.machineId, target.provider);
+    if (!updatable(version)) return false;
+    if ((version?.in_use ?? "").trim() !== "") return false;
+    if (version?.busy === true) return false;
+    const run = runOn(state, target.machineId, target.provider);
+    if (run !== undefined && run.end === null) return false;
+    return true;
+  });
+  await Promise.all(eligible.map((target) => updateProvider(target.provider, target.machineId)));
 }
 
 function setRun(machine: string | null, provider: string, run: UpdateRun | null): void {

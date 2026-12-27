@@ -273,12 +273,13 @@ export function changeOf(server: ServerInfo, form: ChangeForm): { change: Server
 
 // ───────────────────────── the AI's tools ─────────────────────────
 
-export type ServerToolKind = "run" | "upload" | "download" | "list";
+export type ServerToolKind = "run" | "upload" | "download" | "sync" | "list";
 
 const TOOLS: Record<string, ServerToolKind> = {
   server_run: "run",
   server_upload: "upload",
   server_download: "download",
+  server_sync: "sync",
   server_list: "list",
 };
 
@@ -305,10 +306,14 @@ export interface ServerAsk {
   firstTime: string | null;
 }
 
-const ASKS: Record<Exclude<ServerToolKind, "list">, { said: string; head: string }> = {
-  run: { said: "Run a command on", head: "Run on" },
-  upload: { said: "Send a file to", head: "Send a file to" },
-  download: { said: "Fetch a file from", head: "Fetch a file from" },
+const ASKS: Record<Exclude<ServerToolKind, "list">, readonly { said: string; head: string }[]> = {
+  run: [{ said: "Run a command on", head: "Run on" }],
+  upload: [{ said: "Send a file to", head: "Send a file to" }],
+  download: [{ said: "Fetch a file from", head: "Fetch a file from" }],
+  sync: [
+    { said: "Sync workspace & run on", head: "Sync & run on" },
+    { said: "Sync workspace to", head: "Sync workspace to" },
+  ],
 };
 
 const FIRST_TIME = "\n\nFirst time: its fingerprint is ";
@@ -317,22 +322,26 @@ const FIRST_TIME = "\n\nFirst time: its fingerprint is ";
 export function serverAsk(tool: string, summary: string, detail: unknown): ServerAsk | null {
   const kind = serverTool(tool);
   if (kind === null || kind === "list") return null;
-  const { said, head } = ASKS[kind];
   let name = "";
   let address = "";
+  let matchedHead = "";
   const text = summary.trim();
-  if (text.startsWith(`${said} `) && text.endsWith(")")) {
+  if (text.endsWith(")")) {
     const open = text.lastIndexOf(" (");
-    if (open > said.length) {
-      name = text.slice(said.length + 1, open);
-      address = text.slice(open + 2, -1);
+    for (const { said, head } of ASKS[kind]) {
+      if (text.startsWith(`${said} `) && open > said.length) {
+        name = text.slice(said.length + 1, open);
+        address = text.slice(open + 2, -1);
+        matchedHead = head;
+        break;
+      }
     }
   }
   const whole = typeof detail === "string" ? detail : detail == null ? "" : JSON.stringify(detail, null, 2);
   const at = whole.lastIndexOf(FIRST_TIME);
   const fingerprint = at < 0 ? null : whole.slice(at + FIRST_TIME.length).trim();
   return {
-    head: name === "" ? text : `${head} ${name}`,
+    head: name === "" ? text : `${matchedHead} ${name}`,
     address,
     detail: at < 0 ? whole : whole.slice(0, at),
     firstTime: fingerprint === null || fingerprint === "" ? null : `First time connecting. The server's fingerprint is ${fingerprint}`,
@@ -344,8 +353,10 @@ export interface ServerUse {
   kind: ServerToolKind;
   /** The server's name, as the AI gave it ("" for a list). */
   server: string;
-  /** The command, or `from → to`. */
+  /** The command, `from → to`, or sync destination/command. */
   summary: string;
+  /** For `sync`: whether a command runs after extracting the workspace. */
+  hasCommand?: boolean;
 }
 
 /** A server tool's call, from its input (`null`: another tool). */
@@ -357,6 +368,17 @@ export function serverUse(tool: string, input: unknown): ServerUse | null {
   const server = text("server").trim();
   if (kind === "list") return { kind, server: "", summary: "" };
   if (kind === "run") return { kind, server, summary: text("command") };
+  if (kind === "sync") {
+    const remoteDir = text("remote_dir").trim();
+    const command = text("command").trim();
+    const summary =
+      remoteDir !== "" && command !== ""
+        ? `${remoteDir} · ${command}`
+        : command !== ""
+          ? command
+          : remoteDir;
+    return command !== "" ? { kind, server, summary, hasCommand: true } : { kind, server, summary };
+  }
   return { kind, server, summary: `${text("from")} → ${text("to")}` };
 }
 
@@ -376,6 +398,11 @@ export function serverUseHead(use: ServerUse, failed: boolean, ended = true): st
       return !ended ? `Send a file to ${on}` : failed ? `Not sent to ${on}` : `Sent a file to ${on}`;
     case "download":
       return !ended ? `Fetch a file from ${on}` : failed ? `Not fetched from ${on}` : `Fetched a file from ${on}`;
+    case "sync":
+      if (use.hasCommand) {
+        return !ended ? `Sync & run on ${on}` : failed ? `Not synced & run on ${on}` : `Synced & run on ${on}`;
+      }
+      return !ended ? `Sync workspace to ${on}` : failed ? `Not synced to ${on}` : `Synced workspace to ${on}`;
   }
 }
 

@@ -78,6 +78,12 @@ enum Item {
     Cleared,
     /// The conversation was compacted into a summary (`/compact`).
     Compacted,
+    /// Non-blocking mid-turn notice from the AI (`notify_user`).
+    Notice {
+        title: String,
+        text: String,
+        urgent: bool,
+    },
 }
 
 impl Item {
@@ -89,7 +95,11 @@ impl Item {
             Item::Thinking { .. } => 2,
             Item::Tool { .. } | Item::Approval { .. } | Item::Question { .. } => 3,
             Item::Error { .. } => 4,
-            Item::Info { .. } | Item::Switch { .. } | Item::Stopped | Item::Rewound { .. } => 5,
+            Item::Info { .. }
+            | Item::Notice { .. }
+            | Item::Switch { .. }
+            | Item::Stopped
+            | Item::Rewound { .. } => 5,
             Item::Cleared | Item::Compacted => 6,
         }
     }
@@ -221,9 +231,14 @@ impl Transcript {
                 // Octet carrying on by itself: its own line, not the user's.
                 self.push(Item::Info { text: format!("Octet sent: {}", clean(text)) });
             }
-            EventKind::UserMessage { text, steer, attachments, .. } => {
+            EventKind::UserMessage { text, steer, attachments, from_thread, from_title, .. } => {
                 // The files that went with it, each on a line of its own.
                 let mut text = clean(text);
+                if let Some(sender) =
+                    from_title.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(from_thread.as_deref())
+                {
+                    text = format!("[from {}] {text}", clean(sender));
+                }
                 for attachment in attachments {
                     text.push_str(&format!("\n📎 {}", clean(&attachment.name)));
                 }
@@ -380,6 +395,10 @@ impl Transcript {
                     }
                 };
                 self.push(Item::Info { text });
+            }
+            EventKind::AgentNotice { title, text, urgent } => {
+                self.flush_streaming();
+                self.push(Item::Notice { title: clean(title), text: clean(text), urgent: *urgent });
             }
             EventKind::Rewound { to_seq, .. } => self.rewind(*to_seq),
             EventKind::RateLimit { .. }
@@ -645,6 +664,31 @@ fn render(item: &Item, gap: bool, width: usize, account_name: &dyn Fn(&str) -> S
                 lines.push(Line::from(Span::styled(format!("  {line}"), DIM)));
             }
         }
+        Item::Notice { title, text, urgent } => {
+            let style = if *urgent {
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            };
+            let head = if title.is_empty() {
+                if *urgent {
+                    "Urgent notice".to_string()
+                } else {
+                    "Notice".to_string()
+                }
+            } else if *urgent {
+                format!("Urgent · {title}")
+            } else {
+                title.clone()
+            };
+            for (index, line) in wrap(&head, body.saturating_sub(2)).into_iter().enumerate() {
+                let marker = if index == 0 { "  • " } else { "    " };
+                lines.push(Line::from(Span::styled(format!("{marker}{line}"), style)));
+            }
+            for line in wrap(text, body.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(format!("    {line}"), Style::new())));
+            }
+        }
         Item::Switch { target, account } => {
             let mut text = format!("now on {}", target.label());
             if let Some(account) = account {
@@ -759,6 +803,8 @@ mod tests {
                     steer: false,
                     attachments: Vec::new(),
                     by_octet: false,
+                    from_thread: None,
+                    from_title: None,
                 },
             )
         };
@@ -799,6 +845,8 @@ mod tests {
                     steer: false,
                     attachments: Vec::new(),
                     by_octet: false,
+                    from_thread: None,
+                    from_title: None,
                 },
             ),
             stored(1, EventKind::TurnStarted { target: target.clone(), account: Some("a".into()) }),
@@ -1021,6 +1069,8 @@ mod tests {
                     steer: false,
                     attachments: Vec::new(),
                     by_octet: false,
+                    from_thread: None,
+                    from_title: None,
                 },
             )
         };
@@ -1069,5 +1119,34 @@ mod tests {
         transcript.apply(&Event::ephemeral(EventKind::AssistantDelta { text: "half an ans".into() }));
         transcript.apply(&stored(0, EventKind::TurnCompleted { stop: StopReason::Interrupted, usage: None }));
         assert_eq!(show(&mut transcript, 10, 0), ["  half an ans", "", "  ■ stopped"]);
+    }
+
+    #[test]
+    fn renders_agent_notice_and_inter_thread_user_attribution() {
+        let mut transcript = Transcript::from_events(&[
+            stored(
+                0,
+                EventKind::UserMessage {
+                    text: "Backend ready".into(),
+                    steer: false,
+                    attachments: Vec::new(),
+                    by_octet: false,
+                    from_thread: Some("t-worker".into()),
+                    from_title: Some("Worker A".into()),
+                },
+            ),
+            stored(
+                1,
+                EventKind::AgentNotice {
+                    title: "Preview live".into(),
+                    text: "Listening on localhost:5173".into(),
+                    urgent: true,
+                },
+            ),
+        ]);
+        let lines = show(&mut transcript, 80, 0);
+        assert!(lines.iter().any(|l| l.contains("[from Worker A] Backend ready")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains("Urgent · Preview live")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains("Listening on localhost:5173")), "{lines:#?}");
     }
 }

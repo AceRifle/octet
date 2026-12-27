@@ -368,6 +368,8 @@ mod tests {
                 muted: false,
                 failed_over_from: None,
                 last_turn_completed_at: None,
+                compacting_since: None,
+                remote_helpers: Vec::new(),
             },
             queue: Vec::new(),
             usage: None,

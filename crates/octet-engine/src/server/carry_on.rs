@@ -520,6 +520,8 @@ impl Engine {
             text: CARRY_ON.into(),
             attachments: Vec::new(),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         match self.message(NOBODY, thread.to_string(), send) {
             Ok(_) => {
@@ -572,6 +574,8 @@ impl Engine {
             text: CARRY_ON.into(),
             attachments: Vec::new(),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         match self.message(NOBODY, thread.to_string(), send) {
             Ok(_) => Ok(()),

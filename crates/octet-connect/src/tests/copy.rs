@@ -47,7 +47,14 @@ fn stored(seq: u64, kind: EventKind) -> String {
 fn user(seq: u64, text: &str) -> String {
     stored(
         seq,
-        EventKind::UserMessage { text: text.into(), steer: false, attachments: Vec::new(), by_octet: false },
+        EventKind::UserMessage {
+            text: text.into(),
+            steer: false,
+            attachments: Vec::new(),
+            by_octet: false,
+            from_thread: None,
+            from_title: None,
+        },
     )
 }
 
@@ -495,6 +502,8 @@ async fn a_remote_reads_the_copy_and_is_on_the_machine_again_when_it_is_back() {
         text: "must never arrive".into(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     };
     let asked = tokio::time::Instant::now();
     assert_eq!(remote.request(send()).await.unwrap_err(), OFF);

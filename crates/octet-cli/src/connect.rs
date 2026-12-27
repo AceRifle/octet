@@ -2231,6 +2231,7 @@ fn setting_words(name: &str) -> String {
         "voice_words" => "your own words for dictation".to_string(),
         "voice_language" => "your fixed dictation language".to_string(),
         "voice_languages" => "the languages you speak".to_string(),
+        "voice_cleanup" => "whether dictated grammar and spelling are cleaned up".to_string(),
         "guard" => "the switch \"guard\"".to_string(),
         "wait_for_reset" => "the switch \"wait-for-reset\"".to_string(),
         "longest_wait" => "how long Octet waits for a limit to reset".to_string(),

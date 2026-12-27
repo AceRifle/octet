@@ -170,6 +170,20 @@ impl ThreadStatus {
     }
 }
 
+/// A sub-agent delegated onto another computer in Octet Connect, tracked on
+/// its local parent thread so windows can roll up its live status and show it
+/// in the Helpers overview.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHelper {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub title: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ThreadMeta {
     pub id: ThreadId,
@@ -271,6 +285,17 @@ pub struct ThreadMeta {
     /// Cleared on `Compacted` and `Cleared`. Used for prompt-cache expiry hints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_completed_at: Option<DateTime<Utc>>,
+    /// Set while the thread is compacting its conversation (manual `/compact`
+    /// or automatic compaction), recording when compaction began. Paired with
+    /// `status == ThreadStatus::Running` so windows show a live compacting
+    /// status with an elapsed timer instead of marking the previous turn live.
+    /// Left out otherwise, and by older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting_since: Option<DateTime<Utc>>,
+    /// Sub-agent threads delegated onto other computers in Octet Connect
+    /// (capability `remote_delegate`). Left out when empty, and by older engines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_helpers: Vec<RemoteHelper>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -413,6 +438,12 @@ pub struct QueuedMessage {
     /// sub-agents have finished (Hard Queue, capability `hard_queue`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub wait_for_helpers: bool,
+    /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_thread: Option<String>,
+    /// Title of the sending thread at the time it sent the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_title: Option<String>,
 }
 
 impl QueuedMessage {
@@ -711,6 +742,11 @@ pub struct AgentInfo {
     /// Where it comes from: `built-in`, `project` or `user`.
     #[serde(default)]
     pub source: String,
+    /// Optional file-match glob patterns restricting when this specialist
+    /// agent applies (e.g. `["apps/desktop/**", "*.tsx"]`). Empty: applies
+    /// to any files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     /// The model chosen for it in settings, which wins over the file.
     #[serde(default)]
     pub model_setting: Option<String>,
@@ -1120,5 +1156,64 @@ mod tests {
         with_ts.last_turn_completed_at = Some(ts);
         let round_trip: ThreadMeta = serde_json::from_str(&serde_json::to_string(&with_ts).unwrap()).unwrap();
         assert_eq!(round_trip.last_turn_completed_at, Some(ts));
+    }
+
+    #[test]
+    fn thread_meta_remote_helpers_is_append_only_and_backward_compatible() {
+        let legacy = r#"{
+            "id": "t-legacy",
+            "title": "Legacy thread",
+            "project_dir": ".",
+            "target": { "provider": "claude", "model": "claude-sonnet-4" },
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:05:00Z"
+        }"#;
+        let meta: ThreadMeta = serde_json::from_str(legacy).unwrap();
+        assert!(meta.remote_helpers.is_empty());
+        let serialized = serde_json::to_string(&meta).unwrap();
+        assert!(!serialized.contains("remote_helpers"));
+
+        let mut with_helpers = meta;
+        with_helpers.remote_helpers.push(RemoteHelper {
+            machine_id: "mac-1".into(),
+            machine_name: "Mac Studio".into(),
+            thread_id: "th-remote-1".into(),
+            agent: Some("test-writer".into()),
+            title: "test-writer: Run iOS tests".into(),
+        });
+        with_helpers.remote_helpers.push(RemoteHelper {
+            machine_id: "linux-1".into(),
+            machine_name: "Build Box".into(),
+            thread_id: "th-remote-2".into(),
+            agent: None,
+            title: "sub-agent: Check release build".into(),
+        });
+        let encoded = serde_json::to_string(&with_helpers).unwrap();
+        assert!(encoded.contains("remote_helpers"));
+        let decoded: ThreadMeta = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.remote_helpers, with_helpers.remote_helpers);
+        let raw: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(raw["remote_helpers"][1].get("agent").is_none());
+    }
+
+    #[test]
+    fn agent_info_paths_is_append_only_and_backward_compatible() {
+        let legacy = serde_json::json!({
+            "name": "code-reviewer",
+            "description": "Reviews changes",
+            "read_only": true,
+            "source": "built-in"
+        });
+        let info: AgentInfo = serde_json::from_value(legacy).unwrap();
+        assert!(info.paths.is_empty());
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert!(encoded.get("paths").is_none());
+
+        let mut scoped = info;
+        scoped.paths = vec!["apps/desktop/src/**".into(), "*.tsx".into()];
+        let encoded_scoped = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(encoded_scoped["paths"], serde_json::json!(["apps/desktop/src/**", "*.tsx"]));
+        let roundtrip: AgentInfo = serde_json::from_value(encoded_scoped).unwrap();
+        assert_eq!(roundtrip.paths, vec!["apps/desktop/src/**", "*.tsx"]);
     }
 }

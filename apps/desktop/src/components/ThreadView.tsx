@@ -61,6 +61,7 @@ import {
   loadBrowser,
   setReviewing,
   showBrowser,
+  showHelpersPane,
   showSideQuestion,
   showTerminals,
   showsProjects,
@@ -70,6 +71,7 @@ import {
 import { useKeyHints, useNarrow } from "../lib/narrow";
 import { atTheComputer } from "../lib/phone";
 import { ANSWER_ELSEWHERE } from "../lib/questions";
+import { helperRollup } from "../lib/threadlist";
 import { threadNotes } from "../lib/transcript";
 import type { ThreadSnapshot } from "../lib/types";
 import { dragRegion, useWindowFrame } from "../lib/windowframe";
@@ -82,6 +84,7 @@ import { Composer } from "./Composer";
 import { ContinueDialog, useDestinations } from "./ContinueDialog";
 import { QuestionPanel } from "./QuestionPanel";
 import { DetailsCard } from "./DetailsCard";
+import { HelpersPane } from "./HelpersPane";
 import { ReviewPane, useReview } from "./ReviewPane";
 import { SideQuestionPane } from "./SideQuestionPane";
 import { focusTerminalSoon, TerminalPane } from "./TerminalPane";
@@ -232,7 +235,7 @@ function HeadButton({
     >
       <Icon name={icon} size={16} />
       {counted && (
-        <span className="head-count" aria-hidden="true">
+        <span className={`head-count ${dot === true ? "head-count-alert" : ""}`} aria-hidden="true">
           {count > 99 ? "99+" : count}
         </span>
       )}
@@ -327,6 +330,11 @@ function Header({
   sideQuestionShown,
   hasSideQuestion,
   onSideQuestion,
+  helpersShown,
+  hasHelpers,
+  activeHelpers,
+  helpersNeedsYou,
+  onHelpers,
   machine,
   offered,
   onContinue,
@@ -349,6 +357,11 @@ function Header({
   sideQuestionShown: boolean;
   hasSideQuestion: boolean;
   onSideQuestion: () => void;
+  helpersShown: boolean;
+  hasHelpers: boolean;
+  activeHelpers: number;
+  helpersNeedsYou: number;
+  onHelpers: () => void;
   /** Continue the conversation on another computer; `null` when it cannot go anywhere from here. */
   onContinue: (() => void) | null;
   /** The other computer the thread is on; `undefined` for a thread of this one. */
@@ -524,6 +537,22 @@ function Header({
             countLabel={`${terminals} open`}
             title={`Toggle terminal drawer${hints ? " (Ctrl+`)" : ""}`}
             onClick={onTerminal}
+          />
+        )}
+        {hasHelpers && (
+          <HeadButton
+            id="helpers-button"
+            icon="users"
+            pressed={helpersShown}
+            count={activeHelpers}
+            countLabel={
+              helpersNeedsYou > 0
+                ? `${activeHelpers} active, ${helpersNeedsYou} waiting for you`
+                : `${activeHelpers} active`
+            }
+            dot={helpersNeedsYou > 0}
+            title="Helpers & swarm overview"
+            onClick={onHelpers}
           />
         )}
         {hasSideQuestion && (
@@ -783,6 +812,8 @@ function Thread({
       if (narrow) {
         setReviewing(false);
         showBrowser(false);
+        showSideQuestion(false);
+        showHelpersPane(false);
       }
       showTerminals(meta.id, true);
     }
@@ -829,6 +860,26 @@ function Thread({
     return () => window.removeEventListener("keydown", onKey);
   }, [archived]);
 
+  const threads = useStore((state) => state.threads);
+  const helpers = useMemo(() => helperRollup(threads, meta.id), [threads, meta.id]);
+  const hasHelpers = helpers.total > 0;
+  const activeHelpers = helpers.active;
+  const helpersNeedsYou = helpers.asks + helpers.input;
+  const helpersPaneShown = useStore((state) => state.helpersPaneOpen);
+  const toggleHelpers = () => {
+    if (helpersPaneShown) {
+      showHelpersPane(false);
+      document.getElementById("helpers-button")?.focus();
+    } else {
+      if (narrow && terminalShown) showTerminals(meta.id, false);
+      showHelpersPane(true);
+    }
+  };
+  const closeHelpers = useCallback(() => {
+    showHelpersPane(false);
+    document.getElementById("helpers-button")?.focus();
+  }, []);
+
   const sideQuestionShown = useStore((state) => state.sideQuestionOpen) && !archived;
   const hasSideQuestion = useStore((state) => canSideQuestion(state, thread)) && offered.change;
   const toggleSideQuestion = () => {
@@ -853,8 +904,9 @@ function Thread({
     showBrowser(false);
     document.getElementById("browser-button")?.focus();
   };
-  const sidePane =
-    sideQuestionShown && hasSideQuestion
+  const sidePane = helpersPaneShown
+    ? "helpers"
+    : sideQuestionShown && hasSideQuestion
       ? "side-question"
       : browsing
         ? "browser"
@@ -884,6 +936,11 @@ function Thread({
         sideQuestionShown={sideQuestionShown}
         hasSideQuestion={hasSideQuestion}
         onSideQuestion={toggleSideQuestion}
+        helpersShown={helpersPaneShown}
+        hasHelpers={hasHelpers}
+        activeHelpers={activeHelpers}
+        helpersNeedsYou={helpersNeedsYou}
+        onHelpers={toggleHelpers}
         machine={machine}
         offered={offered}
         onContinue={canContinue ? () => setContinuing(true) : null}
@@ -892,7 +949,7 @@ function Thread({
         onDetails={toggleCard}
       />
       <div
-        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""}`}
+        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""} ${sidePane === "helpers" ? "thread-body-helpers" : ""}`}
       >
         <div className={`thread-chat ${beside && cardOpen ? "thread-chat-beside" : ""}`} ref={chat}>
           {findOpen && (
@@ -1032,6 +1089,10 @@ function Thread({
               if (narrow && terminalShown) showTerminals(meta.id, false);
               setReviewing(true);
             }}
+            onOpenHelpers={() => {
+              if (narrow && terminalShown) showTerminals(meta.id, false);
+              showHelpersPane(true);
+            }}
             onClose={closeCard}
           />
         </div>
@@ -1039,6 +1100,7 @@ function Thread({
         {/* (A pane of its own per thread: what was typed in the address of one is not shown in another's.) */}
         {sidePane === "browser" && <BrowserPane key={meta.id} thread={thread} onClose={closeBrowser} />}
         {sidePane === "side-question" && <SideQuestionPane key={meta.id} thread={thread} onClose={closeSideQuestion} />}
+        {sidePane === "helpers" && <HelpersPane key={meta.id} thread={thread} offered={offered} onClose={closeHelpers} />}
       </div>
       {terminalShown && offered.change && <TerminalPane thread={meta.id} />}
       {continuing && <ContinueDialog thread={meta.id} onClose={() => setContinuing(false)} />}
@@ -1056,6 +1118,7 @@ export function ThreadView() {
       setReviewing(false);
       showBrowser(false);
       showSideQuestion(false);
+      showHelpersPane(false);
     },
     [],
   );

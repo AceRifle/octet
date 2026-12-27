@@ -36,6 +36,10 @@ export type Item = Placed &
         attachments: readonly Attachment[];
         /** Octet's own message, carrying on by itself (not the person's). Missing: the person's. */
         byOctet?: true;
+        /** Thread ID that sent this message via `thread_send`, if another thread sent it. */
+        fromThread?: string | null;
+        /** Title of the sending thread at the time it sent the message. */
+        fromTitle?: string | null;
       }
     | { type: "assistant"; text: string }
     | { type: "thinking"; text: string }
@@ -95,6 +99,8 @@ export type Item = Placed &
     | { type: "compacted"; summary: string }
     /** A delegated sub-agent never started or stayed silent for the watchdog limit. */
     | { type: "helper_silent"; child: string; title: string; silentSecs: number; started: boolean }
+    /** A non-blocking mid-turn notice sent by the AI (`notify_user`). */
+    | { type: "agent_notice"; title: string; text: string; urgent: boolean }
   );
 
 /** The divider where a new conversation starts in a thread (`CLEARED_DIVIDER` in event.rs). */
@@ -290,6 +296,12 @@ export function applyEvents(before: Transcript, events: readonly OctetEvent[]): 
           checkpoint: false,
           attachments: attachmentsOf(kind.attachments),
           ...(kind.by_octet === true ? { byOctet: true as const } : {}),
+          ...(typeof kind.from_thread === "string" && kind.from_thread !== ""
+            ? {
+                fromThread: kind.from_thread,
+                fromTitle: typeof kind.from_title === "string" && kind.from_title !== "" ? kind.from_title : null,
+              }
+            : {}),
         });
         break;
       case "assistant_delta":
@@ -459,6 +471,16 @@ export function applyEvents(before: Transcript, events: readonly OctetEvent[]): 
           title: kind.title,
           silentSecs: kind.silent_secs,
           started: kind.started,
+        });
+        break;
+      case "agent_notice":
+        changed = true;
+        flush();
+        push({
+          type: "agent_notice",
+          title: kind.title,
+          text: kind.text,
+          urgent: kind.urgent === true,
         });
         break;
       // Another model or account took over in the middle of the work (the

@@ -901,6 +901,8 @@ mod tests {
                 octet_core::model::Attachment::of(&shared_in_queue),
             ],
             by_octet: false,
+            from_thread: None,
+            from_title: None,
         });
         std::fs::write(paths.events_file("t1"), format!("{}\n", serde_json::to_string(&ev1).unwrap()))
             .unwrap();

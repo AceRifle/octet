@@ -252,6 +252,8 @@ mod tests {
             text: text.into(),
             attachments: Vec::new(),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(fingerprint(&send("hello")), fingerprint(&send("hello")));
         assert_ne!(fingerprint(&send("hello")), fingerprint(&send("hello!")));

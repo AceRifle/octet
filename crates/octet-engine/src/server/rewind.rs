@@ -336,6 +336,8 @@ impl Engine {
                     muted: false,
                     failed_over_from: None,
                     last_turn_completed_at: None,
+                    compacting_since: None,
+                    remote_helpers: Vec::new(),
                 };
                 engine.threads.insert(
                     fork.clone(),
@@ -467,6 +469,8 @@ impl Engine {
                     muted: false,
                     failed_over_from: None,
                     last_turn_completed_at: None,
+                    compacting_since: None,
+                    remote_helpers: Vec::new(),
                 };
                 engine.threads.insert(
                     side.clone(),
@@ -524,6 +528,8 @@ mod tests {
                 steer: false,
                 attachments: Vec::new(),
                 by_octet: false,
+                from_thread: None,
+                from_title: None,
             },
         )
     }
@@ -548,6 +554,8 @@ mod tests {
                     steer: true,
                     attachments: Vec::new(),
                     by_octet: false,
+                    from_thread: None,
+                    from_title: None,
                 },
             ),
             stored(11, EventKind::Unknown),

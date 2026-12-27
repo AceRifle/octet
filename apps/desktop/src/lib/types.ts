@@ -54,6 +54,15 @@ export interface Workspace {
   repo: string;
 }
 
+/** A sub-agent delegated onto another computer in Octet Connect, tracked on its local parent thread. */
+export interface RemoteHelper {
+  machine_id: string;
+  machine_name: string;
+  thread_id: string;
+  agent?: string | null;
+  title?: string;
+}
+
 export interface ThreadMeta {
   id: string;
   title: string;
@@ -108,6 +117,10 @@ export interface ThreadMeta {
   failed_over_from?: Target | null;
   /** When the most recent completed turn finished (ISO 8601). Cleared on compaction or clear. */
   last_turn_completed_at?: string | null;
+  /** Set while the thread is compacting (ISO 8601 start time). Cleared when compaction ends. */
+  compacting_since?: string | null;
+  /** Sub-agents delegated onto other computers in Octet Connect (capability `remote_delegate`). Missing: none. */
+  remote_helpers?: RemoteHelper[];
 }
 
 /**
@@ -333,6 +346,8 @@ export interface AgentInfo {
   effort: string | null;
   read_only: boolean;
   source: string;
+  /** Optional file-match glob patterns restricting when this specialist agent applies. Missing or empty: applies to any files. */
+  paths?: string[];
   model_setting: string | null;
   /** Octet comes with one of this name (capability `library_edit`). Missing: it does not. */
   builtin?: boolean;
@@ -425,7 +440,7 @@ export interface ProviderCatalog {
   models: ModelInfo[];
 }
 
-export type AlertKind = "finished" | "approval" | "failed" | "out_of_usage";
+export type AlertKind = "finished" | "approval" | "failed" | "out_of_usage" | "notice";
 
 export interface AlertPrefs {
   finished: boolean;
@@ -525,6 +540,8 @@ export interface Settings {
   favorite_models?: string[];
   /** Resize pasted/dropped images larger than 2048px on the longest edge before sending. Shared. */
   resize_images?: boolean;
+  /** Clean up dictated grammar, punctuation and technical terms with a small model (capability `voice_cleanup`). Shared. Missing: off. */
+  voice_cleanup?: boolean;
 }
 
 /** Local paths split into existing files and existing folders. */
@@ -628,8 +645,16 @@ export interface Defaults {
 }
 
 export type EventKind =
-  /** `by_octet`: Octet's own message, carrying on by itself. */
-  | { type: "user_message"; text: string; steer?: boolean; attachments?: Attachment[]; by_octet?: boolean }
+  /** `by_octet`: Octet's own message, carrying on by itself. `from_thread`/`from_title`: sent by another thread via `thread_send`. */
+  | {
+      type: "user_message";
+      text: string;
+      steer?: boolean;
+      attachments?: Attachment[];
+      by_octet?: boolean;
+      from_thread?: string | null;
+      from_title?: string | null;
+    }
   | { type: "assistant_delta"; text: string }
   | { type: "reasoning_delta"; text: string }
   | { type: "assistant_message"; text: string }
@@ -687,7 +712,9 @@ export type EventKind =
   /** The questions were answered, or closed without an answer (`dismissed`, with no answers). */
   | { type: "question_resolved"; id: string; answers: QuestionAnswer[]; dismissed: boolean }
   /** A delegated sub-agent never started or stayed silent for the watchdog limit (default 10 minutes). */
-  | { type: "helper_silent"; child: string; title: string; silent_secs: number; started: boolean };
+  | { type: "helper_silent"; child: string; title: string; silent_secs: number; started: boolean }
+  /** A non-blocking mid-turn notice sent by the AI (`notify_user` tool). */
+  | { type: "agent_notice"; title: string; text: string; urgent?: boolean };
 
 /** One of the AI's questions (the contract of the questions with choices). */
 export interface AskedQuestion {
@@ -1319,6 +1346,8 @@ export type Request =
     }
   /** Give the recording up: `dictation_write` answers `Stopped.`. Answers `ok`. */
   | { dictation_stop: { id: string } }
+  /** Clean up grammar, punctuation and technical terms in dictated text with a small model (capability `voice_cleanup`, `Repeat::Unwritten`). Answers with `text`. */
+  | { dictation_cleanup: { text: string; thread?: string; words?: string[] } }
   /** The speech models Octet knows, and which are on that machine. Answers with `speech_models`. */
   | { speech_models: Record<string, never> }
   /** OpenRouter's public list of speech models, asked by that machine. Answers with `cloud_speech_models`. */

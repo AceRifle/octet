@@ -40,6 +40,8 @@ async fn a_request_sent_again_under_its_name_is_not_done_again() {
         text: text.into(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     };
 
     // The same message twice under one name, as a phone does that is not
@@ -610,7 +612,7 @@ fn the_account_command_signs_in_the_same_way() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_request_as_deduplicates_send_across_reconnect() {
-    let mut h = Harness::start("send-dedup").await;
+    let mut h = Harness::start_with("send-dedup", &SETTINGS).await;
     h.account("claude", "mine").await;
     let thread = h.thread().await;
 
@@ -619,6 +621,8 @@ async fn client_request_as_deduplicates_send_across_reconnect() {
         text: "only send once".into(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     };
     let request_id = "send-dedup-test-id-1";
 

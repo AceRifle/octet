@@ -24,7 +24,7 @@ pub use crate::model::ThreadDraft;
 use crate::model::{
     Account, AccountId, AccountKind, AgentInfo, Attachment, CommandInfo, Isolation, LibraryAgent,
     LibraryItem, LibraryKind, McpServerInfo, PermissionMode, Profile, ProviderCatalog, ProviderId,
-    QueuedMessage, RemovedBuiltins, SkillInfo, Target, ThreadId, ThreadMeta, ThreadStatus,
+    QueuedMessage, RemoteHelper, RemovedBuiltins, SkillInfo, Target, ThreadId, ThreadMeta, ThreadStatus,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -302,7 +302,17 @@ pub struct Welcome {
 ///   (`Request::ThreadPromoteWorktree`)
 /// - `pr_check_logs`: failing GitHub Actions check logs can be fetched bounded
 ///   on demand (`Request::PrCheckLog`, `Response::PrCheckLog`)
-pub const CAPABILITIES: [&str; 62] = [
+/// - `notify_user`: a running thread's AI can send a non-blocking mid-turn
+///   progress note/alert (`Request::NotifyUser`, `RunnerCommand::AgentNotice`,
+///   `EventKind::AgentNotice`, `AlertKind::Notice`)
+/// - `remote_delegate`: a thread can delegate a sub-agent onto another computer
+///   in Octet Connect with first-time per-`(thread, machine)` approval and
+///   linked tracking on the parent thread (`ThreadMeta::remote_helpers`,
+///   `Request::DelegateRemoteApprove`, `Request::RegisterRemoteHelper`)
+/// - `voice_cleanup`: dictated text can optionally be cleaned up for grammar,
+///   punctuation and technical terms using a small model
+///   (`Settings::voice_cleanup`, `Request::DictationCleanup`)
+pub const CAPABILITIES: [&str; 65] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -365,6 +375,9 @@ pub const CAPABILITIES: [&str; 62] = [
     "hard_queue",
     "promote_worktree",
     "pr_check_logs",
+    "notify_user",
+    "remote_delegate",
+    "voice_cleanup",
 ];
 
 /// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
@@ -743,9 +756,21 @@ impl Request {
             // question, and what it carries and answers is the AI's and the
             // person's business only: never written down.
             Request::AskTool { .. } => Repeat::Unwritten,
+            // Octet's own tool `notify_user`: called by the thread's own MCP
+            // tool server on this computer; never written down in the journal.
+            Request::NotifyUser { .. } => Repeat::Unwritten,
+            // Cross-machine delegation approval and linked helper registration:
+            // called only by the thread's own MCP tool server on this computer;
+            // never written down in the journal.
+            Request::DelegateRemoteApprove { .. } | Request::RegisterRemoteHelper { .. } => {
+                Repeat::Unwritten
+            }
             // Raw TCP bytes written to a forwarded loopback dev server:
             // never logged or written down.
             Request::PortWrite { .. } => Repeat::Unwritten,
+            // Dictated text sent for optional grammar and spelling cleanup:
+            // never logged or written down to the database.
+            Request::DictationCleanup { .. } => Repeat::Unwritten,
         }
     }
 }
@@ -806,6 +831,12 @@ impl Request {
             // Octet's own tool `ask`, as its server tools: asked by the
             // thread's own tool server on this computer.
             Request::AskTool { .. } => Access::Here,
+            // Octet's own tool `notify_user`: asked only by the thread's own
+            // tool server on this computer.
+            Request::NotifyUser { .. } => Access::Here,
+            // Cross-machine delegation approval and linked helper registration:
+            // asked only by the thread's own tool server on this computer.
+            Request::DelegateRemoteApprove { .. } | Request::RegisterRemoteHelper { .. } => Access::Here,
             // Packing reads a folder of this computer into a file here that
             // only a window at this computer reads, and dropping it cleans
             // that file up.
@@ -1006,6 +1037,7 @@ impl Request {
             | Request::DictationPut { .. }
             | Request::DictationWrite { .. }
             | Request::DictationStop { .. }
+            | Request::DictationCleanup { .. }
             // Using a thread's browser: opening a page, typing and clicking
             // in it, taking over and handing back, going somewhere, closing
             // a tab, its size, answering its dialogs.
@@ -1109,6 +1141,12 @@ pub enum Request {
         /// active child sub-agents have finished (capability `hard_queue`).
         #[serde(default, skip_serializing_if = "is_false")]
         wait_for_helpers: bool,
+        /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_thread: Option<String>,
+        /// Title of the sending thread at the time it sent the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_title: Option<String>,
     },
     /// Push a message into the running work right now: either one that is
     /// already queued (`queue_id`) or a new one (`text`).
@@ -1121,6 +1159,12 @@ pub enum Request {
         /// Files that go with a new message (`text`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PathBuf>,
+        /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_thread: Option<String>,
+        /// Title of the sending thread at the time it sent the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_title: Option<String>,
     },
     /// Remove a queued message.
     Dequeue {
@@ -1809,6 +1853,17 @@ pub enum Request {
     /// is dropped), and `DictationWrite` answers `Stopped.`.
     DictationStop {
         id: String,
+    },
+    /// Clean up grammar, punctuation, capitalization and technical terms in
+    /// dictated text using a small model (`Response::Text`). Dictated text is
+    /// never written to logs or the database (`Repeat::Unwritten`). Capability
+    /// `voice_cleanup`.
+    DictationCleanup {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        words: Vec<String>,
     },
     /// The speech models Octet knows, and which of them are on this
     /// computer (`Response::SpeechModels`): what the desktop app's
@@ -2592,6 +2647,38 @@ pub enum Request {
         thread: ThreadId,
         #[serde(default)]
         input: serde_json::Value,
+    },
+    /// Octet's own tool `notify_user`, asked by Octet's tool server for a
+    /// thread while its turn runs: appends `EventKind::AgentNotice` via the
+    /// runner and delivers a desktop/phone alert without pausing or ending the
+    /// turn. Capability `notify_user`.
+    NotifyUser {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        urgent: bool,
+    },
+    /// Ask the local engine for first-time per-`(thread, machine_id)` approval
+    /// before delegating a sub-agent onto another computer in Octet Connect.
+    /// Auto-allowed in `FullAuto` or once approved in this thread; refused for
+    /// read-only threads, sub-agents, or when sub-agents are switched off.
+    /// Capability `remote_delegate`.
+    DelegateRemoteApprove {
+        thread: ThreadId,
+        machine_id: String,
+        machine_name: String,
+        summary: String,
+        detail: String,
+    },
+    /// Record a delegated remote sub-agent on its local parent thread
+    /// (`ThreadMeta::remote_helpers`), deduplicating by `(machine_id, thread_id)`.
+    /// Answers with the updated parent `Response::Thread`.
+    /// Capability `remote_delegate`.
+    RegisterRemoteHelper {
+        thread: ThreadId,
+        helper: RemoteHelper,
     },
 }
 
@@ -3794,6 +3881,11 @@ pub struct Settings {
     /// before sending. Opt-in (`false` by default). Shared across Connect.
     #[serde(default, skip_serializing_if = "is_false")]
     pub resize_images: bool,
+    /// Clean up dictated punctuation, capitalization and technical terms with a
+    /// small model after transcription finishes (capability `voice_cleanup`).
+    /// Opt-in (`false` by default). Shared across Connect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voice_cleanup: bool,
 }
 
 /// How file diffs are laid out in the app (`Settings::diff_layout`).
@@ -3822,6 +3914,7 @@ pub enum AlertKind {
     Approval,
     Failed,
     OutOfUsage,
+    Notice,
 }
 
 /// Which alerts to send and whether to pause phone alerts while active at
@@ -3854,6 +3947,7 @@ impl AlertPrefs {
             AlertKind::Approval => self.approval,
             AlertKind::Failed => self.failed,
             AlertKind::OutOfUsage => self.out_of_usage,
+            AlertKind::Notice => self.finished,
         }
     }
 }
@@ -4006,6 +4100,7 @@ impl Default for Settings {
             side_question_target: None,
             favorite_models: Vec::new(),
             resize_images: false,
+            voice_cleanup: false,
         }
     }
 }
@@ -5928,6 +6023,12 @@ pub enum RunnerCommand {
         /// sub-agents have finished (capability `hard_queue`).
         #[serde(default, skip_serializing_if = "is_false")]
         wait_for_helpers: bool,
+        /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_thread: Option<String>,
+        /// Title of the sending thread at the time it sent the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_title: Option<String>,
     },
     Steer {
         #[serde(default)]
@@ -5936,6 +6037,12 @@ pub enum RunnerCommand {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_thread: Option<String>,
+        /// Title of the sending thread at the time it sent the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_title: Option<String>,
     },
     Dequeue {
         queue_id: u64,
@@ -6046,6 +6153,15 @@ pub enum RunnerCommand {
     HelpersBusy {
         busy: bool,
     },
+    /// Append a non-blocking mid-turn notice (`EventKind::AgentNotice`) to the
+    /// thread's event log (capability `notify_user`). A runner from before
+    /// this ignores it.
+    AgentNotice {
+        title: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        urgent: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -6122,6 +6238,11 @@ pub struct RunnerState {
     /// still running after the turn ended). A runner from before this never says.
     #[serde(default, skip_serializing_if = "is_false")]
     pub background: bool,
+    /// Set while the runner is executing a compaction turn (manual `/compact`
+    /// or automatic compaction), recording when compaction started. Left out
+    /// otherwise, and by runners from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[cfg(test)]
@@ -6320,6 +6441,7 @@ mod tests {
             queue_held: false,
             questions: vec![OpenQuestion { id: "q-1".into(), questions: vec![asked] }],
             background: false,
+            compacting_since: None,
         };
         assert_eq!(written(&state)["questions"][0]["id"], "q-1");
         assert_eq!(serde_json::from_value::<RunnerState>(written(&state)).unwrap(), state);
@@ -6719,6 +6841,7 @@ mod tests {
             queue_held: false,
             questions: Vec::new(),
             background: false,
+            compacting_since: None,
         };
         assert_eq!(
             written(&state),
@@ -6813,6 +6936,8 @@ mod tests {
             by_octet: false,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&send), json!({ "send": { "text": "/debug it", "prompt": "Use the skill" } }));
         // An engine from before this says nothing about it.
@@ -6828,6 +6953,8 @@ mod tests {
             by_octet: false,
             queued_at: None,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&plain), json!({ "id": 1, "text": "hi" }));
         let expanded = QueuedMessage {
@@ -6838,6 +6965,8 @@ mod tests {
             by_octet: false,
             queued_at: None,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&expanded), json!({ "id": 2, "text": "/debug it", "prompt": "Use the skill" }));
         let old: QueuedMessage = serde_json::from_value(json!({ "id": 3, "text": "old" })).unwrap();
@@ -7018,6 +7147,8 @@ mod tests {
             by_octet: false,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(
             written(&send),
@@ -7027,6 +7158,8 @@ mod tests {
             queue_id: None,
             text: Some("and this".into()),
             attachments: vec![Attachment::of("/work/shot.png")],
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(
             written(&steer),
@@ -7043,6 +7176,8 @@ mod tests {
             by_octet: false,
             queued_at: None,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&queued), json!({ "id": 3, "text": "look", "attachments": [shot] }));
     }
@@ -7193,9 +7328,90 @@ mod tests {
                 "synced_app_settings",
                 "hard_queue",
                 "promote_worktree",
-                "pr_check_logs"
+                "pr_check_logs",
+                "notify_user",
+                "remote_delegate",
+                "voice_cleanup"
             ])
         );
+
+        let approve_remote = Request::DelegateRemoteApprove {
+            thread: "t1".into(),
+            machine_id: "mac-1".into(),
+            machine_name: "Mac Studio".into(),
+            summary: "Delegate test-writer to Mac Studio".into(),
+            detail: "Machine: Mac Studio\nAgent: test-writer".into(),
+        };
+        assert_eq!((approve_remote.access(), approve_remote.repeat()), (Access::Here, Repeat::Unwritten));
+        let approve_remote_back: Request = serde_json::from_value(written(&approve_remote)).unwrap();
+        assert!(matches!(
+            approve_remote_back,
+            Request::DelegateRemoteApprove {
+                ref thread,
+                ref machine_id,
+                ref machine_name,
+                ref summary,
+                ref detail,
+            } if thread == "t1"
+                && machine_id == "mac-1"
+                && machine_name == "Mac Studio"
+                && summary == "Delegate test-writer to Mac Studio"
+                && detail == "Machine: Mac Studio\nAgent: test-writer"
+        ));
+
+        let register_remote = Request::RegisterRemoteHelper {
+            thread: "t1".into(),
+            helper: RemoteHelper {
+                machine_id: "mac-1".into(),
+                machine_name: "Mac Studio".into(),
+                thread_id: "th-remote".into(),
+                agent: Some("test-writer".into()),
+                title: "test-writer: Run iOS tests".into(),
+            },
+        };
+        assert_eq!((register_remote.access(), register_remote.repeat()), (Access::Here, Repeat::Unwritten));
+        let register_remote_back: Request = serde_json::from_value(written(&register_remote)).unwrap();
+        assert!(matches!(
+            register_remote_back,
+            Request::RegisterRemoteHelper { ref thread, ref helper }
+                if thread == "t1"
+                && helper.machine_id == "mac-1"
+                && helper.machine_name == "Mac Studio"
+                && helper.thread_id == "th-remote"
+                && helper.agent.as_deref() == Some("test-writer")
+                && helper.title == "test-writer: Run iOS tests"
+        ));
+
+        let notify = Request::NotifyUser {
+            thread: "t1".into(),
+            title: Some("Milestone".into()),
+            text: "Tests pass.".into(),
+            urgent: false,
+        };
+        assert_eq!((notify.access(), notify.repeat()), (Access::Here, Repeat::Unwritten));
+        let notify_json = written(&notify);
+        assert_eq!(
+            notify_json,
+            json!({ "notify_user": { "thread": "t1", "title": "Milestone", "text": "Tests pass." } })
+        );
+        let notify_back: Request = serde_json::from_value(notify_json).unwrap();
+        assert!(matches!(
+            notify_back,
+            Request::NotifyUser { ref thread, ref title, ref text, urgent: false }
+                if thread == "t1" && title.as_deref() == Some("Milestone") && text == "Tests pass."
+        ));
+        let notice_cmd = RunnerCommand::AgentNotice { title: "CI".into(), text: "Red".into(), urgent: true };
+        assert_eq!(
+            written(&notice_cmd),
+            json!({ "agent_notice": { "title": "CI", "text": "Red", "urgent": true } })
+        );
+        let notice_back: RunnerCommand =
+            serde_json::from_value(json!({ "agent_notice": { "title": "CI", "text": "Green" } })).unwrap();
+        assert!(matches!(
+            notice_back,
+            RunnerCommand::AgentNotice { ref title, ref text, urgent: false }
+                if title == "CI" && text == "Green"
+        ));
 
         let pr_log = Request::PrCheckLog { thread: "t1".into(), run_id: 98765 };
         assert_eq!((pr_log.access(), pr_log.repeat()), (Access::Look, Repeat::Again));
@@ -7223,7 +7439,11 @@ mod tests {
         assert!(prefs.allows(AlertKind::Approval));
         assert!(prefs.allows(AlertKind::Failed));
         assert!(prefs.allows(AlertKind::OutOfUsage));
+        assert!(prefs.allows(AlertKind::Notice));
         assert!(prefs.quiet_at_desktop);
+        let needs_you = AlertPrefs { finished: false, ..AlertPrefs::default() };
+        assert!(!needs_you.allows(AlertKind::Notice));
+        assert!(needs_you.allows(AlertKind::Approval));
         let old_alert: Notification = serde_json::from_value(json!({
             "alert": { "title": "Done", "text": "Ready" }
         }))
@@ -7976,6 +8196,7 @@ mod tests {
             queue_held: true,
             questions: Vec::new(),
             background: false,
+            compacting_since: None,
         };
         assert_eq!(written(&state)["queue_held"], true);
         let old: RunnerState = serde_json::from_value(json!({ "status": "idle" })).unwrap();
@@ -8073,6 +8294,8 @@ mod tests {
             by_octet: true,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&send)["send"]["by_octet"], true);
         let old: RunnerCommand = serde_json::from_value(json!({ "send": { "text": "hi" } })).unwrap();
@@ -8201,6 +8424,8 @@ mod tests {
             by_octet: false,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(
             written(&send),
@@ -8215,6 +8440,8 @@ mod tests {
             by_octet: false,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(written(&plain), json!({ "send": { "text": "hi", "prompt": null } }));
     }
@@ -8907,6 +9134,21 @@ mod tests {
             assert_eq!(read(request.clone()).repeat(), Repeat::Again, "{request}");
         }
         assert!(CAPABILITIES.contains(&"dictation"));
+        assert!(CAPABILITIES.contains(&"voice_cleanup"));
+
+        let cleanup_bare = json!({ "dictation_cleanup": { "text": "hello world" } });
+        assert_eq!(written(&read(cleanup_bare.clone())), cleanup_bare);
+        let cleanup_full = json!({
+            "dictation_cleanup": {
+                "text": "check octet proto",
+                "thread": "t1",
+                "words": ["Octet"]
+            }
+        });
+        assert_eq!(written(&read(cleanup_full.clone())), cleanup_full);
+        assert_eq!(read(cleanup_bare).access(), Access::Act);
+        assert_eq!(read(cleanup_full.clone()).access(), Access::Act);
+        assert_eq!(read(cleanup_full).repeat(), Repeat::Unwritten);
 
         let listed = Response::SpeechModels(vec![SpeechModelInfo {
             id: "small".into(),
@@ -9044,6 +9286,7 @@ mod tests {
         assert!(!old_settings.show_archived);
         assert!(!old_settings.search_archived);
         assert!(old_settings.voice_languages.is_empty());
+        assert!(!old_settings.voice_cleanup);
         for synced in [
             "keep_awake",
             "removed_builtins",
@@ -9056,6 +9299,7 @@ mod tests {
             "show_archived",
             "search_archived",
             "voice_languages",
+            "voice_cleanup",
         ] {
             assert!(crate::shared::SETTINGS.contains(&synced), "{synced}");
         }
@@ -9122,6 +9366,8 @@ mod tests {
             by_octet: false,
             hold: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(
             written(&send),

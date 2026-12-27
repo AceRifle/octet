@@ -10,6 +10,7 @@
 //! model: codex gpt-6.1-sol     # any model, or profile/<alias>
 //! effort: high
 //! sandbox: read-only
+//! paths: crates/**, *.rs       # optional file-match triggers
 //! ---
 //! You review changes for security problems…
 //! ```
@@ -49,6 +50,9 @@ pub struct Agent {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub read_only: bool,
+    /// Optional file-match glob patterns restricting when this specialist
+    /// agent applies (e.g. `["apps/desktop/**", "*.tsx"]`).
+    pub paths: Vec<String>,
     pub instructions: String,
     pub source: Source,
 }
@@ -85,6 +89,7 @@ pub fn parse(fallback_name: &str, text: &str, source: Source) -> Option<Agent> {
         model: None,
         effort: None,
         read_only: false,
+        paths: Vec::new(),
         instructions: file.body,
         source,
     };
@@ -107,6 +112,13 @@ pub fn parse(fallback_name: &str, text: &str, source: Source) -> Option<Agent> {
                     agent.read_only = true;
                 }
             }
+            "paths" | "files" | "globs" => {
+                for pattern in parse_paths(&value) {
+                    if !agent.paths.contains(&pattern) {
+                        agent.paths.push(pattern);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -114,6 +126,21 @@ pub fn parse(fallback_name: &str, text: &str, source: Source) -> Option<Agent> {
         return None;
     }
     Some(agent)
+}
+
+/// Split a `paths` / `files` / `globs` frontmatter value into deduplicated,
+/// unquoted glob patterns while preserving order.
+fn parse_paths(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for piece in unwrapped.split(|c: char| c == ',' || c.is_whitespace()) {
+        let pattern = piece.trim().trim_matches(['"', '\'']).trim();
+        if !pattern.is_empty() && !out.iter().any(|existing| existing == pattern) {
+            out.push(pattern.to_string());
+        }
+    }
+    out
 }
 
 fn read_dir(dir: &Path, source: Source) -> Vec<Agent> {
@@ -134,9 +161,382 @@ fn read_dir(dir: &Path, source: Source) -> Vec<Agent> {
     found
 }
 
-pub(crate) fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     let tidy = |name: &str| name.trim().to_lowercase().replace(['_', ' '], "-");
     tidy(a) == tidy(b)
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+/// Match one path segment against a glob segment (`*` = zero or more chars,
+/// `?` = one char).
+fn segment_matches(segment: &str, pattern: &str) -> bool {
+    let seg: Vec<char> = segment.chars().collect();
+    let pat: Vec<char> = pattern.chars().collect();
+    let (mut si, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_si) = (None, 0usize);
+    while si < seg.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == seg[si]) {
+            si += 1;
+            pi += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Match a repository-relative file path against a glob pattern.
+///
+/// Supports `*` (single segment), `**` (zero or more segments), `?` (single
+/// character), normalized `/` separators (including Windows `\`), and bare
+/// filename globs without `/` (such as `*.tsx` or `Cargo.toml`) matching at
+/// any directory depth.
+pub fn path_matches_glob(path: &str, pattern: &str) -> bool {
+    let path = normalize_rel_path(path);
+    let mut pattern = normalize_rel_path(pattern);
+    if path.is_empty() || pattern.is_empty() {
+        return false;
+    }
+    if pattern.ends_with('/') {
+        pattern.push_str("**");
+    }
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if path_segs.is_empty() {
+        return false;
+    }
+    if !pattern.contains('/') {
+        if pattern == "**" {
+            return true;
+        }
+        return path_segs.last().is_some_and(|name| segment_matches(name, &pattern));
+    }
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+    let m = pat_segs.len();
+    let n = path_segs.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for pi in 1..=m {
+        if pat_segs[pi - 1] == "**" {
+            dp[pi][0] = dp[pi - 1][0];
+            for si in 1..=n {
+                dp[pi][si] = dp[pi - 1][si] || dp[pi][si - 1];
+            }
+        } else {
+            for si in 1..=n {
+                dp[pi][si] = dp[pi - 1][si - 1] && segment_matches(path_segs[si - 1], pat_segs[pi - 1]);
+            }
+        }
+    }
+    dp[m][n]
+}
+
+/// Whether a path-scoped agent applies to `changed_files`.
+///
+/// Returns `None` when the agent has no `paths` (general-purpose) or when
+/// `changed_files` is empty; `Some(true)` when any changed file matches any
+/// pattern in `agent.paths`; `Some(false)` when `changed_files` is non-empty
+/// and none match.
+pub fn agent_matches_files(agent: &AgentInfo, changed_files: &[&str]) -> Option<bool> {
+    if agent.paths.is_empty() || changed_files.is_empty() {
+        return None;
+    }
+    let matched =
+        changed_files.iter().any(|file| agent.paths.iter().any(|pattern| path_matches_glob(file, pattern)));
+    Some(matched)
+}
+
+/// Minimum fuzzy score required for `find` to select a unique winner.
+pub const MIN_MATCH_SCORE: u32 = 6;
+const EXACT_MATCH_SCORE: u32 = 1_000;
+
+/// Generic filler words ignored when matching natural-language agent queries.
+const FILLER_WORDS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "for",
+    "to",
+    "of",
+    "with",
+    "in",
+    "on",
+    "at",
+    "by",
+    "from",
+    "my",
+    "our",
+    "this",
+    "that",
+    "it",
+    "me",
+    "and",
+    "or",
+    "use",
+    "run",
+    "call",
+    "ask",
+    "have",
+    "let",
+    "start",
+    "please",
+    "agent",
+    "agents",
+    "subagent",
+    "subagents",
+    "helper",
+    "helpers",
+];
+
+/// Generic role/action stems that still contribute score and break ties, but
+/// cannot match an agent by themselves when a specific query subject missed.
+const GENERIC_ROLE_STEMS: &[&str] = &[
+    "review",
+    "check",
+    "writ",
+    "edit",
+    "fix",
+    "build",
+    "find",
+    "search",
+    "audit",
+    "inspect",
+    "analyz",
+    "analys",
+    "scan",
+    "lint",
+    "expert",
+    "specialist",
+    "assistant",
+    "runner",
+    "worker",
+    "creat",
+    "generat",
+];
+
+/// Lightweight English stem normalization for agent matching.
+fn stem(word: &str) -> String {
+    let mut w = word.to_string();
+    if w.len() > 4 && w.ends_with("ies") {
+        w.truncate(w.len() - 3);
+        w.push('y');
+    } else if w.len() > 4
+        && (w.ends_with("ches")
+            || w.ends_with("shes")
+            || w.ends_with("xes")
+            || w.ends_with("zes")
+            || w.ends_with("sses"))
+    {
+        w.truncate(w.len() - 2);
+    } else if w.len() > 3
+        && w.ends_with('s')
+        && !w.ends_with("ss")
+        && !w.ends_with("us")
+        && !w.ends_with("is")
+    {
+        w.pop();
+    }
+
+    let stripped_suffix = if w.len() > 5 && w.ends_with("ing") {
+        w.truncate(w.len() - 3);
+        true
+    } else if w.len() > 4 && (w.ends_with("er") || w.ends_with("ed")) {
+        w.truncate(w.len() - 2);
+        true
+    } else {
+        false
+    };
+
+    if stripped_suffix {
+        let bytes = w.as_bytes();
+        if bytes.len() >= 4 {
+            let last = bytes[bytes.len() - 1];
+            let prev = bytes[bytes.len() - 2];
+            if last == prev
+                && last.is_ascii_alphabetic()
+                && !matches!(last, b'a' | b'e' | b'i' | b'o' | b'u' | b's' | b'l' | b'f' | b'z')
+            {
+                w.pop();
+            }
+        }
+    }
+
+    if w.len() > 3 && w.ends_with('e') && !w.ends_with("ee") {
+        w.pop();
+    }
+    w
+}
+
+fn tokenize_text(text: &str, skip_fillers: bool) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| {
+            let lower = part.to_lowercase();
+            if skip_fillers && FILLER_WORDS.contains(&lower.as_str()) {
+                return None;
+            }
+            let stemmed = stem(&lower);
+            (!stemmed.is_empty()).then_some(stemmed)
+        })
+        .collect()
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let lower = query
+        .to_lowercase()
+        .replace("sub-agents", "subagents")
+        .replace("sub_agents", "subagents")
+        .replace("sub-agent", "subagent")
+        .replace("sub_agent", "subagent");
+    let mut out = Vec::new();
+    for raw in lower.split(|c: char| !c.is_alphanumeric()) {
+        if raw.is_empty() || FILLER_WORDS.contains(&raw) {
+            continue;
+        }
+        let stemmed = stem(raw);
+        if !stemmed.is_empty() && !out.contains(&stemmed) {
+            out.push(stemmed);
+        }
+    }
+    out
+}
+
+enum TokenHit {
+    None,
+    Partial,
+    Exact,
+}
+
+fn match_token(query_tok: &str, field_tokens: &[String], min_reverse_prefix: usize) -> TokenHit {
+    if field_tokens.iter().any(|tok| tok == query_tok) {
+        return TokenHit::Exact;
+    }
+    if query_tok.len() >= 3
+        && field_tokens.iter().any(|tok| {
+            tok.len() >= 3
+                && (tok.starts_with(query_tok)
+                    || tok.contains(query_tok)
+                    || (tok.len() >= min_reverse_prefix && query_tok.starts_with(tok.as_str())))
+        })
+    {
+        return TokenHit::Partial;
+    }
+    TokenHit::None
+}
+
+fn score_fields(name: &str, description: &str, paths: &[String], query: &str) -> u32 {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if same(name, trimmed) {
+        return EXACT_MATCH_SCORE;
+    }
+    let query_tokens = tokenize_query(trimmed);
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let name_tokens = tokenize_text(name, false);
+    let desc_tokens = tokenize_text(description, true);
+    let path_tokens: Vec<String> = paths.iter().flat_map(|p| tokenize_text(p, false)).collect();
+
+    let mut score = 0u32;
+    let mut matched_count = 0usize;
+    let mut matched_specific = false;
+    let mut unmatched_specific = false;
+
+    for q in &query_tokens {
+        let name_hit = match_token(q, &name_tokens, 3);
+        let desc_hit = match_token(q, &desc_tokens, 4);
+        let path_hit = match_token(q, &path_tokens, 4);
+
+        let mut tok_score = 0u32;
+        tok_score += match name_hit {
+            TokenHit::Exact => 10,
+            TokenHit::Partial => 5,
+            TokenHit::None => 0,
+        };
+        tok_score += match desc_hit {
+            TokenHit::Exact => 4,
+            TokenHit::Partial => 2,
+            TokenHit::None => 0,
+        };
+        if !matches!(path_hit, TokenHit::None) {
+            tok_score += 2;
+        }
+
+        let is_specific = !GENERIC_ROLE_STEMS.contains(&q.as_str());
+        if tok_score > 0 {
+            matched_count += 1;
+            if is_specific {
+                matched_specific = true;
+            }
+            score += tok_score;
+        } else if is_specific {
+            unmatched_specific = true;
+        }
+    }
+
+    if matched_count == 0 {
+        return 0;
+    }
+    if unmatched_specific && !matched_specific {
+        return 0;
+    }
+    if matched_count == query_tokens.len() {
+        score += 8;
+    }
+    score
+}
+
+/// Score how well `agent` matches a name or natural-language `query`.
+pub fn score_agent(agent: &Agent, query: &str) -> u32 {
+    score_fields(&agent.name, &agent.description, &agent.paths, query)
+}
+
+/// Score how well an [`AgentInfo`] matches a name or natural-language `query`.
+pub fn score_agent_info(agent: &AgentInfo, query: &str) -> u32 {
+    score_fields(&agent.name, &agent.description, &agent.paths, query)
+}
+
+/// Return all agents with a positive score for `query`, highest score first.
+pub fn find_matches<'a>(agents: &'a [Agent], query: &str) -> Vec<(&'a Agent, u32)> {
+    let mut scored: Vec<(&'a Agent, u32)> = agents
+        .iter()
+        .filter_map(|agent| {
+            let score = score_agent(agent, query);
+            (score > 0).then_some((agent, score))
+        })
+        .collect();
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
+    scored
 }
 
 /// Every agent a thread in `project_dir` can use: the built-ins, then the
@@ -161,8 +561,79 @@ pub fn load(project_dir: Option<&Path>, user_dir: &Path, removed: &BTreeSet<Stri
     agents
 }
 
-pub fn find<'a>(agents: &'a [Agent], name: &str) -> Option<&'a Agent> {
-    agents.iter().find(|agent| same(&agent.name, name))
+/// Resolve `query` to a single agent: exact normalized name wins immediately;
+/// otherwise a unique clear winner across name, description, and paths is
+/// returned (`score >= MIN_MATCH_SCORE` and strictly above any runner-up).
+pub fn find<'a>(agents: &'a [Agent], query: &str) -> Option<&'a Agent> {
+    if let Some(exact) = agents.iter().find(|agent| same(&agent.name, query)) {
+        return Some(exact);
+    }
+    let matches = find_matches(agents, query);
+    let (best, best_score) = *matches.first()?;
+    if best_score < MIN_MATCH_SCORE {
+        return None;
+    }
+    if matches.get(1).is_some_and(|(_, runner_up)| *runner_up >= best_score) {
+        return None;
+    }
+    Some(best)
+}
+
+/// Same resolution rules as [`find`], operating on [`AgentInfo`] lists (for
+/// example, agents reported by a remote Connect engine).
+pub fn find_info<'a>(agents: &'a [AgentInfo], query: &str) -> Option<&'a AgentInfo> {
+    if let Some(exact) = agents.iter().find(|agent| same(&agent.name, query)) {
+        return Some(exact);
+    }
+    let mut matches: Vec<(&'a AgentInfo, u32)> = agents
+        .iter()
+        .filter_map(|agent| {
+            let score = score_agent_info(agent, query);
+            (score > 0).then_some((agent, score))
+        })
+        .collect();
+    matches.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let (best, best_score) = *matches.first()?;
+    if best_score < MIN_MATCH_SCORE {
+        return None;
+    }
+    if matches.get(1).is_some_and(|(_, runner_up)| *runner_up >= best_score) {
+        return None;
+    }
+    Some(best)
+}
+
+fn format_agent_summary(name: &str, description: &str, paths: &[String]) -> String {
+    let mut line = format!("- {name}");
+    if !paths.is_empty() {
+        line.push_str(&format!(" (paths: {})", paths.join(", ")));
+    }
+    if !description.is_empty() {
+        line.push_str(&format!(": {description}"));
+    }
+    line
+}
+
+/// Human- and AI-readable list of available agents with their descriptions and
+/// optional file-match `paths` (for error messages when a query does not match
+/// a unique agent).
+pub fn describe_available(agents: &[Agent]) -> String {
+    if agents.is_empty() {
+        return "No agents are available.".to_string();
+    }
+    let lines: Vec<String> =
+        agents.iter().map(|a| format_agent_summary(&a.name, &a.description, &a.paths)).collect();
+    format!("Available agents:\n{}", lines.join("\n"))
+}
+
+/// Same as [`describe_available`] for [`AgentInfo`] lists.
+pub fn describe_available_info(agents: &[AgentInfo]) -> String {
+    if agents.is_empty() {
+        return "No agents are available.".to_string();
+    }
+    let lines: Vec<String> =
+        agents.iter().map(|a| format_agent_summary(&a.name, &a.description, &a.paths)).collect();
+    format!("Available agents:\n{}", lines.join("\n"))
 }
 
 impl Agent {
@@ -174,6 +645,7 @@ impl Agent {
             effort: self.effort.clone(),
             read_only: self.read_only,
             source: self.source.label().to_string(),
+            paths: self.paths.clone(),
             model_setting: model_setting.cloned(),
             builtin: is_builtin(&self.name),
             changed: self.source == Source::User && is_builtin(&self.name),
@@ -318,5 +790,151 @@ mod tests {
         // is not told that the person asked for it.
         assert!(text.contains("Another AI handed you this job."));
         assert!(!text.contains("instruction") && !brief(None, "x").contains("instruction"));
+    }
+
+    #[test]
+    fn parses_paths_files_and_globs_in_all_frontmatter_formats() {
+        let comma = "---\nname: ui-consistency\ndescription: Reviews website UI\npaths: apps/desktop/src/**, *.tsx, *.css\nsandbox: read-only\n---\nCheck UI.";
+        let a = parse("ui", comma, Source::Project).unwrap();
+        assert_eq!(a.paths, ["apps/desktop/src/**", "*.tsx", "*.css"]);
+        assert_eq!(a.info(None).paths, ["apps/desktop/src/**", "*.tsx", "*.css"]);
+
+        let bracket = "---\nname: rust-check\nfiles: [\"crates/*/src/*.rs\", 'Cargo.toml', \"crates/*/src/*.rs\"]\n---\nCheck Rust.";
+        let b = parse("rust", bracket, Source::Project).unwrap();
+        assert_eq!(b.paths, ["crates/*/src/*.rs", "Cargo.toml"]);
+
+        let multiline = "---\nname: web\nglobs:\n  - \"apps/desktop/src/**\"\n  - '*.tsx'\n  - *.css\n  - *.tsx\n---\nCheck web.";
+        let c = parse("web", multiline, Source::User).unwrap();
+        assert_eq!(c.paths, ["apps/desktop/src/**", "*.tsx", "*.css"]);
+
+        let quoted_comma = "---\nname: quoted\npaths: \"*.tsx\", \"*.css\"\n---\nCheck quoted.";
+        let d = parse("quoted", quoted_comma, Source::User).unwrap();
+        assert_eq!(d.paths, ["*.tsx", "*.css"]);
+    }
+
+    #[test]
+    fn glob_matching_handles_stars_double_stars_question_marks_windows_and_bare_globs() {
+        assert!(path_matches_glob("apps/desktop/src/App.tsx", "apps/desktop/src/**"));
+        assert!(path_matches_glob("apps/desktop/src/components/Button.tsx", "apps/desktop/src/**"));
+        assert!(!path_matches_glob("apps/desktop/other/App.tsx", "apps/desktop/src/**"));
+
+        // Bare filename globs match at any depth.
+        assert!(path_matches_glob("App.tsx", "*.tsx"));
+        assert!(path_matches_glob("apps/desktop/src/App.tsx", "*.tsx"));
+        assert!(!path_matches_glob("apps/desktop/src/App.ts", "*.tsx"));
+        assert!(path_matches_glob("crates/octet-core/Cargo.toml", "Cargo.toml"));
+
+        // Single-segment `*` does not cross directory separators.
+        assert!(path_matches_glob("crates/octet-core/src/model.rs", "crates/*/src/*.rs"));
+        assert!(!path_matches_glob("crates/a/b/src/model.rs", "crates/*/src/*.rs"));
+        assert!(!path_matches_glob("crates/octet-core/src/nested/model.rs", "crates/*/src/*.rs"));
+
+        // `**` matches zero or more segments in the middle or at the start.
+        assert!(path_matches_glob("apps/App.tsx", "apps/**/App.tsx"));
+        assert!(path_matches_glob("apps/desktop/src/App.tsx", "apps/**/App.tsx"));
+        assert!(path_matches_glob("tests/foo.rs", "**/tests/*.rs"));
+        assert!(path_matches_glob("crates/a/tests/foo.rs", "**/tests/*.rs"));
+
+        // `?` matches a single character.
+        assert!(path_matches_glob("src/file1.rs", "src/file?.rs"));
+        assert!(!path_matches_glob("src/file10.rs", "src/file?.rs"));
+
+        // Windows backslashes and leading `./` normalize cleanly.
+        assert!(path_matches_glob(r"apps\desktop\src\App.tsx", "apps/desktop/src/**"));
+        assert!(path_matches_glob(r".\apps\desktop\src\App.tsx", r"apps\desktop\src\**"));
+        assert!(path_matches_glob("apps/desktop/src/App.tsx", "apps/desktop/"));
+
+        // Empty path or pattern never matches.
+        assert!(!path_matches_glob("", "*.tsx"));
+        assert!(!path_matches_glob("App.tsx", ""));
+    }
+
+    #[test]
+    fn agent_matches_files_distinguishes_general_empty_match_and_mismatch() {
+        let general = AgentInfo { name: "code-reviewer".into(), ..AgentInfo::default() };
+        assert_eq!(agent_matches_files(&general, &["apps/desktop/src/App.tsx"]), None);
+
+        let ui = AgentInfo {
+            name: "ui-consistency".into(),
+            paths: vec!["apps/desktop/src/**".into(), "*.tsx".into()],
+            ..AgentInfo::default()
+        };
+        assert_eq!(agent_matches_files(&ui, &[]), None);
+        assert_eq!(agent_matches_files(&ui, &["crates/octet-core/src/model.rs"]), Some(false));
+        assert_eq!(
+            agent_matches_files(&ui, &["crates/octet-core/src/model.rs", "web/Button.tsx"]),
+            Some(true)
+        );
+        assert_eq!(agent_matches_files(&ui, &[r"apps\desktop\src\styles.css"]), Some(true));
+    }
+
+    #[test]
+    fn smart_find_matches_natural_language_names_descriptions_and_paths() {
+        let mut agents = builtin();
+        agents.push(
+            parse(
+                "ui-consistency",
+                "---\nname: ui-consistency\ndescription: Reviews website UI components, layout, and styling\npaths: apps/desktop/src/**, *.tsx, *.css\nsandbox: read-only\n---\nCheck UI.",
+                Source::Project,
+            )
+            .unwrap(),
+        );
+
+        // Natural-language role phrases match description + stem normalization.
+        assert_eq!(find(&agents, "website reviewer").unwrap().name, "ui-consistency");
+        assert_eq!(find(&agents, "use website reviewer to review").unwrap().name, "ui-consistency");
+        assert_eq!(find(&agents, "please run the website reviewer agent").unwrap().name, "ui-consistency");
+
+        // Name & stem matching on built-ins.
+        assert_eq!(find(&agents, "security").unwrap().name, "security-reviewer");
+        assert_eq!(find(&agents, "security checker").unwrap().name, "security-reviewer");
+        assert_eq!(find(&agents, "bug fixer").unwrap().name, "debugger");
+
+        // Paths tokens help resolve file-scoped specialists.
+        assert_eq!(find(&agents, "tsx").unwrap().name, "ui-consistency");
+        assert_eq!(find(&agents, "desktop styling").unwrap().name, "ui-consistency");
+
+        // `find_info` produces the exact same resolution on `AgentInfo` lists.
+        let infos: Vec<AgentInfo> = agents.iter().map(|a| a.info(None)).collect();
+        assert_eq!(find_info(&infos, "website reviewer").unwrap().name, "ui-consistency");
+        assert_eq!(find_info(&infos, "security checker").unwrap().name, "security-reviewer");
+
+        // Exact normalized name ALWAYS wins over description overlap.
+        let exact_vs_desc = vec![
+            parse("review", "---\nname: review\ndescription: General notes\n---\nNote.", Source::Project)
+                .unwrap(),
+            parse(
+                "code-reviewer",
+                "---\nname: code-reviewer\ndescription: Reviews code changes thoroughly\n---\nReview.",
+                Source::BuiltIn,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(find(&exact_vs_desc, "review").unwrap().name, "review");
+        assert_eq!(find(&exact_vs_desc, "code reviewer").unwrap().name, "code-reviewer");
+
+        // Ambiguous ties return None instead of silently guessing!
+        assert!(find(&agents, "reviewer").is_none());
+        let tied = vec![
+            parse("web-a", "---\nname: web-a\ndescription: Reviews website layout\n---\nA.", Source::Project)
+                .unwrap(),
+            parse("web-b", "---\nname: web-b\ndescription: Reviews website layout\n---\nB.", Source::Project)
+                .unwrap(),
+        ];
+        assert!(find(&tied, "website reviewer").is_none());
+        assert_eq!(find_matches(&tied, "website reviewer").len(), 2);
+
+        // Generic role word alone does not hijack an unrelated domain query.
+        assert!(find(&agents, "database reviewer").is_none());
+        assert!(find(&agents, "").is_none());
+        assert!(find(&agents, "use the agent please").is_none());
+
+        // `describe_available` includes descriptions and paths when present.
+        let summary = describe_available(&agents);
+        assert!(
+            summary.contains("ui-consistency (paths: apps/desktop/src/**, *.tsx, *.css): Reviews website UI"),
+            "{summary}"
+        );
+        assert!(summary.contains("security-reviewer: Reviews changes for vulnerabilities"), "{summary}");
     }
 }

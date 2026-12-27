@@ -3982,6 +3982,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "octet-accounts",
  "octet-backend",
  "octet-browser",
@@ -4042,6 +4043,7 @@ name = "octet-runner"
 version = "1.9.2"
 dependencies = [
  "anyhow",
+ "chrono",
  "octet-accounts",
  "octet-backend",
  "octet-core",

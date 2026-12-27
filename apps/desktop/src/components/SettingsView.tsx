@@ -1,6 +1,6 @@
 // Settings: the switches, the accounts, usage, Model Profiles, skills and rules, tool servers, agents, Connect and updates.
 
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import {
   apiGroups,
@@ -24,9 +24,20 @@ import { CODEX_SHARED_TITLE, codexSharedOn, sharingText } from "../lib/codexshar
 import {
   AUTO_UPDATE_PROVIDERS_TITLE,
   autoUpdateProvidersOn,
+  PROVIDER_UPDATES,
   PROVIDER_UPDATES_TITLE,
   providerUpdatesOn,
+  RESTED_FIRST,
 } from "../lib/providerupdates";
+import {
+  FLEET_PROVIDERS_ABOUT,
+  FLEET_PROVIDERS_TITLE,
+  fleetBusyNote,
+  fleetConfirmTitle,
+  fleetProvidersSummary,
+  type FleetProviderItem,
+  type FleetUpdateTarget,
+} from "../lib/fleetproviders";
 import {
   AUTO_UPDATE_TITLE,
   autoUpdateOn,
@@ -58,6 +69,7 @@ import {
   can,
   changeSettings,
   changeStayConnected,
+  checkAllFleetProviders,
   checkAllOtherOctetUpdates,
   checkForUpdate,
   chooseEnterSteers,
@@ -81,9 +93,11 @@ import {
   saveProfile,
   hereName,
   noneOn,
+  runOn,
   signIn,
   standInOf,
   uninstallOctet,
+  updateAllFleetProviders,
   updateAllOtherMachines,
   updateMachineOctet,
   useSay,
@@ -101,7 +115,18 @@ import {
   withGlobalAutoCompact,
   withProviderAutoCompact,
 } from "../lib/autocompact";
-import { CHANGED_TAG, choiceWords, listChoiceAfter, modelInForce, PROJECT_CARRIES, rowOffers, sourceTag } from "../lib/libraryedit";
+import {
+  agentPaths,
+  CHANGED_TAG,
+  choiceWords,
+  FILE_PATTERNS_LABEL,
+  formatAgentPaths,
+  listChoiceAfter,
+  modelInForce,
+  PROJECT_CARRIES,
+  rowOffers,
+  sourceTag,
+} from "../lib/libraryedit";
 import { BringBack, LibraryButtons, LibraryEditor, ModelOptions, NewButton, useLibraryEdits } from "./LibraryEditor";
 import { sayHere } from "../lib/words";
 import { useNarrow } from "../lib/narrow";
@@ -1800,6 +1825,7 @@ function Agents() {
                 project={project}
                 taken={names}
                 chosenInList={settings.agent_models[agent.name] ?? null}
+                paths={agent.paths}
                 onDone={() => setEditing(null)}
               />
             );
@@ -1809,6 +1835,7 @@ function Agents() {
             ? (modelInForce(settings.agent_models[agent.name], agent.model) ?? "")
             : (settings.agent_models[agent.name] ?? "");
           const from = edits ? sourceTag(agent.source, agent.builtin === true) : agent.source !== "built-in" ? agent.source : null;
+          const paths = agentPaths(agent.paths);
           return (
             <MarkedBox
               className="setting"
@@ -1824,6 +1851,16 @@ function Agents() {
                   {agent.changed === true && <span className="tag tag-quiet">{CHANGED_TAG}</span>}
                 </p>
                 <p className="setting-about">{agent.description}</p>
+                {paths.length > 0 && (
+                  <p className="agent-paths" aria-label={`${FILE_PATTERNS_LABEL}: ${formatAgentPaths(paths)}`}>
+                    <span className="agent-paths-label">{FILE_PATTERNS_LABEL}:</span>
+                    {paths.map((pattern) => (
+                      <code key={pattern} className="agent-path-chip">
+                        {pattern}
+                      </code>
+                    ))}
+                  </p>
+                )}
               </div>
               <div className="setting-control">
                 <select
@@ -2098,8 +2135,278 @@ function Updates() {
         </>
       )}
 
+      <FleetProviders />
+
       <RemoveOctet />
     </section>
+  );
+}
+
+// ───────────────────────── fleet AI program updates ─────────────────────────
+
+function FleetProviderRow({
+  machineId,
+  machineName,
+  item,
+  onAskUpdate,
+}: {
+  machineId: string | null;
+  machineName: string;
+  item: FleetProviderItem;
+  onAskUpdate: (target: FleetUpdateTarget) => void;
+}) {
+  const run = useStore((state) => runOn(state, machineId, item.provider));
+  const showPanel = run !== undefined && run.kind !== "install";
+  const showUpdatableVersion = item.updatable && item.newest !== null;
+
+  return (
+    <li className="fleet-provider-item">
+      <div className="fleet-provider-head">
+        <span className="fleet-provider-name">{item.label}</span>
+        {showUpdatableVersion ? (
+          <code className="provider-version fleet-version-chip fleet-version-behind">
+            {item.installed} → {item.newest}
+          </code>
+        ) : (
+          <code className="provider-version fleet-version-chip">{item.installed}</code>
+        )}
+        <span className="fleet-provider-status">
+          {item.running ? (
+            <span className="fleet-status-running" role="status">
+              <Spinner size={12} /> Updating…
+            </span>
+          ) : item.updatable && item.inUse !== null ? (
+            <span className="fleet-status-busy" title={item.inUse}>
+              In use
+            </span>
+          ) : item.updatable && item.canAct && item.command !== null && item.newest !== null ? (
+            <Button
+              size="small"
+              className="button-xs"
+              icon="download"
+              aria-label={`Update ${item.label} on ${machineName}`}
+              onClick={() =>
+                onAskUpdate({
+                  machineId,
+                  machineName,
+                  provider: item.provider,
+                  label: item.label,
+                  installed: item.installed,
+                  newest: item.newest!,
+                  command: item.command!,
+                  idleThreads: item.idleThreads,
+                })
+              }
+            >
+              Update
+            </Button>
+          ) : item.updatable && !item.canAct ? (
+            <span className="fleet-status-muted">Update available</span>
+          ) : !showPanel && item.runEnd !== null ? (
+            <span className={item.runEnd.ok ? "fleet-status-ok" : "fleet-status-failed"} role="status">
+              {item.runEnd.text}
+            </span>
+          ) : (
+            <span className="fleet-status-muted">Up to date</span>
+          )}
+        </span>
+      </div>
+      {item.updatable && item.inUse !== null && <p className="setting-about fleet-busy-note">{item.inUse}</p>}
+      {showPanel && <RunPanel provider={item.provider} name={item.label} machine={machineId} />}
+    </li>
+  );
+}
+
+function FleetProviders() {
+  const here = useStore(hereName);
+  const canLookForVersions = useStore((state) => can(state, PROVIDER_UPDATES));
+  const localVersions = useStore((state) => state.providerVersions);
+  const localRuns = useStore((state) => state.providerUpdates);
+  const connect = useStore((state) => state.connect);
+  const machines = useStore((state) => state.machines);
+  const programsThere = useStore((state) => state.programsThere);
+  const providers = useStore((state) => state.info?.providers);
+
+  const [checking, setChecking] = useState(false);
+  const [confirmTargets, setConfirmTargets] = useState<FleetUpdateTarget[] | null>(null);
+
+  const atComp = atTheComputer();
+  const localDisplayName = connect?.machines.find((m) => m.here)?.name ?? here;
+  const remoteReachKey = (connect?.machines ?? [])
+    .filter((m) => !m.here)
+    .map((m) => `${m.id}:${m.online}:${m.reach}`)
+    .join(",");
+
+  useEffect(() => {
+    void checkAllFleetProviders(false);
+  }, [remoteReachKey]);
+
+  const summary = useMemo(
+    () =>
+      fleetProvidersSummary({
+        hereName: localDisplayName,
+        atComputer: atComp,
+        canLookForVersions,
+        localVersions,
+        localRuns,
+        connectMachines: connect?.machines,
+        machines,
+        programsThere,
+        rights: connect?.rights ?? null,
+        providers: providers ?? [],
+      }),
+    [
+      localDisplayName,
+      atComp,
+      canLookForVersions,
+      localVersions,
+      localRuns,
+      connect?.machines,
+      connect?.rights,
+      machines,
+      programsThere,
+      providers,
+    ],
+  );
+
+  if (summary.machines.length === 0) return null;
+
+  const checkAll = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      await checkAllFleetProviders(true);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const busyNote = fleetBusyNote(summary.busyCount);
+  const hasRemote = summary.machines.some((m) => !m.here);
+  const confirmHasIdle = confirmTargets !== null && confirmTargets.some((target) => target.idleThreads > 0);
+
+  return (
+    <>
+      <div className="updates-others-head">
+        <div>
+          <h2>{FLEET_PROVIDERS_TITLE}</h2>
+          <p className="settings-note">{FLEET_PROVIDERS_ABOUT}</p>
+        </div>
+        <div className="updates-others-actions">
+          <Button size="small" icon={checking ? undefined : "refresh"} disabled={checking} onClick={() => void checkAll()}>
+            {checking && <Spinner size={12} />}
+            {checking ? "Checking…" : "Check all"}
+          </Button>
+          {summary.updatableTargets.length > 0 && (
+            <Button
+              kind="primary"
+              size="small"
+              disabled={summary.anyRunning}
+              onClick={() => setConfirmTargets(summary.updatableTargets)}
+            >
+              {summary.anyRunning && <Spinner size={12} />}
+              {`Update all (${summary.updatableTargets.length})`}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        {summary.machines.map((machine) => (
+          <div className="setting fleet-machine-row" key={machine.id ?? "__here__"}>
+            <div className="fleet-machine-body">
+              <p className="setting-title fleet-machine-title">
+                {machine.name}
+                {machine.here && machine.name !== "This PC" && <span className="tag">This PC</span>}
+              </p>
+              {machine.items.length === 0 ? (
+                <p className="setting-about">
+                  {checking ? (
+                    <>
+                      <Spinner size={12} /> Checking installed programs…
+                    </>
+                  ) : machine.loaded ? (
+                    "No supported AI programs found."
+                  ) : (
+                    "Loading installed programs…"
+                  )}
+                </p>
+              ) : (
+                <ul className="fleet-providers-list" aria-label={`AI programs on ${machine.name}`}>
+                  {machine.items.map((item) => (
+                    <FleetProviderRow
+                      key={item.provider}
+                      machineId={machine.id}
+                      machineName={machine.name}
+                      item={item}
+                      onAskUpdate={(target) => setConfirmTargets([target])}
+                    />
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {busyNote !== null && <p className="settings-note">{busyNote}</p>}
+      {hasRemote && connect?.rights === "look" && (
+        <p className="settings-note">
+          This device may only look at your other computers: AI program updates there must be started from a device that may change things.
+        </p>
+      )}
+
+      {confirmTargets !== null && (
+        <Dialog
+          title={fleetConfirmTitle(confirmTargets)}
+          onClose={() => setConfirmTargets(null)}
+          actions={
+            <>
+              <Button onClick={() => setConfirmTargets(null)}>Cancel</Button>
+              <Button
+                kind="primary"
+                onClick={() => {
+                  const targets = confirmTargets;
+                  setConfirmTargets(null);
+                  void updateAllFleetProviders(targets);
+                }}
+              >
+                {confirmTargets.length === 1 ? "Update" : `Update all (${confirmTargets.length})`}
+              </Button>
+            </>
+          }
+        >
+          {confirmTargets.length === 1 ? (
+            <>
+              <p>
+                This runs on <strong>{confirmTargets[0]!.machineName}</strong> ({confirmTargets[0]!.installed} →{" "}
+                {confirmTargets[0]!.newest}):
+              </p>
+              <code className="update-command">{confirmTargets[0]!.command}</code>
+            </>
+          ) : (
+            <>
+              <p>This runs each vendor's update command on its computer:</p>
+              <ul className="fleet-confirm-list">
+                {confirmTargets.map((target) => (
+                  <li key={`${target.machineId ?? "__here__"}:${target.provider}`} className="fleet-confirm-item">
+                    <div className="fleet-confirm-label">
+                      <strong>{target.machineName}</strong> — {target.label}{" "}
+                      <span className="fleet-confirm-versions">
+                        ({target.installed} → {target.newest})
+                      </span>
+                    </div>
+                    <code className="update-command">{target.command}</code>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {confirmHasIdle && <p className="update-rest">{RESTED_FIRST}</p>}
+          {confirmTargets.length > 1 && busyNote !== null && <p className="setting-about">{busyNote}</p>}
+        </Dialog>
+      )}
+    </>
   );
 }
 

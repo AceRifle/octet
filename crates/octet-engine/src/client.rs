@@ -20,7 +20,7 @@ use octet_core::event::{ApprovalDecision, Event, QuestionAnswer};
 use octet_core::ipc::{self, Conn};
 use octet_core::model::{
     Account, AccountKind, AgentInfo, CommandInfo, Isolation, LibraryItem, LibraryKind, McpServerInfo,
-    PermissionMode, Profile, ProviderCatalog, SkillInfo, Target,
+    PermissionMode, Profile, ProviderCatalog, RemoteHelper, SkillInfo, Target,
 };
 use octet_core::paths::Paths;
 use octet_core::proc;
@@ -412,12 +412,21 @@ impl Client {
 
     /// Start a thread, with a say in everything it starts with.
     pub async fn start_thread(&self, new: NewThread) -> Result<ThreadSnapshot> {
+        self.start_thread_with_title(new, None).await
+    }
+
+    /// Start a thread with an optional explicit initial title.
+    pub async fn start_thread_with_title(
+        &self,
+        new: NewThread,
+        title: Option<String>,
+    ) -> Result<ThreadSnapshot> {
         self.expect_thread(Request::ThreadCreate {
             project_dir: new.project_dir,
             target: new.target,
             account: new.account,
             permission: new.permission,
-            title: None,
+            title,
             profile: new.profile,
             isolation: new.isolation,
         })
@@ -471,6 +480,27 @@ impl Client {
             text: text.to_string(),
             attachments: attachments.to_vec(),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
+        })
+        .await
+    }
+
+    /// Send a message attributed to another thread (`thread_send`).
+    pub async fn send_from(
+        &self,
+        thread: &str,
+        text: &str,
+        from_thread: &str,
+        from_title: Option<&str>,
+    ) -> Result<()> {
+        self.expect_ok(Request::Send {
+            thread: thread.to_string(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            wait_for_helpers: false,
+            from_thread: Some(from_thread.to_string()),
+            from_title: from_title.map(str::to_string),
         })
         .await
     }
@@ -501,6 +531,8 @@ impl Client {
             queue_id: Some(queue_id),
             text: None,
             attachments: Vec::new(),
+            from_thread: None,
+            from_title: None,
         })
         .await
     }
@@ -516,6 +548,28 @@ impl Client {
             queue_id: None,
             text: Some(text.to_string()),
             attachments: attachments.to_vec(),
+            from_thread: None,
+            from_title: None,
+        })
+        .await
+    }
+
+    /// Steer (or politely queue behind an active human turn) a message attributed
+    /// to another thread (`thread_send`).
+    pub async fn steer_from(
+        &self,
+        thread: &str,
+        text: &str,
+        from_thread: &str,
+        from_title: Option<&str>,
+    ) -> Result<()> {
+        self.expect_ok(Request::Steer {
+            thread: thread.to_string(),
+            queue_id: None,
+            text: Some(text.to_string()),
+            attachments: Vec::new(),
+            from_thread: Some(from_thread.to_string()),
+            from_title: from_title.map(str::to_string),
         })
         .await
     }
@@ -1232,6 +1286,25 @@ impl Client {
         }
     }
 
+    /// Octet's own tool `notify_user`, for a thread whose AI is working:
+    /// records a non-blocking mid-turn notice and dispatches a desktop/phone
+    /// alert without pausing or ending the turn.
+    pub async fn notify_user(
+        &self,
+        thread: &str,
+        title: Option<&str>,
+        text: &str,
+        urgent: bool,
+    ) -> Result<()> {
+        self.expect_ok(Request::NotifyUser {
+            thread: thread.to_string(),
+            title: title.map(str::to_string),
+            text: text.to_string(),
+            urgent,
+        })
+        .await
+    }
+
     /// One of the AI's secret tools, for a thread whose AI is working: what
     /// it says (cleaned of every value), and whether it could not be done.
     /// No time limit here: the person may take a while to answer, and the
@@ -1508,6 +1581,34 @@ impl Client {
         .await
     }
 
+    /// Ask the local engine for first-time per-`(thread, machine_id)` approval
+    /// before delegating a sub-agent onto another computer in Octet Connect
+    /// (capability `remote_delegate`).
+    pub async fn approve_remote_delegate(
+        &self,
+        thread: &str,
+        machine_id: &str,
+        machine_name: &str,
+        summary: &str,
+        detail: &str,
+    ) -> Result<()> {
+        self.expect_ok(Request::DelegateRemoteApprove {
+            thread: thread.to_string(),
+            machine_id: machine_id.to_string(),
+            machine_name: machine_name.to_string(),
+            summary: summary.to_string(),
+            detail: detail.to_string(),
+        })
+        .await
+    }
+
+    /// Record a delegated remote sub-agent on its local parent thread so
+    /// windows roll up its live status and list it in the Helpers overview
+    /// (capability `remote_delegate`).
+    pub async fn register_remote_helper(&self, thread: &str, helper: RemoteHelper) -> Result<ThreadSnapshot> {
+        self.expect_thread(Request::RegisterRemoteHelper { thread: thread.to_string(), helper }).await
+    }
+
     /// Choose where a thread works: the project folder or its own copy.
     /// Only possible until the thread gets its first message.
     pub async fn set_isolation(&self, thread: &str, isolation: Isolation) -> Result<ThreadSnapshot> {
@@ -1648,6 +1749,31 @@ impl Client {
         match self.request(Request::Propose { thread: thread.to_string(), what }).await? {
             Response::Proposed { title, .. } if title.trim().is_empty() => Ok(None),
             Response::Proposed { title, body } => Ok(Some((title, body))),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Clean up grammar, punctuation and technical terms in dictated text using
+    /// a small model (`Request::DictationCleanup`, capability `voice_cleanup`).
+    /// Falls back to the original `text` when the engine does not support it.
+    pub async fn dictation_cleanup(
+        &self,
+        text: &str,
+        thread: Option<&str>,
+        words: &[String],
+    ) -> Result<String> {
+        if !self.can("voice_cleanup") {
+            return Ok(text.to_string());
+        }
+        match self
+            .request(Request::DictationCleanup {
+                text: text.to_string(),
+                thread: thread.map(str::to_string),
+                words: words.to_vec(),
+            })
+            .await?
+        {
+            Response::Text { text } => Ok(text),
             other => Err(unexpected(&other)),
         }
     }

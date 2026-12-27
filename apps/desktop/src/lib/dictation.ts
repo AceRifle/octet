@@ -16,8 +16,10 @@ import { backend } from "./bridge";
 import { noSpeechModelOn, onPhone } from "./phone";
 import type { Microphone, Recording } from "./recorder";
 import {
+  can,
   changeSettings,
   chooseVoiceLanguages,
+  cleanupDictation,
   getState,
   NEW_THREAD,
   openSettings,
@@ -55,7 +57,10 @@ import {
 export { boxes, unsent };
 // A deleted thread's text goes with it.
 whenForgotten((threads) => {
-  for (const thread of threads) deleteUnsent(thread);
+  for (const thread of threads) {
+    deleteUnsent(thread);
+    clearDictationCleanup(thread);
+  }
 });
 
 /** The message box on screen, and how words are put in at its cursor. */
@@ -132,6 +137,34 @@ export function isRetryableFailure(
   return failed !== null && failed.key === key && now < failed.expiresAt;
 }
 
+export interface DictationCleanupUndo {
+  key: string;
+  raw: string;
+  cleaned: string;
+}
+
+/**
+ * Pure helper: revert the last occurrence of `undo.cleaned` inside `text` back
+ * to `undo.raw`. Returns `null` if `undo.cleaned` is no longer present.
+ */
+export function undoCleanedWords(
+  text: string,
+  undo: Pick<DictationCleanupUndo, "raw" | "cleaned">,
+): string | null {
+  if (undo.cleaned === "") return null;
+  const idx = text.lastIndexOf(undo.cleaned);
+  if (idx === -1) return null;
+  return text.slice(0, idx) + undo.raw + text.slice(idx + undo.cleaned.length);
+}
+
+/** Clear the lightweight "Dictation tidied" undo chip from memory (all keys or one key). */
+export function clearDictationCleanup(key?: string): void {
+  const currentCleanup = getState().voice.lastCleanup;
+  if (currentCleanup === null) return;
+  if (key !== undefined && currentCleanup.key !== key) return;
+  setVoiceState({ lastCleanup: null });
+}
+
 /** Clear any cached failed recording from memory and UI state. */
 export function clearFailedDictation(): void {
   clearTimeout(failedClearTimer);
@@ -183,6 +216,49 @@ export function finishDictationNow(): boolean {
   return true;
 }
 
+/**
+ * Optionally run the small-model grammar/spelling cleanup pass when opted in,
+ * honoring the ticket rule so cancelled dictations never land, and always
+ * falling back to raw words on error/unsupported engine.
+ */
+async function deliverTranscribed(
+  ticket: number,
+  key: string,
+  rawText: string,
+  customWords: readonly string[],
+): Promise<void> {
+  const raw = rawText.trim();
+  if (raw === "") {
+    if (!current(ticket)) return;
+    step({ type: "answer", ticket });
+    if (key !== TRY_KEY) toast("info", "Octet heard no words.");
+    else writeDown(key, "");
+    return;
+  }
+  const nowState = getState();
+  const thread = key === NEW_THREAD || key === TRY_KEY ? null : key;
+  const targetMachine = thread !== null ? (nowState.home[thread] ?? null) : null;
+  const shouldClean =
+    nowState.settings?.voice_cleanup === true &&
+    (can(nowState, "voice_cleanup", targetMachine) || can(nowState, "voice_cleanup"));
+  let finalWords = raw;
+  if (shouldClean) {
+    try {
+      const cleaned = (await cleanupDictation(raw, thread, customWords)).trim();
+      if (cleaned !== "") finalWords = cleaned;
+    } catch {
+      finalWords = raw;
+    }
+  }
+  if (!current(ticket)) return;
+  step({ type: "answer", ticket });
+  if (key !== TRY_KEY) {
+    if (finalWords !== raw) setVoiceState({ lastCleanup: { key, raw, cleaned: finalWords } });
+    else clearDictationCleanup(key);
+  }
+  writeDown(key, finalWords);
+}
+
 /** Retry transcribing the last failed recording kept in memory. */
 export async function retryFailedDictation(key: string): Promise<void> {
   if (getState().voice.dictation.phase !== "idle") return;
@@ -210,10 +286,7 @@ export async function retryFailedDictation(key: string): Promise<void> {
             cached.audio,
           );
     if (!current(ticket)) return;
-    step({ type: "answer", ticket });
-    const words = text.trim();
-    if (words === "" && cached.key !== TRY_KEY) toast("info", "Octet heard no words.");
-    else writeDown(cached.key, words);
+    await deliverTranscribed(ticket, cached.key, text, cached.words);
   } catch (err) {
     if (!current(ticket)) return;
     step({ type: "answer", ticket });
@@ -283,6 +356,7 @@ async function begin(key: string): Promise<void> {
   if (model === null || getState().voice.dictation.phase !== "idle") return;
 
   clearFailedDictation();
+  clearDictationCleanup(key);
   const ticket = ++tickets;
   if (key === TRY_KEY) setVoiceState({ tried: null });
   step({ type: "start", ticket, key });
@@ -370,10 +444,7 @@ async function finish(): Promise<void> {
   }
   // Thrown away meanwhile: the answer is nobody's.
   if (!current(ticket)) return;
-  step({ type: "answer", ticket });
-  const words = text.trim();
-  if (words === "" && key !== TRY_KEY) toast("info", "Octet heard no words.");
-  else writeDown(key, words);
+  await deliverTranscribed(ticket, key, text, capturedWords);
 }
 
 /** Throw the dictation away: nothing is written down. */

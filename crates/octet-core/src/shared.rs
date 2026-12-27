@@ -73,7 +73,7 @@ pub const RULES_NAME: &str = "rules";
 /// from the built-in default. Machine-specific settings (paths, local trust,
 /// autostart, background stay-on, Connect access level, local speech model)
 /// stay with their machine.
-pub const SETTINGS: [&str; 39] = [
+pub const SETTINGS: [&str; 40] = [
     "failover",
     "failover_return_to_primary",
     "notifications",
@@ -89,6 +89,7 @@ pub const SETTINGS: [&str; 39] = [
     "voice_words",
     "voice_language",
     "voice_languages",
+    "voice_cleanup",
     "guard",
     "wait_for_reset",
     "longest_wait",

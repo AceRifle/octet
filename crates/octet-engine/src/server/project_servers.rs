@@ -44,7 +44,10 @@ const TRIES: u32 = 5;
 const TRIES_WAIT: Duration = Duration::from_secs(60);
 /// A command's time when none is said, and at most (seconds).
 const RUN_DEFAULT: u64 = 120;
+const SYNC_DEFAULT: u64 = 300;
 const RUN_MOST: u64 = 600;
+/// Maximum number of custom exclude patterns in `server_sync`.
+const SYNC_EXCLUDE_MAX: usize = 200;
 /// How long sending or fetching one file may take.
 const FILE_TIME: Duration = Duration::from_secs(600);
 /// The ids of Octet's own questions about a server.
@@ -267,14 +270,122 @@ enum Work {
     Run { command: String, seconds: u64 },
     Upload { from: String, to: String },
     Download { from: String, to: String },
+    Sync { remote_dir: String, exclude: Vec<String>, command: Option<String>, clean: bool, timeout_secs: u64 },
 }
 
 fn text(input: &Value, name: &str) -> Option<String> {
     input[name].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
 }
 
+fn project_slug(project_dir: &Path) -> String {
+    let raw = project_dir.file_name().and_then(|name| name.to_str()).unwrap_or("workspace");
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            slug.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches(['-', '.']);
+    if slug.is_empty() || slug == "." || slug == ".." {
+        "workspace".to_string()
+    } else {
+        slug.chars().take(64).collect()
+    }
+}
+
+fn validate_remote_dir(raw: &str, clean: bool) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Say a valid folder path for `remote_dir`, or leave it out for the default.".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\0' | '\\' | ';' | '|' | '&' | '$' | '`' | '<' | '>'))
+    {
+        return Err("That `remote_dir` contains a character Octet does not allow in a folder path.".into());
+    }
+    if trimmed.starts_with('~') {
+        return Err(
+            "Do not start `remote_dir` with `~`; relative paths already start in the server user's home folder."
+                .into(),
+        );
+    }
+    if trimmed.starts_with('-') {
+        return Err("`remote_dir` cannot start with `-`.".into());
+    }
+    let absolute = trimmed.starts_with('/');
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        return Err("Refusing to sync into `/`.".into());
+    }
+    let segments: Vec<&str> = stripped.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.is_empty() {
+        return Err("Refusing to sync into `/`.".into());
+    }
+    if segments.iter().any(|seg| *seg == "." || *seg == "..") {
+        return Err("`remote_dir` cannot contain `.` or `..` segments.".into());
+    }
+    if segments.contains(&".ssh") {
+        return Err("Refusing to sync into an `.ssh` folder.".into());
+    }
+    if clean && absolute {
+        if segments.len() < 2 {
+            return Err(format!(
+                "Refusing `clean: true` on shallow root `{stripped}`. Pick a deeper folder such as `/tmp/my-build` or `.octet-offload/my-app`."
+            ));
+        }
+        if segments.len() == 2 && matches!(segments[0], "home" | "Users") {
+            return Err(format!(
+                "Refusing `clean: true` on home directory `{stripped}`. Pick a subfolder inside it."
+            ));
+        }
+    }
+    Ok(if absolute { format!("/{}", segments.join("/")) } else { segments.join("/") })
+}
+
+/// Strictly single-quote a string for POSIX `sh`.
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_sync_script(remote_dir: &str, remote_tmp: &str, clean: bool, command: Option<&str>) -> String {
+    let q_dir = shell_quote(remote_dir);
+    let q_tmp = shell_quote(remote_tmp);
+    let mut script = String::new();
+    script.push_str("set -e\n");
+    script.push_str(&format!("OCTET_SYNC_TMP=\"$PWD/\"{q_tmp}\n"));
+    script.push_str("trap 'rm -f -- \"$OCTET_SYNC_TMP\"' EXIT\n");
+    script.push_str(&format!("mkdir -p -- {q_dir}\n"));
+    if clean {
+        script.push_str(&format!("find {q_dir} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +\n"));
+    }
+    script.push_str(&format!("tar -xzf \"$OCTET_SYNC_TMP\" -C {q_dir}\n"));
+    script.push_str("rm -f -- \"$OCTET_SYNC_TMP\"\n");
+    if let Some(cmd) = command {
+        script.push_str(&format!("cd -- {q_dir}\n"));
+        script.push_str("set +e\n");
+        script.push_str(cmd);
+    }
+    script
+}
+
 /// The server a tool names, and what it is to do.
-fn parse(tool: &str, input: &Value) -> Result<(String, Work), String> {
+fn parse(tool: &str, input: &Value, project_dir: &Path) -> Result<(String, Work), String> {
     let server = text(input, "server").ok_or("Say which server: `server`, its name from `server_list`.")?;
     let work = match tool {
         "server_run" => {
@@ -303,6 +414,64 @@ fn parse(tool: &str, input: &Value) -> Result<(String, Work), String> {
                 _ => Work::Download { from, to },
             }
         }
+        "server_sync" => {
+            let clean = match &input["clean"] {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                _ => return Err("`clean` must be true or false.".into()),
+            };
+            let raw_dir = match &input["remote_dir"] {
+                Value::Null => format!(".octet-offload/{}", project_slug(project_dir)),
+                Value::String(s) => s.clone(),
+                _ => return Err("`remote_dir` must be a folder path string.".into()),
+            };
+            let remote_dir = validate_remote_dir(&raw_dir, clean)?;
+            let exclude = match &input["exclude"] {
+                Value::Null => Vec::new(),
+                Value::Array(items) => {
+                    if items.len() > SYNC_EXCLUDE_MAX {
+                        return Err(format!("`exclude` can have at most {SYNC_EXCLUDE_MAX} entries."));
+                    }
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            return Err("`exclude` must be a list of file or folder patterns.".into());
+                        };
+                        if s.contains('\0') || s.len() > 256 {
+                            return Err("An `exclude` pattern is invalid or too long.".into());
+                        }
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            parsed.push(trimmed.to_string());
+                        }
+                    }
+                    parsed
+                }
+                _ => return Err("`exclude` must be a list of strings.".into()),
+            };
+            let command = match &input["command"] {
+                Value::Null => None,
+                Value::String(s) => {
+                    if s.trim().is_empty() {
+                        None
+                    } else {
+                        if s.contains(super::secret_use::OPENS) {
+                            return Err(NO_SECRETS_HERE.into());
+                        }
+                        Some(s.clone())
+                    }
+                }
+                _ => return Err("`command` must be a string.".into()),
+            };
+            let timeout_secs = match &input["timeout_secs"] {
+                Value::Null => SYNC_DEFAULT,
+                value => match value.as_u64() {
+                    Some(seconds) if (1..=RUN_MOST).contains(&seconds) => seconds,
+                    _ => return Err(format!("`timeout_secs` is a number of seconds from 1 to {RUN_MOST}.")),
+                },
+            };
+            Work::Sync { remote_dir, exclude, command, clean, timeout_secs }
+        }
         other => return Err(format!("Octet has no server tool called {other}.")),
     };
     Ok((server, work))
@@ -314,6 +483,7 @@ impl Work {
             Work::Run { .. } => "server_run",
             Work::Upload { .. } => "server_upload",
             Work::Download { .. } => "server_download",
+            Work::Sync { .. } => "server_sync",
         }
     }
 
@@ -327,6 +497,29 @@ impl Work {
             }
             Work::Download { from, to } => {
                 (format!("Fetch a file from {name} ({who})"), format!("Fetch {from} into {to}"))
+            }
+            Work::Sync { remote_dir, exclude, command, clean, .. } => {
+                let summary = if command.is_some() {
+                    format!("Sync workspace & run on {name} ({who})")
+                } else {
+                    format!("Sync workspace to {name} ({who})")
+                };
+                let mut lines = vec![
+                    format!("Server: {}@{}:{}", server.user, server.host, server.port),
+                    if *clean {
+                        format!("Destination: {remote_dir} (clean before extract)")
+                    } else {
+                        format!("Destination: {remote_dir}")
+                    },
+                ];
+                if !exclude.is_empty() {
+                    lines.push(format!("Extra excludes: {}", exclude.join(", ")));
+                }
+                if let Some(cmd) = command {
+                    lines.push(format!("Command: {cmd}"));
+                }
+                lines.push("Skipped automatically: .git, build folders, symlinks, and .env* files.".into());
+                (summary, lines.join("\n"))
             }
         }
     }
@@ -400,6 +593,76 @@ fn ran_text(ran: &ssh::Ran, seconds: u64) -> String {
         said["note"] = json!(notes.join(" "));
     }
     said.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_said(
+    remote_dir: &str,
+    file_count: usize,
+    skipped_count: usize,
+    archive_bytes: u64,
+    uncompressed_bytes: u64,
+    ran: &ssh::Ran,
+    seconds: u64,
+    has_command: bool,
+) -> Said {
+    if !has_command {
+        if ran.timed_out {
+            return Said::failed(format!(
+                "Extracting the workspace into {remote_dir} was still running after {seconds} seconds; Octet ended it."
+            ));
+        }
+        if ran.exit_code != Some(0) {
+            let mut msg = format!(
+                "Octet uploaded the archive ({archive_bytes} bytes), but extracting it into {remote_dir} failed"
+            );
+            if let Some(code) = ran.exit_code {
+                msg.push_str(&format!(" (exit code {code})"));
+            }
+            let err_detail = ran.stderr.trim();
+            if !err_detail.is_empty() {
+                msg.push_str(": ");
+                msg.push_str(err_detail);
+            } else {
+                msg.push('.');
+            }
+            return Said::failed(msg);
+        }
+        return Said::ok(
+            json!({
+                "remote_dir": remote_dir,
+                "files_synced": file_count,
+                "skipped": skipped_count,
+                "archive_bytes": archive_bytes,
+                "uncompressed_bytes": uncompressed_bytes,
+            })
+            .to_string(),
+        );
+    }
+
+    let mut said = json!({
+        "remote_dir": remote_dir,
+        "files_synced": file_count,
+        "skipped": skipped_count,
+        "archive_bytes": archive_bytes,
+        "uncompressed_bytes": uncompressed_bytes,
+        "exit_code": ran.exit_code,
+        "stdout": ran.stdout,
+        "stderr": ran.stderr,
+        "cut": ran.cut,
+        "timed_out": ran.timed_out,
+    });
+    let mut notes = Vec::new();
+    if ran.timed_out {
+        notes.push(format!("The command was still running after {seconds} seconds; Octet ended it."));
+    }
+    if ran.cut {
+        notes.push(format!("Only the last {} KiB of each output is shown.", ssh::OUTPUT_KEPT / 1024));
+    }
+    if !notes.is_empty() {
+        said["note"] = json!(notes.join(" "));
+    }
+    Said { error: ran.timed_out, text: said.to_string() }
 }
 
 impl Engine {
@@ -927,7 +1190,7 @@ impl Engine {
             done(self, said);
             return Ok(None);
         }
-        let (name, work) = match parse(&tool, &input) {
+        let (name, work) = match parse(&tool, &input, &meta.project_dir) {
             Ok(parsed) => parsed,
             Err(sentence) => {
                 done(self, Said::failed(sentence));
@@ -966,6 +1229,13 @@ impl Engine {
                     Work::Run { .. } => None,
                     Work::Upload { from, .. } => Some(local_path(&folder, &home, from, false)),
                     Work::Download { to, .. } => Some(local_path(&folder, &home, to, true)),
+                    Work::Sync { .. } => Some(
+                        std::fs::canonicalize(&folder)
+                            .ok()
+                            .filter(|dir| dir.is_dir())
+                            .map(|_| folder.clone())
+                            .ok_or_else(|| "This thread's folder is not there.".to_string()),
+                    ),
                 };
                 let local = match local.transpose() {
                     Ok(local) => local,
@@ -1192,6 +1462,7 @@ impl Engine {
         eprintln!("[{}] the AI used a server of a project ({})", Utc::now(), work.tool());
         let place = server.place();
         let id = server.id.clone();
+        let octet_home = self.paths.root().to_path_buf();
         self.server_async(
             async move {
                 match (&work, local) {
@@ -1209,6 +1480,44 @@ impl Engine {
                         ssh::download(&place, &pinned, key, from, &local, FILE_TIME)
                             .await
                             .map(|got| Said::ok(format!("Fetched {from} into {to} ({got} bytes).")))
+                    }
+                    (Work::Sync { remote_dir, exclude, command, clean, timeout_secs }, Some(work_dir)) => {
+                        let pack_exclude = exclude.clone();
+                        let packed = tokio::task::spawn_blocking(move || {
+                            crate::workspace_pack::pack_workspace(&work_dir, &octet_home, &pack_exclude)
+                        })
+                        .await
+                        .map_err(|err| {
+                            Failure::Other(format!("packing the workspace stopped unexpectedly: {err}"))
+                        })?
+                        .map_err(Failure::Other)?;
+
+                        let file_count = packed.file_count;
+                        let skipped_count = packed.skipped_count;
+                        let archive_bytes = packed.archive_bytes;
+                        let uncompressed_bytes = packed.uncompressed_bytes;
+                        let remote_tmp = format!(".octet-sync-{}.tar.gz", uuid::Uuid::new_v4());
+
+                        let uploaded =
+                            ssh::upload(&place, &pinned, key.clone(), &packed.path, &remote_tmp, FILE_TIME)
+                                .await;
+                        // Remove the local temporary archive right after uploading.
+                        drop(packed);
+                        uploaded?;
+
+                        let script = build_sync_script(remote_dir, &remote_tmp, *clean, command.as_deref());
+                        let ran = ssh::run(&place, &pinned, key, &script, Duration::from_secs(*timeout_secs))
+                            .await?;
+                        Ok(sync_said(
+                            remote_dir,
+                            file_count,
+                            skipped_count,
+                            archive_bytes,
+                            uncompressed_bytes,
+                            &ran,
+                            *timeout_secs,
+                            command.is_some(),
+                        ))
                     }
                     _ => Err(Failure::Other("no local file was named".into())),
                 }
@@ -1257,6 +1566,8 @@ fn work_tool_name(summary: &str) -> &'static str {
         "server_upload"
     } else if summary.starts_with("Fetch") {
         "server_download"
+    } else if summary.starts_with("Sync") {
+        "server_sync"
     } else {
         "server_run"
     }
@@ -1294,36 +1605,185 @@ mod tests {
 
     #[test]
     fn a_tool_says_what_it_lacks() {
-        let run = parse("server_run", &json!({ "server": "staging", "command": "uptime" })).unwrap();
+        let project = Path::new("/work/My App!");
+        let run = parse("server_run", &json!({ "server": "staging", "command": "uptime" }), project).unwrap();
         assert_eq!(run, ("staging".into(), Work::Run { command: "uptime".into(), seconds: RUN_DEFAULT }));
         let timed =
-            parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 600 })).unwrap();
+            parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 600 }), project)
+                .unwrap();
         assert_eq!(timed.1, Work::Run { command: "x".into(), seconds: 600 });
-        assert!(parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 601 })).is_err());
-        assert!(parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 0 })).is_err());
-        assert!(parse("server_run", &json!({ "server": "s" })).is_err());
-        assert!(parse("server_run", &json!({ "command": "x" })).is_err());
-        assert!(parse("server_upload", &json!({ "server": "s", "from": "a" })).is_err());
-        assert!(parse("server_other", &json!({ "server": "s" })).is_err());
+        assert!(
+            parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 601 }), project,)
+                .is_err()
+        );
+        assert!(parse("server_run", &json!({ "server": "s", "command": "x", "timeout_secs": 0 }), project,)
+            .is_err());
+        assert!(parse("server_run", &json!({ "server": "s" }), project).is_err());
+        assert!(parse("server_run", &json!({ "command": "x" }), project).is_err());
+        assert!(parse("server_upload", &json!({ "server": "s", "from": "a" }), project).is_err());
+        assert!(parse("server_other", &json!({ "server": "s" }), project).is_err());
+        let kept = Kept {
+            id: "x".into(),
+            project: PathBuf::from("/p"),
+            name: "staging".into(),
+            host: "203.0.113.5".into(),
+            port: 22,
+            user: "deploy".into(),
+            note: String::new(),
+            key: ServerKeyInfo::default(),
+            locked: false,
+            host_key: None,
+            host_key_changed: None,
+            rule: ServerRule::Ask,
+            last_used: None,
+        };
         let (summary, detail) =
-            Work::Upload { from: "dist/app.tar".into(), to: "/srv/app.tar".into() }.card(&Kept {
-                id: "x".into(),
-                project: PathBuf::from("/p"),
-                name: "staging".into(),
-                host: "203.0.113.5".into(),
-                port: 22,
-                user: "deploy".into(),
-                note: String::new(),
-                key: ServerKeyInfo::default(),
-                locked: false,
-                host_key: None,
-                host_key_changed: None,
-                rule: ServerRule::Ask,
-                last_used: None,
-            });
+            Work::Upload { from: "dist/app.tar".into(), to: "/srv/app.tar".into() }.card(&kept);
         assert_eq!(summary, "Send a file to staging (deploy@203.0.113.5)");
         assert_eq!(detail, "Send dist/app.tar to /srv/app.tar");
         assert_eq!(work_tool_name(&summary), "server_upload");
+    }
+
+    #[test]
+    fn server_sync_parses_validates_and_builds_cards_and_shell_scripts() {
+        let project = Path::new("/work/AI-Harness-App");
+        let (server, work) = parse("server_sync", &json!({ "server": "buildbox" }), project).unwrap();
+        assert_eq!(server, "buildbox");
+        assert_eq!(
+            work,
+            Work::Sync {
+                remote_dir: ".octet-offload/ai-harness-app".into(),
+                exclude: Vec::new(),
+                command: None,
+                clean: false,
+                timeout_secs: SYNC_DEFAULT,
+            }
+        );
+
+        let (_, full) = parse(
+            "server_sync",
+            &json!({
+                "server": "buildbox",
+                "remote_dir": "/tmp/my-build/",
+                "exclude": ["*.bin", "fixtures/big"],
+                "command": "cargo test --workspace",
+                "clean": true,
+                "timeout_secs": 420
+            }),
+            project,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            Work::Sync {
+                remote_dir: "/tmp/my-build".into(),
+                exclude: vec!["*.bin".into(), "fixtures/big".into()],
+                command: Some("cargo test --workspace".into()),
+                clean: true,
+                timeout_secs: 420,
+            }
+        );
+
+        // Secrets in `server_sync` command are rejected with `NO_SECRETS_HERE`.
+        let secret_err = parse(
+            "server_sync",
+            &json!({ "server": "buildbox", "command": "TOKEN=$secret(api_token) cargo test" }),
+            project,
+        )
+        .unwrap_err();
+        assert_eq!(secret_err, NO_SECRETS_HERE);
+
+        // Invalid `timeout_secs` and types.
+        assert!(parse("server_sync", &json!({ "server": "s", "timeout_secs": 0 }), project).is_err());
+        assert!(parse("server_sync", &json!({ "server": "s", "timeout_secs": 601 }), project).is_err());
+        assert!(parse("server_sync", &json!({ "server": "s", "clean": "yes" }), project).is_err());
+        assert!(parse("server_sync", &json!({ "server": "s", "exclude": "foo" }), project).is_err());
+
+        // Unsafe `remote_dir` values are rejected.
+        for bad in [
+            "",
+            "   ",
+            "/",
+            "///",
+            "~",
+            "~/work",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "-rf",
+            ".ssh",
+            "a;rm -rf /",
+            "a\nb",
+        ] {
+            assert!(
+                parse("server_sync", &json!({ "server": "s", "remote_dir": bad }), project).is_err(),
+                "expected refusal for remote_dir={bad:?}"
+            );
+        }
+        // Shallow roots and user home roots are rejected when `clean: true`.
+        for shallow in ["/tmp", "/var", "/home", "/home/deploy", "/Users/sam", "/etc"] {
+            assert!(
+                parse(
+                    "server_sync",
+                    &json!({ "server": "s", "remote_dir": shallow, "clean": true }),
+                    project
+                )
+                .is_err(),
+                "expected clean refusal for {shallow}"
+            );
+        }
+        assert!(parse(
+            "server_sync",
+            &json!({ "server": "s", "remote_dir": "/home/deploy/builds/app", "clean": true }),
+            project
+        )
+        .is_ok());
+
+        // Card formatting for sync-only and sync+command.
+        let kept = Kept {
+            id: "x".into(),
+            project: PathBuf::from("/p"),
+            name: "buildbox".into(),
+            host: "203.0.113.5".into(),
+            port: 2222,
+            user: "deploy".into(),
+            note: String::new(),
+            key: ServerKeyInfo::default(),
+            locked: false,
+            host_key: None,
+            host_key_changed: None,
+            rule: ServerRule::Ask,
+            last_used: None,
+        };
+        let (summary_only, detail_only) = work.card(&kept);
+        assert_eq!(summary_only, "Sync workspace to buildbox (deploy@203.0.113.5)");
+        assert_eq!(work_tool_name(&summary_only), "server_sync");
+        assert!(detail_only.contains("Server: deploy@203.0.113.5:2222"));
+        assert!(detail_only.contains("Destination: .octet-offload/ai-harness-app"));
+        assert!(detail_only.contains(".env*"));
+        assert!(!detail_only.contains("Command:"));
+
+        let (summary_cmd, detail_cmd) = full.card(&kept);
+        assert_eq!(summary_cmd, "Sync workspace & run on buildbox (deploy@203.0.113.5)");
+        assert_eq!(work_tool_name(&summary_cmd), "server_sync");
+        assert!(detail_cmd.contains("Destination: /tmp/my-build (clean before extract)"));
+        assert!(detail_cmd.contains("Command: cargo test --workspace"));
+
+        // Shell quoting and remote sync script construction.
+        assert_eq!(shell_quote("simple/path"), "'simple/path'");
+        assert_eq!(shell_quote("o'malley/my app"), "'o'\\''malley/my app'");
+        let script = build_sync_script(
+            "o'malley/my app",
+            ".octet-sync-123.tar.gz",
+            true,
+            Some("cargo test --workspace"),
+        );
+        assert!(script.contains("trap 'rm -f -- \"$OCTET_SYNC_TMP\"' EXIT"));
+        assert!(script.contains("mkdir -p -- 'o'\\''malley/my app'"));
+        assert!(script.contains("find 'o'\\''malley/my app' -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +"));
+        assert!(script.contains("tar -xzf \"$OCTET_SYNC_TMP\" -C 'o'\\''malley/my app'"));
+        assert!(script.contains("cd -- 'o'\\''malley/my app'\nset +e\ncargo test --workspace"));
     }
 
     #[test]
@@ -1387,5 +1847,50 @@ mod tests {
             said["note"],
             "The command was still running after 5 seconds; Octet ended it. Only the last 64 KiB of each output is shown."
         );
+    }
+
+    #[test]
+    fn server_sync_result_reports_extract_status_and_command_output() {
+        let ok_extract = ssh::Ran { exit_code: Some(0), ..Default::default() };
+        let said = sync_said(".octet-offload/app", 12, 4, 2048, 8192, &ok_extract, 300, false);
+        assert!(!said.error);
+        let parsed: Value = serde_json::from_str(&said.text).unwrap();
+        assert_eq!(parsed["remote_dir"], ".octet-offload/app");
+        assert_eq!(parsed["files_synced"], 12);
+        assert_eq!(parsed["skipped"], 4);
+        assert_eq!(parsed["archive_bytes"], 2048);
+        assert_eq!(parsed["uncompressed_bytes"], 8192);
+
+        let bad_extract =
+            ssh::Ran { exit_code: Some(2), stderr: "tar: disk full\n".into(), ..Default::default() };
+        let failed = sync_said(".octet-offload/app", 12, 4, 2048, 8192, &bad_extract, 300, false);
+        assert!(failed.error);
+        assert!(
+            failed.text.contains("exit code 2") && failed.text.contains("tar: disk full"),
+            "{}",
+            failed.text
+        );
+
+        let cmd_ran = ssh::Ran {
+            exit_code: Some(101),
+            stdout: "test result: FAILED\n".into(),
+            stderr: "assertion failed\n".into(),
+            cut: false,
+            timed_out: false,
+        };
+        let cmd_said = sync_said("/tmp/build", 5, 1, 512, 1024, &cmd_ran, 300, true);
+        assert!(!cmd_said.error);
+        let parsed: Value = serde_json::from_str(&cmd_said.text).unwrap();
+        assert_eq!(parsed["exit_code"], 101);
+        assert_eq!(parsed["stdout"], "test result: FAILED\n");
+        assert_eq!(parsed["stderr"], "assertion failed\n");
+        assert_eq!(parsed["files_synced"], 5);
+
+        let cmd_timeout = ssh::Ran { exit_code: None, cut: true, timed_out: true, ..Default::default() };
+        let timeout_said = sync_said("/tmp/build", 5, 1, 512, 1024, &cmd_timeout, 10, true);
+        assert!(timeout_said.error);
+        let parsed: Value = serde_json::from_str(&timeout_said.text).unwrap();
+        assert_eq!(parsed["timed_out"], true);
+        assert!(parsed["note"].as_str().unwrap().contains("10 seconds"));
     }
 }

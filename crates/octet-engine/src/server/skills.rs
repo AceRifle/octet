@@ -293,11 +293,29 @@ impl Engine {
     /// Issue `RunnerCommand::Compact` for `thread` using the same internal path
     /// as manual compaction.
     pub(super) fn start_compact(&mut self, thread: &str) -> Result<()> {
-        // As when going back: forgetting the vendors' sessions here as well
-        // means no settings sent meanwhile can bring them back.
-        self.thread_mut(thread)?.meta.backend_sessions.clear();
+        let (prev_status, prev_compacting, prev_sessions) = {
+            let meta = &mut self.thread_mut(thread)?.meta;
+            let prev = (meta.status, meta.compacting_since, meta.backend_sessions.clone());
+            // As when going back: forgetting the vendors' sessions here as well
+            // means no settings sent meanwhile can bring them back.
+            meta.backend_sessions.clear();
+            let since = Utc::now();
+            meta.status = octet_core::model::ThreadStatus::Running;
+            meta.compacting_since = Some(since);
+            self.compact_pending.insert(thread.to_string(), since);
+            prev
+        };
+        if let Err(err) = self.command_runner(thread, RunnerCommand::Compact, true) {
+            self.compact_pending.remove(thread);
+            if let Ok(snapshot) = self.thread_mut(thread) {
+                snapshot.meta.status = prev_status;
+                snapshot.meta.compacting_since = prev_compacting;
+                snapshot.meta.backend_sessions = prev_sessions;
+            }
+            self.saved(thread);
+            return Err(err);
+        }
         self.saved(thread);
-        self.command_runner(thread, RunnerCommand::Compact, true)?;
         Ok(())
     }
 

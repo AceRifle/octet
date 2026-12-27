@@ -1,7 +1,7 @@
 // Settings → Connect, "What your computers share": the shared set of the
 // user's computers in words. Kept apart from the screens so it can be tested.
 
-import type { Account, ConnectInfo, SharedHere, SharedNote, SharedOverview } from "./types";
+import type { Account, ConnectInfo, Settings, SharedHere, SharedNote, SharedOverview } from "./types";
 
 type Item = SharedOverview["items"][number];
 type Kept = SharedOverview["kept"][number];
@@ -68,6 +68,7 @@ const SWITCHES: Record<string, string> = {
   voice_words: "your own words for dictation",
   voice_language: "your dictation language",
   voice_languages: "the languages you speak",
+  voice_cleanup: "the switch “Clean up dictated grammar and spelling”",
   guard: "the switch “Guard against catastrophic commands”",
   wait_for_reset: "the switch “Carry on by itself after a limit or a lost connection”",
   longest_wait: "the setting “Longest wait”",
@@ -103,6 +104,50 @@ export const SHARED_SETTINGS: readonly { name: string; label: string }[] = Objec
 export function localOverridesWith(list: readonly string[] | undefined, name: string, local: boolean): string[] {
   const others = (list ?? []).filter((entry) => entry !== name);
   return local ? [...others, name].sort((a, b) => a.localeCompare(b)) : others;
+}
+
+/**
+ * Plain-language summary banner for locally overridden shared settings, or
+ * `null` when this computer follows every shared setting.
+ */
+export function overrideDriftSummary(overrides: readonly string[] | undefined, whereLabel: string): string | null {
+  const count = (overrides ?? []).filter((entry) => entry.trim() !== "").length;
+  if (count === 0) return null;
+  const where = whereLabel.trim() === "" ? "this computer" : whereLabel.trim();
+  return count === 1
+    ? `1 setting differs on ${where} from your shared Connect settings.`
+    : `${count} settings differ on ${where} from your shared Connect settings.`;
+}
+
+/**
+ * Build the `SetSettings` patch for "Push to all computers": removes `name`
+ * from `local_setting_overrides` AND explicitly carries this machine's current
+ * local value for `name` so the engine saves both atomically and broadcasts
+ * `SharedChanged` to Connect.
+ */
+export function pushOverridePatch(settings: Settings, name: string): Partial<Settings> {
+  const patch: Partial<Settings> = {
+    local_setting_overrides: localOverridesWith(settings.local_setting_overrides, name, false),
+  };
+  if (name === "voice_words") {
+    patch.voice = { ...(settings.voice ?? { words: [] }), words: [...(settings.voice?.words ?? [])] };
+    return patch;
+  }
+  if (name === "voice_language") {
+    patch.voice = { ...(settings.voice ?? { words: [] }), language: settings.voice?.language ?? null };
+    return patch;
+  }
+  if (!Object.prototype.hasOwnProperty.call(SWITCHES, name)) return patch;
+  const key = name as keyof Settings;
+  const current = settings[key];
+  if (current === undefined) return patch;
+  const copy = Array.isArray(current)
+    ? [...current]
+    : current !== null && typeof current === "object"
+      ? { ...current }
+      : current;
+  (patch as Record<string, unknown>)[name] = copy;
+  return patch;
 }
 
 /** What an item is, in a few words: "the skill review". `accounts`: to name an API-key account by its label. */

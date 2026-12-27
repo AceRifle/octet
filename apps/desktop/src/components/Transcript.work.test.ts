@@ -41,6 +41,16 @@ describe("WorkingTimer", () => {
     const html = renderToStaticMarkup(createElement(WorkingTimer, { startedAt }));
     expect(html).toMatch(/^Working for 1[45]s$/);
   });
+
+  it("supports a custom verb for compacting status", () => {
+    expect(renderToStaticMarkup(createElement(WorkingTimer, { startedAt: null, verb: "Compacting" }))).toBe(
+      "Compacting…",
+    );
+    const startedAt = new Date(Date.now() - 8_500).toISOString();
+    expect(renderToStaticMarkup(createElement(WorkingTimer, { startedAt, verb: "Compacting" }))).toMatch(
+      /^Compacting for [89]s$/,
+    );
+  });
 });
 
 describe("WorkGroup", () => {

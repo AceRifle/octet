@@ -668,6 +668,8 @@ pub enum PullRequestLook {
     Missing,
     /// The GitHub CLI says nobody is signed in to it.
     SignedOut,
+    /// GitHub's API rate limit (primary or secondary) was reached.
+    RateLimited,
 }
 
 /// The most of a pull request's title that is kept, in characters.
@@ -782,6 +784,8 @@ fn pr_view_command(program: &OsStr, dir: &Path, account: Option<&AsAccount>) -> 
 fn after_failure(code: Option<i32>, complained: &str) -> PullRequestLook {
     if says_there_is_none(complained) {
         PullRequestLook::None
+    } else if github::looks_like_rate_limit(complained) {
+        PullRequestLook::RateLimited
     } else if code == Some(4) || signed_out(complained) {
         PullRequestLook::SignedOut
     } else {
@@ -1151,6 +1155,12 @@ mod tests {
             after_failure(Some(1), "To get started with GitHub CLI, please run:  gh auth login"),
             PullRequestLook::SignedOut
         );
+        // Rate limit exceeded.
+        assert_eq!(
+            after_failure(Some(1), "HTTP 403: API rate limit exceeded for user ID 123."),
+            PullRequestLook::RateLimited
+        );
+        assert_eq!(after_failure(Some(1), "HTTP 429: Too Many Requests"), PullRequestLook::RateLimited);
         // Anything else: it could not tell this time.
         for said in ["error connecting to api.github.com", "HTTP 502: Bad Gateway", ""] {
             assert_eq!(after_failure(Some(1), said), PullRequestLook::Unknown, "{said}");

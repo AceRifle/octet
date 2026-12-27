@@ -821,6 +821,8 @@ impl Engine {
                 muted: false,
                 failed_over_from: None,
                 last_turn_completed_at: None,
+                compacting_since: None,
+                remote_helpers: Vec::new(),
             };
             let id = meta.id.clone();
             self.threads.insert(
@@ -852,6 +854,8 @@ impl Engine {
             text: prompt,
             attachments: Vec::new(),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         if let Err(err) = self.message(NOBODY, id.clone(), message) {
             self.run_failed(&id, &format!("{err:#}"));
@@ -1492,6 +1496,8 @@ mod tests {
                     muted: false,
                     failed_over_from: None,
                     last_turn_completed_at: None,
+                    compacting_since: None,
+                    remote_helpers: Vec::new(),
                     created_at: now,
                     updated_at: now,
                 },

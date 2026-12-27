@@ -7,6 +7,7 @@ description = "Octet's per-thread runner: owns one thread's vendor CLI and write
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 octet-accounts.workspace = true
 octet-backend.workspace = true
 octet-core.workspace = true

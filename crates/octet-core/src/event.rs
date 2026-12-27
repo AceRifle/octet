@@ -48,6 +48,12 @@ pub enum EventKind {
         /// it always was) for the user's own messages.
         #[serde(default, skip_serializing_if = "is_false")]
         by_octet: bool,
+        /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_thread: Option<String>,
+        /// Title of the sending thread at the time it sent the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_title: Option<String>,
     },
     /// A streamed fragment of the answer (live only).
     AssistantDelta {
@@ -255,6 +261,15 @@ pub enum EventKind {
         #[serde(default)]
         started: bool,
     },
+    /// A non-blocking mid-turn notice sent by the AI (`notify_user` tool;
+    /// capability `notify_user`). Appended to the thread's log without pausing
+    /// or ending the turn. A reader from before this skips it (`Unknown`).
+    AgentNotice {
+        title: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        urgent: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -350,7 +365,14 @@ impl EventKind {
 
     /// A message the user typed.
     pub fn said(text: impl Into<String>, steer: bool, attachments: Vec<Attachment>) -> Self {
-        EventKind::UserMessage { text: text.into(), steer, attachments, by_octet: false }
+        EventKind::UserMessage {
+            text: text.into(),
+            steer,
+            attachments,
+            by_octet: false,
+            from_thread: None,
+            from_title: None,
+        }
     }
 
     /// Streaming fragments are forwarded to open windows but never stored.
@@ -780,6 +802,8 @@ mod tests {
                 steer: true,
                 attachments: Vec::new(),
                 by_octet: false,
+                from_thread: None,
+                from_title: None,
             },
         };
         let text = serde_json::to_string(&event).unwrap();
@@ -794,6 +818,8 @@ mod tests {
             steer: false,
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(
             serde_json::to_value(&kind).unwrap(),
@@ -806,8 +832,33 @@ mod tests {
             steer: false,
             attachments: Vec::new(),
             by_octet: true,
+            from_thread: None,
+            from_title: None,
         };
         assert_eq!(serde_json::to_value(&own).unwrap()["by_octet"], true);
+        // A message from another thread carries its attribution; user messages omit it.
+        let attributed = EventKind::UserMessage {
+            text: "Finished part A".into(),
+            steer: false,
+            attachments: Vec::new(),
+            by_octet: false,
+            from_thread: Some("t-worker".into()),
+            from_title: Some("Worker A".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&attributed).unwrap(),
+            serde_json::json!({
+                "type": "user_message",
+                "text": "Finished part A",
+                "steer": false,
+                "from_thread": "t-worker",
+                "from_title": "Worker A",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<EventKind>(serde_json::to_value(&attributed).unwrap()).unwrap(),
+            attributed
+        );
         // A limit that does not pass by itself says so; other errors as before.
         let lasting = EventKind::Error { message: "no credit".into(), kind: ErrorKind::Limit, lasting: true };
         assert_eq!(serde_json::to_value(&lasting).unwrap()["lasting"], true);
@@ -831,13 +882,56 @@ mod tests {
                 text: "hi".into(),
                 steer: false,
                 attachments: Vec::new(),
-                by_octet: false
+                by_octet: false,
+                from_thread: None,
+                from_title: None,
             }
         );
         // Without files it is written as it always was.
         assert_eq!(
             serde_json::to_value(&old).unwrap(),
             serde_json::json!({ "type": "user_message", "text": "hi", "steer": false })
+        );
+    }
+
+    #[test]
+    fn agent_notice_round_trips_and_omits_false_urgent() {
+        let plain = EventKind::AgentNotice {
+            title: "Build ready".into(),
+            text: "Preview running on localhost:5173.".into(),
+            urgent: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({
+                "type": "agent_notice",
+                "title": "Build ready",
+                "text": "Preview running on localhost:5173.",
+            })
+        );
+        let parsed: EventKind = serde_json::from_str(
+            r#"{"type":"agent_notice","title":"Build ready","text":"Preview running on localhost:5173."}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, plain);
+
+        let urgent = EventKind::AgentNotice {
+            title: "CI failed".into(),
+            text: "Needs a quick look.".into(),
+            urgent: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&urgent).unwrap(),
+            serde_json::json!({
+                "type": "agent_notice",
+                "title": "CI failed",
+                "text": "Needs a quick look.",
+                "urgent": true,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<EventKind>(serde_json::to_value(&urgent).unwrap()).unwrap(),
+            urgent
         );
     }
 

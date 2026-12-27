@@ -248,6 +248,13 @@ export const VOICE = table("voice", {
     title: "Your own words",
     about: "Names and terms Octet should recognise, such as Octet, Codex or the names of your projects. One per line.",
   },
+  cleanup: {
+    title: "Clean up grammar and spelling",
+    about:
+      "After dictation finishes, tidy punctuation, capitalization and technical terms with a small model. You can undo back to the raw words.",
+    needs: "voice_cleanup",
+    words: "grammar spelling punctuation tidy polish dictation cleanup",
+  },
   microphone: { title: "Microphone", about: "The microphone Octet listens through.", only: "computer" },
   tryIt: { title: "Try it", about: "Say something to hear how well you are understood. It is put into no message." },
 });

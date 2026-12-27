@@ -16,8 +16,9 @@
 //!   browser (the tools then say so). The engine decides whether a call may
 //!   run, asks the user when the thread's mode says so, and marks the page's
 //!   text as the page's; this only passes the calls on.
-//! - The four `server_*` tools run a command on one of the project's
-//!   servers, or send or fetch a file there (see [`server_tools`]). Only a
+//! - The five `server_*` tools run a command on one of the project's
+//!   servers, send or fetch a file, or sync this thread's workspace there
+//!   (see [`server_tools`]). Only a
 //!   thread whose project has a server is handed them. The engine asks the
 //!   person and uses the server's key itself; the AI never sees the key.
 //! - The two `secret_*` tools list the person's named secrets and run a
@@ -34,16 +35,21 @@
 //!   (`thread_list`, `thread_read`, `thread_diff`); threads that may act
 //!   also get `thread_create`, `thread_send` and `thread_stop`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
+use octet_connect::Machine;
 use octet_core::event::{EventKind, StopReason};
+use octet_core::model::{Account, AgentInfo, Isolation, LibraryKind, PermissionMode, RemoteHelper, Target};
 use octet_core::paths::Paths;
-use octet_core::proto::Notification;
-use octet_engine::client::Notifications;
+use octet_core::proto::{GithubRepository, Notification, ProjectInfo, ThreadSnapshot};
+use octet_engine::client::{NewThread, Notifications};
 use octet_engine::Client;
+use octet_routing::agents::{self, Agent, Source};
+use octet_routing::resolve::{resolve_choice, with_effort, Choice};
 use octet_routing::skills::{self, Skill};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -112,6 +118,7 @@ pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> 
                 // usable, and its list of tools is fixed when it starts.
                 tools.extend(secret_tools());
                 tools.push(ask_tool());
+                tools.push(notify_user_tool());
                 tools.extend(crate::mcp_threads::thread_tools(thread_is_read_only(paths, &thread).await));
                 Ok(json!({ "tools": tools }))
             }
@@ -267,18 +274,27 @@ async fn load_skill(paths: &Paths, thread: &str, name: Option<String>) -> Result
 /// or "ask Gemini" can be turned into a call.
 async fn delegate_tool(paths: &Paths, thread: &str) -> Value {
     let mut description = String::from(
-        "Hand a task to a sub-agent: a separate AI session, possibly on another model or provider, that \
-         works on its own in the same project folder and reports back once. Its final message is \
-         returned to you; it cannot ask you or the user anything while it works, so give it everything \
-         it needs in `prompt`.\n\n\
+        "Hand a task to a sub-agent: a separate AI session, possibly on another model, provider, or \
+         another computer in your Octet Connect, that works on its own and reports back once. Its \
+         final message is returned to you; it cannot ask you or the user anything while it works, so \
+         give it everything it needs in `prompt`.\n\n\
          Use it when a separate session would do part of the work better (a focused search or review, \
-         or work that suits another model or one of the agents below), and whenever the user, or \
-         instructions the user wrote (AGENTS.md, CLAUDE.md, a skill, an agent file), ask for a \
-         sub-agent, for a named agent, or for another model. Do small tasks yourself.",
+         or work that suits another model, another computer, or one of the agents below), and \
+         whenever the user, or instructions the user wrote (AGENTS.md, CLAUDE.md, a skill, an agent \
+         file), ask for a sub-agent, for a named agent, or for another model. Do small tasks yourself.\n\n\
+         For `agent`, you may pass an exact agent name or a descriptive role phrase (such as \
+         \"website reviewer\") and Octet will match it against available agents' names, descriptions, \
+         and `paths`. Agents with `paths:` are file-scoped specialists; when changed files exist in \
+         this thread, Octet marks them `[matches changed files]` or `[no matching changed files]` so \
+         you can run relevant specialists and skip irrelevant ones.",
     );
     if let Ok(listing) = listing(paths, thread).await {
         description.push_str(&listing);
     }
+    delegate_tool_schema(description)
+}
+
+fn delegate_tool_schema(description: String) -> Value {
     json!({
         "name": octet_backend::DELEGATE_TOOL,
         "title": "Start a sub-agent",
@@ -292,7 +308,7 @@ async fn delegate_tool(paths: &Paths, thread: &str) -> Value {
                 },
                 "agent": {
                     "type": "string",
-                    "description": "Optional. The name of an agent from the list in this tool's description.",
+                    "description": "Optional. The exact name of an agent from the list in this tool's description, or a descriptive role name (like \"website reviewer\") to match against available agents' names, descriptions, and paths.",
                 },
                 "model": {
                     "type": "string",
@@ -301,6 +317,14 @@ async fn delegate_tool(paths: &Paths, thread: &str) -> Value {
                 "effort": {
                     "type": "string",
                     "description": "Optional. How hard the model should think, where it has such a setting: low, medium, high.",
+                },
+                "machine": {
+                    "type": "string",
+                    "description": "Optional. Name or ID of another computer in your Octet Connect to run this sub-agent on (e.g. a Mac for iOS or a Linux box for builds). Leave out for this computer.",
+                },
+                "project_dir": {
+                    "type": "string",
+                    "description": "Optional. Folder path on the target remote machine (used when `machine` is set; if omitted, Octet checks linked projects for the same repo on that machine or uses a matching folder name).",
                 },
             },
             "required": ["prompt"],
@@ -488,15 +512,41 @@ fn browser_tools() -> Vec<Value> {
     ]
 }
 
+fn format_agents_section(agents: &[AgentInfo], changed_files: &[&str]) -> String {
+    let mut out = String::from("\n\nAgents:\n");
+    for agent in agents {
+        let access = if agent.read_only { "read-only" } else { "can change files" };
+        let scope = if agent.paths.is_empty() {
+            access.to_string()
+        } else {
+            format!("{access}, paths: {}", agent.paths.join(", "))
+        };
+        let match_hint = match agents::agent_matches_files(agent, changed_files) {
+            Some(true) => " [matches changed files]",
+            Some(false) => " [no matching changed files]",
+            None => "",
+        };
+        out.push_str(&format!("- {} ({scope}){match_hint}: {}\n", agent.name, agent.description));
+    }
+    out
+}
+
 async fn listing(paths: &Paths, thread: &str) -> Result<String> {
     let (client, _) = octet_engine::connect(paths).await?;
-    let project_dir =
-        client.threads(true).await?.into_iter().find(|t| t.meta.id == thread).map(|t| t.meta.project_dir);
-    let mut out = String::from("\n\nAgents:\n");
-    for agent in client.agents(project_dir.as_deref()).await? {
-        let access = if agent.read_only { "read-only" } else { "can change files" };
-        out.push_str(&format!("- {} ({access}): {}\n", agent.name, agent.description));
-    }
+    let caller = client.threads(true).await?.into_iter().find(|t| t.meta.id == thread);
+    let project_dir = caller.as_ref().map(|t| t.meta.project_dir.clone());
+    let no_project = caller.as_ref().is_some_and(|t| t.meta.no_project);
+    let changed_paths: Vec<String> = if no_project {
+        Vec::new()
+    } else {
+        match tokio::time::timeout(Duration::from_secs(2), client.diff(thread)).await {
+            Ok(Ok(diff)) => diff.files.into_iter().map(|file| file.path).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let changed_refs: Vec<&str> = changed_paths.iter().map(String::as_str).collect();
+    let listed_agents = client.agents(project_dir.as_deref()).await?;
+    let mut out = format_agents_section(&listed_agents, &changed_refs);
     out.push_str("\nModels:\n");
     for catalog in client.catalog(false).await? {
         let models: Vec<&str> = catalog.models.iter().map(|model| model.id.as_str()).collect();
@@ -514,7 +564,36 @@ async fn listing(paths: &Paths, thread: &str) -> Result<String> {
             settings.router_tiers.iter().map(|(name, target)| format!("tier/{name} -> {target}")).collect();
         out.push_str(&format!("- Tiers: {}\n", tiers.join(", ")));
     }
+    // Non-blocking peek at other Octet Connect machines when joined.
+    if octet_connect::files::read_joined(paths).ok().flatten().is_some() {
+        if let Ok(Ok(arrived)) =
+            tokio::time::timeout(Duration::from_secs(2), crate::reach::arrive(paths)).await
+        {
+            out.push_str(&format_machines_section(&arrived.machines, &arrived.joined.device));
+        }
+    }
     Ok(out)
+}
+
+fn format_machines_section(machines: &[Machine], self_device: &str) -> String {
+    let others: Vec<&Machine> = machines.iter().filter(|m| m.id != self_device).collect();
+    if others.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nMachines:\n");
+    for machine in others {
+        let state = if machine.online {
+            if machine.closed {
+                "online, closed"
+            } else {
+                "online"
+            }
+        } else {
+            "offline"
+        };
+        out.push_str(&format!("- {} ({state})\n", machine.name));
+    }
+    out
 }
 
 /// Whether the thread's project has a server: only then are the server
@@ -610,6 +689,28 @@ Octet asks the user first and signs in with the server's key for you; you never 
             &["server", "from", "to"],
             false,
         ),
+        server_tool(
+            "server_sync",
+            "Sync workspace to a server",
+            "Packs this thread's workspace into a tar.gz archive (skipping .git, .env*, symlinks, and heavy build \
+folders like node_modules and target), uploads and extracts it on one of the project's servers, and optionally runs a \
+shell command there. Octet asks the user first and signs in with the server's key for you; you never see the key.",
+            json!({
+                "server": server,
+                "remote_dir": { "type": "string",
+                                "description": "Optional. Destination folder on the server; defaults to `.octet-offload/<project>` relative to the user's home there." },
+                "exclude": { "type": "array", "items": { "type": "string" },
+                             "description": "Optional. Extra file or folder names or relative prefixes to skip on top of built-in defaults (.git, .octet, .env*, node_modules, target, dist, .next, build, out, __pycache__, .venv, venv, .turbo, .cache, *.log)." },
+                "command": { "type": "string",
+                             "description": "Optional. Shell command to run inside `remote_dir` right after extracting (for example, `cargo test --workspace`); returns exit code and the last 64 KiB of stdout and stderr." },
+                "clean": { "type": "boolean",
+                           "description": "Optional, false when left out. If true, removes existing files inside `remote_dir` before extracting (refused for `/`, `~`, `.`, `..`, or shallow roots)." },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600,
+                                  "description": "Optional, 300 when left out. Seconds before the remote extract and optional command are ended." },
+            }),
+            &["server"],
+            false,
+        ),
     ]
 }
 
@@ -696,6 +797,30 @@ fn ask_tool() -> Value {
     })
 }
 
+/// Non-blocking mid-turn progress note / alert (`notify_user`). Offered to
+/// every thread, including read-only threads.
+fn notify_user_tool() -> Value {
+    json!({
+        "name": octet_backend::NOTIFY_USER_TOOL,
+        "title": "Notify the user",
+        "description": "Sends a non-blocking mid-work progress note or alert to the user (on desktop and phone) \
+    and logs it in the conversation without pausing or ending your turn. Use sparingly for meaningful milestones, \
+    blockers, or previews; use `ask` instead when you need an answer from the user.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": { "type": "string", "description": "The short note to show the user (up to 1000 characters)." },
+                "title": { "type": "string", "description": "Optional. A short heading for the notice; defaults to the thread title." },
+                "urgent": { "type": "boolean", "description": "Optional, false when left out. Set true only when this needs attention even if routine alerts are silenced." },
+            },
+            "required": ["message"],
+            "additionalProperties": false,
+        },
+        "annotations": { "title": "Notify the user", "readOnlyHint": true, "destructiveHint": false,
+                         "openWorldHint": false },
+    })
+}
+
 /// One `tools/call`. Problems are told to the AI as a failed tool result, so
 /// that it can tell the user or try differently.
 async fn call(
@@ -742,6 +867,16 @@ async fn call(
             let (client, _) = octet_engine::connect(paths).await?;
             return client.ask_tool(thread, arguments.clone()).await;
         }
+        if params["name"] == octet_backend::NOTIFY_USER_TOOL {
+            let Some(message) = text("message") else {
+                bail!("A notification needs a message: pass it as `message`.");
+            };
+            let title = text("title");
+            let urgent = arguments["urgent"].as_bool().unwrap_or(false);
+            let (client, _) = octet_engine::connect(paths).await?;
+            client.notify_user(thread, title.as_deref(), &message, urgent).await?;
+            return Ok(("Notification sent to the user.".into(), false));
+        }
         if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::THREAD_TOOLS.contains(name))
         {
             return crate::mcp_threads::call_thread_tool(paths, thread, tool, params, id, running, out).await;
@@ -753,13 +888,33 @@ async fn call(
             bail!("This thread cannot start sub-agents.");
         }
         let Some(prompt) = text("prompt") else { bail!("A sub-agent needs a task: pass it as `prompt`.") };
+        let progress = params["_meta"]["progressToken"].clone();
+
+        if let Some(wanted_machine) = text("machine") {
+            if let Some(remote) = crate::reach::connect_machine(paths, &wanted_machine, false).await? {
+                return delegate_remote(
+                    paths,
+                    thread,
+                    remote,
+                    text("agent"),
+                    text("model"),
+                    text("effort"),
+                    text("project_dir"),
+                    &prompt,
+                    id,
+                    &progress,
+                    running,
+                    out,
+                )
+                .await;
+            }
+        }
 
         let (client, mut notifications) = octet_engine::connect(paths).await?;
         let child =
             client.delegate(thread, text("agent"), text("model"), text("effort"), &prompt).await?.meta.id;
         let key = id.to_string();
         lock(running).insert(key.clone(), RunningTarget { thread: child.clone(), machine: None });
-        let progress = params["_meta"]["progressToken"].clone();
         let report = watch(paths, client, &mut notifications, &child, &progress, out).await;
         lock(running).remove(&key);
         report
@@ -769,6 +924,531 @@ async fn call(
         Err(err) => (format!("{err:#}"), true),
     };
     json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delegate_remote(
+    paths: &Paths,
+    thread: &str,
+    mut remote: crate::reach::RemoteConn,
+    requested_agent: Option<String>,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    requested_project_dir: Option<String>,
+    prompt: &str,
+    id: &Value,
+    progress: &Value,
+    running: &Running,
+    out: &Out,
+) -> Result<(String, bool)> {
+    let (local_client, _) = octet_engine::connect(paths).await?;
+    let caller = local_client
+        .threads(true)
+        .await?
+        .into_iter()
+        .find(|t| t.meta.id == thread)
+        .ok_or_else(|| anyhow!("Could not find the calling thread `{thread}`."))?;
+    if caller.meta.read_only {
+        bail!("This thread may only look, so it cannot delegate to another computer.");
+    }
+    if caller.meta.parent.is_some() {
+        bail!("A sub-agent cannot start sub-agents of its own.");
+    }
+
+    let remote_id = remote.machine_id.clone();
+    let remote_name = remote.machine_name.clone();
+
+    // 1. Resolve the project directory on the remote computer.
+    let remote_project_dir = match requested_project_dir {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let local_projects = local_client.project_list().await.unwrap_or_default();
+            let remote_projects = match remote.client.project_list().await {
+                Ok(projects) => projects,
+                Err(_) => projects_from_threads(&remote.client.threads(true).await.unwrap_or_default()),
+            };
+            resolve_remote_project_dir(
+                &caller.meta.project_dir,
+                caller.meta.no_project,
+                remote.client.can("no_project"),
+                &local_projects,
+                &remote_projects,
+                &remote_name,
+            )?
+        }
+    };
+
+    // 2. Resolve agent instructions (remote first, local fallback) and model/effort/account on remote.
+    let local_settings = local_client.settings().await.ok();
+    let remote_settings = remote.client.settings().await.ok();
+    let project_opt = (!remote_project_dir.as_os_str().is_empty()).then_some(remote_project_dir.as_path());
+    let (resolved_agent, agent_model_setting) = resolve_remote_agent(
+        paths,
+        &caller,
+        local_settings.as_ref(),
+        &remote.client,
+        project_opt,
+        requested_agent.as_deref(),
+    )
+    .await?;
+
+    let (profile, target, account) = resolve_remote_model(
+        &remote.client,
+        &remote_name,
+        remote_settings.as_ref(),
+        local_settings.as_ref(),
+        resolved_agent.as_ref(),
+        agent_model_setting.as_deref(),
+        requested_model,
+        requested_effort,
+    )
+    .await?;
+
+    let role = resolved_agent.as_ref().map_or("sub-agent", |agent| agent.name.as_str());
+    let read_only = resolved_agent.as_ref().is_some_and(|agent| agent.read_only);
+    let permission = if read_only { PermissionMode::Plan } else { caller.meta.permission };
+
+    // 3. Ask the local engine for first-time per-(thread, machine) approval before mutating remote state.
+    let summary = format!("Delegate {role} to {remote_name}");
+    let folder_display = if remote_project_dir.as_os_str().is_empty() {
+        "(no project)".to_string()
+    } else {
+        remote_project_dir.display().to_string()
+    };
+    let preview = clip_chars(prompt.trim(), 240);
+    let detail = format!("Machine: {remote_name}\nAgent: {role}\nFolder: {folder_display}\n\n{preview}");
+    local_client.approve_remote_delegate(thread, &remote_id, &remote_name, &summary, &detail).await?;
+
+    // 4. Create the remote thread, send the sub-agent brief, and register on the local parent.
+    let title = format!("{role}: {}", title_from(prompt));
+    let isolation =
+        if remote_project_dir.as_os_str().is_empty() { Isolation::Folder } else { caller.meta.isolation };
+    let created = remote
+        .client
+        .start_thread_with_title(
+            NewThread {
+                project_dir: remote_project_dir,
+                target,
+                account,
+                permission: Some(permission),
+                profile,
+                isolation: Some(isolation),
+            },
+            Some(title.clone()),
+        )
+        .await?;
+    let remote_thread_id = created.meta.id.clone();
+    let brief_text = agents::brief(resolved_agent.as_ref(), prompt);
+    remote.client.send(&remote_thread_id, &brief_text).await?;
+
+    if local_client.can("remote_delegate") {
+        let _ = local_client
+            .register_remote_helper(
+                thread,
+                RemoteHelper {
+                    machine_id: remote_id.clone(),
+                    machine_name: remote_name.clone(),
+                    thread_id: remote_thread_id.clone(),
+                    agent: resolved_agent.as_ref().map(|agent| agent.name.clone()),
+                    title,
+                },
+            )
+            .await;
+    }
+
+    // 5. Track for cancellation, watch until completion, and prefix the report.
+    let key = id.to_string();
+    lock(running)
+        .insert(key.clone(), RunningTarget { thread: remote_thread_id.clone(), machine: Some(remote_id) });
+    let report = watch_from(
+        paths,
+        remote.client,
+        &mut remote.notifications,
+        &remote_thread_id,
+        WatchOptions {
+            start_seq: 0,
+            subject: "sub-agent",
+            machine: Some(&remote_name),
+            awaiting_user_message: None,
+        },
+        progress,
+        out,
+    )
+    .await;
+    lock(running).remove(&key);
+    let (reply, failed) = report?;
+    Ok((format!("[on {remote_name}] {reply}"), failed))
+}
+
+fn projects_from_threads(threads: &[ThreadSnapshot]) -> Vec<ProjectInfo> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for t in threads {
+        if t.meta.no_project || t.meta.project_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let key = normalize_path_key(&t.meta.project_dir);
+        if seen.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(ProjectInfo {
+            dir: t.meta.project_dir.clone(),
+            name: None,
+            pinned: false,
+            exists: true,
+            check: None,
+            repository: None,
+            remote: None,
+            over_ssh: false,
+            github_account: None,
+            files_removable: false,
+        });
+    }
+    out
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn folder_name(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.ends_with(':'))
+        .map(str::to_string)
+}
+
+fn same_repo(a: &GithubRepository, b: &GithubRepository) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host)
+        && a.owner.eq_ignore_ascii_case(&b.owner)
+        && a.name.eq_ignore_ascii_case(&b.name)
+}
+
+fn resolve_remote_project_dir(
+    caller_project_dir: &Path,
+    caller_no_project: bool,
+    remote_can_no_project: bool,
+    local_projects: &[ProjectInfo],
+    remote_projects: &[ProjectInfo],
+    remote_name: &str,
+) -> Result<PathBuf> {
+    if caller_no_project {
+        if remote_can_no_project {
+            return Ok(PathBuf::new());
+        }
+        bail!(
+            "This thread has no project folder, and {remote_name} requires a `project_dir`. \
+             Pass `project_dir` with a folder path on {remote_name}."
+        );
+    }
+
+    let caller_key = normalize_path_key(caller_project_dir);
+    let local_info = local_projects.iter().find(|p| normalize_path_key(&p.dir) == caller_key);
+    let local_repo = local_info.and_then(|p| p.repository.as_ref());
+    let local_folder = folder_name(caller_project_dir);
+    let local_custom_name =
+        local_info.and_then(|p| p.name.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+
+    let candidates: Vec<&ProjectInfo> = {
+        let existing: Vec<&ProjectInfo> = remote_projects.iter().filter(|p| p.exists).collect();
+        if existing.is_empty() {
+            remote_projects.iter().collect()
+        } else {
+            existing
+        }
+    };
+
+    // 1. Prefer an exact GitHub repository match.
+    if let Some(repo) = local_repo {
+        let repo_matches: Vec<&ProjectInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|p| p.repository.as_ref().is_some_and(|r| same_repo(r, repo)))
+            .collect();
+        if repo_matches.len() == 1 {
+            return Ok(repo_matches[0].dir.clone());
+        }
+        if repo_matches.len() > 1 {
+            if let Some(ref want_folder) = local_folder {
+                let narrowed: Vec<&ProjectInfo> = repo_matches
+                    .iter()
+                    .copied()
+                    .filter(|p| folder_name(&p.dir).is_some_and(|f| f.eq_ignore_ascii_case(want_folder)))
+                    .collect();
+                if narrowed.len() == 1 {
+                    return Ok(narrowed[0].dir.clone());
+                }
+            }
+            let listed: Vec<String> = repo_matches.iter().map(|p| p.dir.display().to_string()).collect();
+            bail!(
+                "Multiple folders on {remote_name} match repository {}/{}: {}. Pass `project_dir` to pick one.",
+                repo.owner,
+                repo.name,
+                listed.join(", ")
+            );
+        }
+    }
+
+    // 2. Fall back to a matching folder name (or project display name).
+    if let Some(ref want_folder) = local_folder {
+        let folder_matches: Vec<&ProjectInfo> = candidates
+            .iter()
+            .copied()
+            .filter(|p| {
+                folder_name(&p.dir).is_some_and(|f| f.eq_ignore_ascii_case(want_folder))
+                    || local_custom_name.is_some_and(|n| {
+                        p.name.as_deref().is_some_and(|rn| rn.trim().eq_ignore_ascii_case(n))
+                    })
+            })
+            .collect();
+        if folder_matches.len() == 1 {
+            return Ok(folder_matches[0].dir.clone());
+        }
+        if folder_matches.len() > 1 {
+            let listed: Vec<String> = folder_matches.iter().map(|p| p.dir.display().to_string()).collect();
+            bail!(
+                "Multiple folders named `{want_folder}` exist on {remote_name}: {}. Pass `project_dir` to pick one.",
+                listed.join(", ")
+            );
+        }
+    }
+
+    if candidates.is_empty() {
+        bail!(
+            "Could not find a matching project on {remote_name} (no known projects there yet). \
+             Pass `project_dir` with the folder path on {remote_name}."
+        );
+    }
+    let known: Vec<String> = candidates
+        .iter()
+        .take(15)
+        .map(|p| match &p.repository {
+            Some(repo) => format!("{} ({}/{})", p.dir.display(), repo.owner, repo.name),
+            None => p.dir.display().to_string(),
+        })
+        .collect();
+    bail!(
+        "Could not automatically match this project on {remote_name}. Pass `project_dir` with the folder path on \
+         {remote_name}. Known projects on {remote_name}: {}.",
+        known.join(", ")
+    )
+}
+
+enum PickedAgent<'a> {
+    Remote(&'a AgentInfo),
+    Local(&'a Agent),
+}
+
+fn pick_remote_or_local_agent<'a>(
+    remote_agents: &'a [AgentInfo],
+    local_agents: &'a [Agent],
+    wanted: &str,
+) -> Result<PickedAgent<'a>> {
+    let mut combined: Vec<AgentInfo> = remote_agents.to_vec();
+    for local in local_agents {
+        if !combined.iter().any(|existing| agents::same(&existing.name, &local.name)) {
+            combined.push(local.info(None));
+        }
+    }
+    if let Some(matched) = agents::find_info(&combined, wanted) {
+        if let Some(remote) = remote_agents.iter().find(|a| agents::same(&a.name, &matched.name)) {
+            return Ok(PickedAgent::Remote(remote));
+        }
+        if let Some(local) = local_agents.iter().find(|a| agents::same(&a.name, &matched.name)) {
+            return Ok(PickedAgent::Local(local));
+        }
+    }
+    bail!("There is no agent called `{wanted}`. {}", agents::describe_available_info(&combined))
+}
+
+async fn resolve_remote_agent(
+    paths: &Paths,
+    caller: &ThreadSnapshot,
+    local_settings: Option<&octet_core::proto::Settings>,
+    remote_client: &Client,
+    remote_project_dir: Option<&Path>,
+    requested_agent: Option<&str>,
+) -> Result<(Option<Agent>, Option<String>)> {
+    let Some(wanted) = requested_agent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+
+    let removed_local = local_settings.map(|s| s.removed_builtins.agents.clone()).unwrap_or_default();
+    let local_project = (!caller.meta.no_project).then_some(caller.meta.project_dir.as_path());
+    let local_agents = agents::load(local_project, &paths.agents_dir(), &removed_local);
+
+    let remote_agents = remote_client.agents(remote_project_dir).await.unwrap_or_default();
+    match pick_remote_or_local_agent(&remote_agents, &local_agents, wanted)? {
+        PickedAgent::Remote(info) => {
+            let model_setting = info.model_setting.clone().filter(|m| !m.trim().is_empty());
+            let instructions = if remote_client.can("library_edit") {
+                remote_client
+                    .library_read(LibraryKind::Agent, &info.name, remote_project_dir)
+                    .await
+                    .map(|item| item.body)
+                    .ok()
+            } else {
+                None
+            }
+            .or_else(|| {
+                local_agents
+                    .iter()
+                    .find(|a| agents::same(&a.name, &info.name))
+                    .map(|a| a.instructions.clone())
+            })
+            .unwrap_or_default();
+            let agent = Agent {
+                name: info.name.clone(),
+                description: info.description.clone(),
+                model: info.model.clone(),
+                effort: info.effort.clone(),
+                read_only: info.read_only,
+                paths: info.paths.clone(),
+                instructions,
+                source: match info.source.as_str() {
+                    "project" => Source::Project,
+                    "user" => Source::User,
+                    _ => Source::BuiltIn,
+                },
+            };
+            Ok((Some(agent), model_setting))
+        }
+        PickedAgent::Local(local) => Ok((Some(local.clone()), None)),
+    }
+}
+
+fn resolve_router_tier<'a>(tiers: &'a BTreeMap<String, String>, raw: &str) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("tier/") {
+        trimmed[5..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+    tiers
+        .iter()
+        .find(|(tier, _)| tier.eq_ignore_ascii_case(stripped))
+        .map(|(_, target)| target.trim())
+        .filter(|target| !target.is_empty())
+}
+
+fn pick_remote_account(accounts: &[Account], provider: &str) -> Option<String> {
+    let now = chrono::Utc::now();
+    accounts
+        .iter()
+        .find(|a| a.provider == provider && a.is_available(now))
+        .or_else(|| accounts.iter().find(|a| a.provider == provider))
+        .map(|a| a.id.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_remote_model(
+    remote_client: &Client,
+    remote_name: &str,
+    remote_settings: Option<&octet_core::proto::Settings>,
+    local_settings: Option<&octet_core::proto::Settings>,
+    agent: Option<&Agent>,
+    agent_model_setting: Option<&str>,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+) -> Result<(Option<String>, Option<Target>, Option<String>)> {
+    let resolve_tier = |raw: String| -> String {
+        remote_settings
+            .and_then(|s| resolve_router_tier(&s.router_tiers, &raw))
+            .or_else(|| local_settings.and_then(|s| resolve_router_tier(&s.router_tiers, &raw)))
+            .map(str::to_string)
+            .unwrap_or(raw)
+    };
+    let chosen = requested_model
+        .map(resolve_tier)
+        .or_else(|| agent_model_setting.map(|s| resolve_tier(s.to_string())));
+    let effort = requested_effort.or_else(|| agent.and_then(|a| a.effort.clone()));
+
+    let remote_catalogs = remote_client.catalog(false).await?;
+    let remote_profiles = remote_client.profiles().await.unwrap_or_default();
+
+    let choice = match chosen {
+        Some(text) => Some(resolve_choice(&remote_catalogs, &remote_profiles, &text)?),
+        None => agent
+            .and_then(|a| a.model.as_deref())
+            .and_then(|text| resolve_choice(&remote_catalogs, &remote_profiles, text).ok()),
+    };
+
+    match choice {
+        Some(Choice::Profile(alias)) => Ok((Some(alias), None, None)),
+        Some(Choice::Target(target)) => {
+            let target = with_effort(target, &remote_catalogs, effort.as_deref());
+            let remote_accounts = remote_client.accounts().await.unwrap_or_default();
+            let account = pick_remote_account(&remote_accounts, &target.provider);
+            if account.is_none() {
+                bail!("No {} account is connected on {remote_name}.", target.provider);
+            }
+            Ok((None, Some(target), account))
+        }
+        None => {
+            if let Some(ref wanted_effort) = effort {
+                if let Ok(defaults) = remote_client.defaults().await {
+                    if defaults.profile.is_none() {
+                        let target = with_effort(defaults.target, &remote_catalogs, Some(wanted_effort));
+                        return Ok((None, Some(target), defaults.account));
+                    }
+                    return Ok((defaults.profile, None, None));
+                }
+            }
+            // Let the remote engine pick its own valid default target/account.
+            Ok((None, None, None))
+        }
+    }
+}
+
+fn title_from(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("New thread");
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        clipped.push('…');
+    }
+    clipped
 }
 
 /// Options for watching a local or remote thread until its turn completes.
@@ -1002,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn the_four_server_tools_are_described_and_say_the_key_is_not_seen() {
+    fn the_five_server_tools_are_described_and_say_the_key_is_not_seen() {
         let tools = server_tools();
         let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(names, octet_backend::SERVER_TOOLS);
@@ -1018,6 +1698,13 @@ mod tests {
                 assert!(schema["description"].as_str().is_some_and(|text| !text.is_empty()), "{field}");
             }
         }
+        let sync = tools.iter().find(|tool| tool["name"] == "server_sync").unwrap();
+        assert_eq!(sync["inputSchema"]["required"], json!(["server"]));
+        let props = sync["inputSchema"]["properties"].as_object().unwrap();
+        for field in ["server", "remote_dir", "exclude", "command", "clean", "timeout_secs"] {
+            assert!(props.contains_key(field), "missing {field}");
+        }
+        assert!(sync["description"].as_str().unwrap().contains(".env*"));
     }
 
     #[test]
@@ -1070,6 +1757,20 @@ mod tests {
             for (field, schema) in schema["properties"].as_object().unwrap() {
                 assert!(schema["description"].as_str().is_some_and(|text| !text.is_empty()), "{field}");
             }
+        }
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn the_notify_user_tool_is_described_field_by_field() {
+        let tool = notify_user_tool();
+        assert_eq!(tool["name"], octet_backend::NOTIFY_USER_TOOL);
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("non-blocking"), "{description}");
+        assert!(description.contains("`ask`"), "{description}");
+        assert_eq!(tool["inputSchema"]["required"], json!(["message"]));
+        for (field, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+            assert!(schema["description"].as_str().is_some_and(|text| !text.is_empty()), "{field}");
         }
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
@@ -1158,5 +1859,213 @@ mod tests {
         let (msg, failed) =
             empty.note(&EventKind::TurnCompleted { stop: StopReason::Completed, usage: None }).unwrap();
         assert!(!failed && msg == "The thread finished without a report.", "{msg}");
+    }
+
+    #[test]
+    fn delegate_tool_schema_exposes_machine_and_project_dir_properties() {
+        let tool = delegate_tool_schema("Delegate work.".into());
+        assert_eq!(tool["name"], octet_backend::DELEGATE_TOOL);
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("machine"));
+        assert!(props.contains_key("project_dir"));
+        assert!(props["machine"]["description"].as_str().unwrap().contains("Octet Connect"));
+        assert!(props["project_dir"]["description"].as_str().unwrap().contains("remote machine"));
+        assert_eq!(tool["inputSchema"]["required"], json!(["prompt"]));
+    }
+
+    #[test]
+    fn format_machines_section_skips_self_and_marks_online_state() {
+        let m = |id: &str, name: &str, online: bool, closed: bool| Machine {
+            id: id.into(),
+            name: name.into(),
+            online,
+            version: String::new(),
+            capabilities: Vec::new(),
+            last_seen: None,
+            copy: false,
+            closed,
+        };
+        let machines = [
+            m("d-self", "Workstation", true, false),
+            m("d-mac", "Mac Studio", true, false),
+            m("d-box", "Build Box", false, false),
+            m("d-closed", "Laptop", true, true),
+        ];
+        let section = format_machines_section(&machines, "d-self");
+        assert!(!section.contains("Workstation"), "{section}");
+        assert!(section.contains("\nMachines:\n"), "{section}");
+        assert!(section.contains("- Mac Studio (online)\n"), "{section}");
+        assert!(section.contains("- Build Box (offline)\n"), "{section}");
+        assert!(section.contains("- Laptop (online, closed)\n"), "{section}");
+        assert_eq!(format_machines_section(&machines[..1], "d-self"), "");
+    }
+
+    #[test]
+    fn resolve_remote_project_dir_matches_repo_then_folder_and_lists_known_on_miss() {
+        let project = |dir: &str, repo: Option<(&str, &str)>| ProjectInfo {
+            dir: PathBuf::from(dir),
+            name: None,
+            pinned: false,
+            exists: true,
+            check: None,
+            repository: repo.map(|(owner, name)| GithubRepository {
+                host: "github.com".into(),
+                owner: owner.into(),
+                name: name.into(),
+            }),
+            remote: None,
+            over_ssh: false,
+            github_account: None,
+            files_removable: false,
+        };
+        let local = [project(r"C:\Users\dev\AI-Harness-App", Some(("AceRifle", "octet")))];
+        let remote_by_repo = [
+            project("/Users/dev/code/octet-ios", Some(("acerifle", "OCTET"))),
+            project("/Users/dev/code/other", Some(("acme", "other"))),
+        ];
+        // 1. GitHub repository match wins even when folder names differ.
+        let found = resolve_remote_project_dir(
+            Path::new(r"C:\Users\dev\AI-Harness-App"),
+            false,
+            true,
+            &local,
+            &remote_by_repo,
+            "Mac Studio",
+        )
+        .unwrap();
+        assert_eq!(found, PathBuf::from("/Users/dev/code/octet-ios"));
+
+        // 2. Folder name fallback matches cross-platform Windows -> POSIX paths.
+        let remote_by_folder =
+            [project("/Users/dev/src/ai-harness-app", None), project("/Users/dev/src/website", None)];
+        let found_folder = resolve_remote_project_dir(
+            Path::new(r"C:\Users\dev\AI-Harness-App"),
+            false,
+            true,
+            &[],
+            &remote_by_folder,
+            "Mac Studio",
+        )
+        .unwrap();
+        assert_eq!(found_folder, PathBuf::from("/Users/dev/src/ai-harness-app"));
+
+        // 3. No match produces a helpful error listing remote projects.
+        let remote_other = [project("/Users/dev/src/website", Some(("acme", "site")))];
+        let err = resolve_remote_project_dir(
+            Path::new(r"C:\Users\dev\AI-Harness-App"),
+            false,
+            true,
+            &[],
+            &remote_other,
+            "Mac Studio",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Pass `project_dir`"), "{err}");
+        assert!(err.contains("/Users/dev/src/website (acme/site)"), "{err}");
+
+        // 4. UTF-8 safe clipping and title extraction.
+        assert_eq!(clip_chars("héllo world", 5), "héllo…");
+        assert_eq!(clip_chars("short", 240), "short");
+        assert_eq!(title_from("\n  Run iOS simulator tests  \nsecond line"), "Run iOS simulator tests");
+    }
+
+    #[test]
+    fn format_agents_section_displays_paths_and_changed_file_annotations() {
+        let listed = vec![
+            AgentInfo {
+                name: "code-reviewer".into(),
+                description: "Reviews changes for bugs".into(),
+                read_only: true,
+                ..AgentInfo::default()
+            },
+            AgentInfo {
+                name: "ui-consistency".into(),
+                description: "Reviews website UI components".into(),
+                read_only: true,
+                paths: vec!["apps/desktop/src/**".into(), "*.tsx".into()],
+                ..AgentInfo::default()
+            },
+            AgentInfo {
+                name: "rust-auditor".into(),
+                description: "Audits Rust crates".into(),
+                read_only: false,
+                paths: vec!["crates/**/*.rs".into()],
+                ..AgentInfo::default()
+            },
+        ];
+
+        // When no changed files exist, paths are shown without match/mismatch hints.
+        let no_diff = format_agents_section(&listed, &[]);
+        assert!(no_diff.contains("- code-reviewer (read-only): Reviews changes for bugs\n"), "{no_diff}");
+        assert!(
+            no_diff.contains(
+                "- ui-consistency (read-only, paths: apps/desktop/src/**, *.tsx): Reviews website UI components\n"
+            ),
+            "{no_diff}"
+        );
+        assert!(!no_diff.contains("matches changed files"), "{no_diff}");
+
+        // With desktop TSX changes, ui-consistency matches and rust-auditor does not.
+        let with_diff = format_agents_section(&listed, &["apps/desktop/src/App.tsx"]);
+        assert!(with_diff.contains("- code-reviewer (read-only): Reviews changes for bugs\n"), "{with_diff}");
+        assert!(
+            with_diff.contains(
+                "- ui-consistency (read-only, paths: apps/desktop/src/**, *.tsx) [matches changed files]: Reviews website UI components\n"
+            ),
+            "{with_diff}"
+        );
+        assert!(
+            with_diff.contains(
+                "- rust-auditor (can change files, paths: crates/**/*.rs) [no matching changed files]: Audits Rust crates\n"
+            ),
+            "{with_diff}"
+        );
+    }
+
+    #[test]
+    fn pick_remote_or_local_agent_uses_smart_matching_and_lists_descriptions_on_miss() {
+        let remote = vec![
+            AgentInfo {
+                name: "ui-consistency".into(),
+                description: "Reviews website UI components, layout, and styling".into(),
+                read_only: true,
+                paths: vec!["apps/desktop/src/**".into(), "*.tsx".into()],
+                source: "project".into(),
+                ..AgentInfo::default()
+            },
+            AgentInfo {
+                name: "code-reviewer".into(),
+                description: "Reviews changes for bugs".into(),
+                read_only: true,
+                source: "built-in".into(),
+                ..AgentInfo::default()
+            },
+        ];
+        let local = agents::builtin();
+
+        // Natural-language query resolves remote agent.
+        let picked = pick_remote_or_local_agent(&remote, &local, "website reviewer").unwrap();
+        assert!(matches!(picked, PickedAgent::Remote(info) if info.name == "ui-consistency"));
+
+        // Exact name present on both prefers remote.
+        let picked_exact = pick_remote_or_local_agent(&remote, &local, "code-reviewer").unwrap();
+        assert!(matches!(picked_exact, PickedAgent::Remote(info) if info.name == "code-reviewer"));
+
+        // Natural-language query for local-only agent falls back to local.
+        let picked_local = pick_remote_or_local_agent(&remote, &local, "security checker").unwrap();
+        assert!(matches!(picked_local, PickedAgent::Local(agent) if agent.name == "security-reviewer"));
+
+        // Ambiguous tie fails cleanly with descriptions and paths.
+        let err = match pick_remote_or_local_agent(&remote, &local, "reviewer") {
+            Ok(_) => panic!("expected ambiguous query to fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("There is no agent called `reviewer`."), "{err}");
+        assert!(
+            err.contains("ui-consistency (paths: apps/desktop/src/**, *.tsx): Reviews website UI"),
+            "{err}"
+        );
+        assert!(err.contains("security-reviewer: Reviews changes for vulnerabilities"), "{err}");
     }
 }

@@ -10,6 +10,7 @@ mod server;
 mod ssh;
 mod stayon;
 mod store;
+mod workspace_pack;
 
 pub use autostart::forget as forget_start_with_computer;
 pub use client::{

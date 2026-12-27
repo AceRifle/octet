@@ -28,7 +28,7 @@ use crate::provider::CLAUDE;
 use crate::{
     collect_stderr, looks_busy, looks_like_limit, looks_like_spending, looks_offline, stderr_text, Backend,
     BackendOut, CompactOutcome, OutTx, SessionConfig, SteerOutcome, ToolServer, ASK_TOOL, BROWSER_TOOLS,
-    DELEGATE_TOOL, SECRET_TOOLS, SERVER_TOOLS, SKILL_TOOL, THREAD_TOOLS, TOOL_SERVER,
+    DELEGATE_TOOL, NOTIFY_USER_TOOL, SECRET_TOOLS, SERVER_TOOLS, SKILL_TOOL, THREAD_TOOLS, TOOL_SERVER,
 };
 
 /// Octet's own tools, as Claude Code's `--allowedTools` names them: they
@@ -39,7 +39,7 @@ pub(crate) fn allowed_tools() -> String {
         .chain(BROWSER_TOOLS)
         .chain(SERVER_TOOLS)
         .chain(SECRET_TOOLS)
-        .chain([ASK_TOOL])
+        .chain([ASK_TOOL, NOTIFY_USER_TOOL])
         .chain(THREAD_TOOLS)
         .map(|tool| format!("mcp__{TOOL_SERVER}__{tool}"))
         .collect::<Vec<_>>()
@@ -2026,7 +2026,8 @@ mod tests {
              mcp__octet__browser_act,mcp__octet__browser_wait_for,mcp__octet__browser_evaluate,\
              mcp__octet__browser_console,mcp__octet__browser_set,mcp__octet__browser_tabs,mcp__octet__browser_close,\
              mcp__octet__server_list,mcp__octet__server_run,mcp__octet__server_upload,mcp__octet__server_download,\
-             mcp__octet__secret_list,mcp__octet__secret_run,mcp__octet__ask,\
+             mcp__octet__server_sync,\
+             mcp__octet__secret_list,mcp__octet__secret_run,mcp__octet__ask,mcp__octet__notify_user,\
              mcp__octet__thread_list,mcp__octet__thread_read,mcp__octet__thread_diff,\
              mcp__octet__thread_create,mcp__octet__thread_send,mcp__octet__thread_stop"
         );

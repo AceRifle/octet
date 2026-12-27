@@ -23,7 +23,7 @@ import {
   toggleDictation,
 } from "../lib/dictation";
 import { API_KEYS_ON_A_COMPUTER, dictationGoesTo, speechModelsOn } from "../lib/phone";
-import { openSettings, standInName, useStore } from "../lib/store";
+import { can, changeSettings, openSettings, standInName, useStore } from "../lib/store";
 import type { CloudSpeechModel, SpeechModel } from "../lib/types";
 import {
   BADGES,
@@ -47,7 +47,7 @@ import {
   type Where,
 } from "../lib/voice";
 import { DictationStrip } from "./Composer";
-import { Button, Icon, Spinner } from "./ui";
+import { Button, Icon, Spinner, Switch } from "./ui";
 import { MicrophonePicker, ModelCard, useMicrophones } from "./VoiceDialogs";
 import { Row, RowText, SettingBox } from "./SettingRow";
 import { SectionTitle } from "./SettingsSearch";
@@ -601,6 +601,7 @@ export function VoiceSettings() {
   const settings = useStore((state) => state.settings);
   const where = useStore((state) => state.voice.where);
   const spoken = useStore((state) => state.voice.spoken);
+  const canCleanup = useStore((state) => can(state, "voice_cleanup"));
   const computer = usePhoneComputer();
   if (settings === null) {
     return (
@@ -626,6 +627,15 @@ export function VoiceSettings() {
           <Models language={language} preferred={spoken} chosen={settings.voice?.model ?? null} />
         )}
         <OwnWords words={settings.voice?.words ?? NO_WORDS} />
+        {canCleanup && (
+          <Row text={VOICE.cleanup}>
+            <Switch
+              label={VOICE.cleanup.title}
+              checked={settings.voice_cleanup === true}
+              onChange={(voice_cleanup) => changeSettings({ voice_cleanup })}
+            />
+          </Row>
+        )}
         {/* (A phone listens through its own microphone: there is nothing to choose.) */}
         {computer === undefined && <MicrophoneRow off={off} />}
         <TryIt off={off} />

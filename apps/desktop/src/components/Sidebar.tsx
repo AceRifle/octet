@@ -81,6 +81,7 @@ import { branchTitle } from "../lib/pullrequests";
 import {
   ARRANGE_CHOICES,
   cardState,
+  helperRollup,
   hideList,
   latestFirst,
   listArrange,
@@ -236,7 +237,22 @@ export function ThreadCard({
   const asking = useStore((state) => asksQuestion(state, meta.id, meta));
   const shows = rowMark(meta, waiting, unread, asking);
   const waitWords = waiting !== null ? rowWords(waiting, now) : null;
-  const state = cardState(shows, waiting, now, meta.last_stop);
+  const compacting = meta.status === "running" && meta.compacting_since != null;
+  const sub = depth > 0;
+  const threads = useStore((all) => all.threads);
+  const helpers = useMemo(() => (sub ? null : helperRollup(threads, meta.id)), [sub, threads, meta.id]);
+  const state = cardState(shows, waiting, now, meta.last_stop, compacting, helpers);
+  const helperParts: string[] = [];
+  if (helpers !== null && helpers.active > 0) {
+    if (helpers.running > 0) {
+      helperParts.push(helpers.running === 1 ? "1 helper working" : `${helpers.running} helpers working`);
+    }
+    const helperNeeds = helpers.asks + helpers.input;
+    if (helperNeeds > 0) {
+      helperParts.push(helperNeeds === 1 ? "1 helper needs you" : `${helperNeeds} helpers need you`);
+    }
+  }
+  const helperNote = helperParts.length > 0 ? `, ${helperParts.join(", ")}` : "";
   const pinned = meta.pinned === true && meta.parent === null && !meta.archived;
   const muted = meta.muted === true && meta.parent === null && !meta.archived;
   /** The branch it works on and that branch's pull request, as its engine knows them (else its copy's branch). */
@@ -250,7 +266,6 @@ export function ThreadCard({
   const who = meta.agent ?? providerWord(meta.target.provider, catalogName);
   const automated = typeof meta.automation === "string" && meta.automation !== "";
   const time = agoShort(meta.updated_at, now);
-  const sub = depth > 0;
   /** Its computer, for the name of its project there. */
   const on = effectiveHome[meta.id] ?? null;
   const projectName = useStore((all) => (meta.no_project === true ? NO_PROJECT : projectNameOf(all, meta.project_dir, on)));
@@ -318,7 +333,7 @@ export function ThreadCard({
         title={
           away !== null
             ? `${meta.title} — ${away}${copy ? "" : " You can read what this window has of it."}`
-            : `${meta.title} — ${mark !== null ? `on ${mark.name}, ` : ""}${shows === "waiting" && waitWords !== null ? waitWords : STATUS_WORD[meta.status]}${unread ? ", not looked at yet" : ""}`
+            : `${meta.title} — ${mark !== null ? `on ${mark.name}, ` : ""}${shows === "waiting" && waitWords !== null ? waitWords : compacting ? "compacting" : STATUS_WORD[meta.status]}${helperNote}${unread ? ", not looked at yet" : ""}`
         }
       >
         {head && (

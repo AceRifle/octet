@@ -597,8 +597,12 @@ struct Engine {
     journal: repeat::Journal,
     /// When each working thread began its current turn.
     turn_started: HashMap<String, Instant>,
+    /// Recent `notify_user` timestamps per thread (rate-limit window, in memory only).
+    notice_times: HashMap<String, VecDeque<Instant>>,
     /// Active delegated helpers watched for prolonged silence (default 10 min).
     helper_watch: HashMap<String, delegate::HelperWatch>,
+    /// In-memory approval state for cross-machine `delegate` (see `delegate.rs`).
+    remote_delegate: delegate::RemoteDelegateState,
     /// Threads currently being force-stopped: if the runner has not reported
     /// `Idle` by the deadline (3 seconds), the engine kills the runner PID tree.
     force_stopping: HashMap<String, Instant>,
@@ -607,6 +611,10 @@ struct Engine {
     saw_compacted: HashSet<String>,
     /// Threads for which the engine just initiated an automatic compaction.
     auto_compacting: HashSet<String>,
+    /// Threads for which the engine sent `RunnerCommand::Compact` and is waiting
+    /// for the runner to acknowledge compaction (suppresses stale pre-compact
+    /// `Idle` states from a runner that just connected or finished a turn).
+    compact_pending: HashMap<String, chrono::DateTime<Utc>>,
     /// Claude account ids for which `CLAUDE_CODE_ENTRYPOINT` is omitted on
     /// subsequent starts after a Console API-credit rejection (in memory only).
     claude_omit_entrypoint: HashSet<String>,
@@ -849,10 +857,13 @@ impl Engine {
             copy_lines: HashMap::new(),
             journal: repeat::Journal::default(),
             turn_started: HashMap::new(),
+            notice_times: HashMap::new(),
             helper_watch: HashMap::new(),
+            remote_delegate: delegate::RemoteDelegateState::default(),
             force_stopping: HashMap::new(),
             saw_compacted: HashSet::new(),
             auto_compacting: HashSet::new(),
+            compact_pending: HashMap::new(),
             claude_omit_entrypoint: HashSet::new(),
             out_of_usage: HashMap::new(),
             carry: carry_on::CarryOn::default(),
@@ -1063,10 +1074,12 @@ impl Engine {
                 let unfinished = turn_left_open(&self.paths.events_file(&thread));
                 if let Some(snapshot) = self.threads.get_mut(&thread) {
                     snapshot.meta.status = if unfinished { ThreadStatus::Error } else { ThreadStatus::Idle };
+                    snapshot.meta.compacting_since = None;
                     // Its open question went with it (its next runner writes
                     // that it was closed without an answer).
                     snapshot.meta.asks_question = false;
                 }
+                self.compact_pending.remove(&thread);
                 self.saved(&thread);
             }
         }
@@ -1078,6 +1091,7 @@ impl Engine {
         self.check_automations();
         self.check_waits();
         self.check_helper_watch(now);
+        self.check_remote_delegate();
         self.check_force_stopping(now);
         self.check_terminals(now);
         self.check_browser(now);
@@ -1336,6 +1350,9 @@ impl Engine {
                 self.dictation_write(reply, id, place, language, words)
             }
             Request::DictationStop { id } => self.dictation_stop(reply, id),
+            Request::DictationCleanup { text, thread, words } => {
+                self.dictation_cleanup(reply, text, thread, words)
+            }
             Request::SpeechModels {} => self.speech_models(reply),
             Request::CloudSpeechModels {} => self.cloud_speech_models(reply),
             request @ (Request::BrowserOpen { .. }
@@ -1385,6 +1402,9 @@ impl Engine {
             Request::SecretTool { thread, tool, input } => self.secret_tool(reply, thread, tool, input),
             Request::SecretAskOnce { name, passphrase } => self.secret_ask_once(reply, name, passphrase.0),
             Request::AskTool { thread, input } => self.ask_tool(reply, thread, input),
+            Request::DelegateRemoteApprove { thread, machine_id, machine_name, summary, detail } => {
+                self.approve_remote_delegate(reply, &thread, machine_id, machine_name, summary, detail)
+            }
             Request::Answer { thread, question_id, answers, dismissed } => {
                 self.answer_question(thread, question_id, answers, dismissed).map(Some)
             }
@@ -1513,6 +1533,8 @@ impl Engine {
                     muted: false,
                     failed_over_from: None,
                     last_turn_completed_at: None,
+                    compacting_since: None,
+                    remote_helpers: Vec::new(),
                 };
                 let id = meta.id.clone();
                 self.threads.insert(
@@ -1548,7 +1570,7 @@ impl Engine {
                 }
                 Ok(Response::Ok)
             }
-            Request::Send { thread, text, attachments, wait_for_helpers } => {
+            Request::Send { thread, text, attachments, wait_for_helpers, from_thread, from_title } => {
                 if text.trim().is_empty() {
                     bail!("There is nothing to send.");
                 }
@@ -1560,9 +1582,12 @@ impl Engine {
                     self.thread_is_signed_out(&meta)
                 };
                 let hold = signed_out_wait.is_some();
+                let from_other = from_thread.is_some();
                 // Octet carrying on by itself, or the user (which ends a wait,
                 // unless the thread is waiting on a signed-out account).
-                let by_octet = if hold { false } else { self.sent_by_octet(&thread) };
+                // Messages from another thread (`thread_send`) never count as
+                // the human speaking and never clear the human's unsent draft.
+                let by_octet = if hold || from_other { false } else { self.sent_by_octet(&thread) };
                 // What the profile passed over on this machine is said once,
                 // at the start of the turn (a message that waits in the queue
                 // starts no turn of its own here).
@@ -1604,21 +1629,34 @@ impl Engine {
                     by_octet,
                     hold,
                     wait_for_helpers,
+                    from_thread,
+                    from_title,
                 };
                 self.command_runner(&thread, send, true)?;
-                self.clear_thread_draft(&thread);
+                if !from_other {
+                    self.clear_thread_draft(&thread);
+                }
                 Ok(Response::Ok)
             }
-            Request::Steer { thread, queue_id, text, attachments } => {
+            Request::Steer { thread, queue_id, text, attachments, from_thread, from_title } => {
                 self.route(&thread)?;
-                self.user_spoke(&thread);
+                if from_thread.is_none() {
+                    self.user_spoke(&thread);
+                }
                 // A queued message brings the files it was queued with.
                 let attachments = match queue_id {
                     Some(_) => Vec::new(),
                     None => attachments.into_iter().map(Attachment::of).collect(),
                 };
-                self.command_runner(&thread, RunnerCommand::Steer { queue_id, text, attachments }, true)?;
+                self.command_runner(
+                    &thread,
+                    RunnerCommand::Steer { queue_id, text, attachments, from_thread, from_title },
+                    true,
+                )?;
                 Ok(Response::Ok)
+            }
+            Request::NotifyUser { thread, title, text, urgent } => {
+                self.notify_user(&thread, title, text, urgent)
             }
             Request::Dequeue { thread, queue_id } => {
                 self.thread(&thread)?;
@@ -1969,6 +2007,7 @@ impl Engine {
             Request::Delegate { parent, agent, model, effort, prompt } => {
                 self.delegate(&parent, agent, model, effort, prompt)
             }
+            Request::RegisterRemoteHelper { thread, helper } => self.register_remote_helper(&thread, helper),
             Request::RewindPoints { thread } => Ok(Response::RewindPoints(self.rewind_points(&thread)?)),
             Request::Rewind { thread, seq, files } => self.rewind(&thread, seq, files),
             Request::Skills { project_dir } => Ok(Response::Skills(self.skill_list(project_dir.as_deref()))),
@@ -2040,6 +2079,7 @@ impl Engine {
             | Request::DictationPut { .. }
             | Request::DictationWrite { .. }
             | Request::DictationStop { .. }
+            | Request::DictationCleanup { .. }
             | Request::SpeechModels {}
             | Request::CloudSpeechModels {}
             // A thread's browser (see `browser`).
@@ -2117,6 +2157,8 @@ impl Engine {
             // The questions with choices (see `questions`).
             | Request::AskTool { .. }
             | Request::Answer { .. }
+            // Cross-machine delegation approval (see `delegate`).
+            | Request::DelegateRemoteApprove { .. }
             // Octet's own self-update (see `self_update`).
             | Request::OctetUpdateCheck { .. }
             | Request::OctetUpdate {} => bail!("Octet cannot answer that straight away."),
@@ -2184,6 +2226,7 @@ impl Engine {
                     self.servers_runner_gone(thread);
                     self.secrets_runner_gone(thread);
                     self.questions_runner_gone(thread);
+                    self.remote_delegate_runner_gone(thread);
                 }
                 self.finish_force_stopped(thread);
             }
@@ -2214,6 +2257,7 @@ impl Engine {
                     self.servers_runner_gone(&thread);
                     self.secrets_runner_gone(&thread);
                     self.questions_runner_gone(&thread);
+                    self.remote_delegate_runner_gone(&thread);
                 }
                 self.finish_force_stopped(&thread);
             }
@@ -2226,6 +2270,7 @@ impl Engine {
         self.helper_watch_forget(thread);
         self.turn_started.remove(thread);
         self.auto_compacting.remove(thread);
+        self.compact_pending.remove(thread);
         let was_busy = self.threads.get(thread).is_some_and(|t| t.meta.status.is_busy());
         let needs_completed = was_busy || turn_left_open(&self.paths.events_file(thread));
         if needs_completed {
@@ -2237,6 +2282,7 @@ impl Engine {
         }
         if let Some(snapshot) = self.threads.get_mut(thread) {
             snapshot.meta.status = ThreadStatus::Idle;
+            snapshot.meta.compacting_since = None;
             snapshot.meta.last_stop = Some(StopReason::Interrupted);
             snapshot.meta.asks_question = false;
             snapshot.meta.updated_at = Utc::now();
@@ -2544,8 +2590,18 @@ impl Engine {
             slot.instructions = config.instructions.clone();
         }
         push(&tx, &RunnerCommand::Configure(Box::new(config)));
+        let mut any_work = false;
         for command in pending {
+            if starts_work(&command) {
+                any_work = true;
+            }
             push(&tx, &command);
+        }
+        if any_work {
+            if let Some(slot) = self.runners.get_mut(&thread) {
+                slot.work_pending = true;
+                slot.last_work_at = Some(Instant::now());
+            }
         }
         if octet_update::is_newer(octet_core::version(), &version) {
             // A runner from before an update: it finishes what it is doing
@@ -2591,6 +2647,7 @@ impl Engine {
                     EventKind::UsageWindows { windows } => self.show_usage(thread, windows),
                     EventKind::Plan { name } => self.note_plan(thread, name),
                     EventKind::Error { kind, message, .. } => {
+                        self.compact_pending.remove(thread);
                         self.carry_on_noted(thread, &event.kind);
                         // Other threads should not be sent to this account.
                         if *kind == ErrorKind::Limit {
@@ -2635,6 +2692,7 @@ impl Engine {
                     EventKind::Compacted { .. } => {
                         self.saw_compacted.insert(thread.to_string());
                         self.auto_compacting.remove(thread);
+                        self.compact_pending.remove(thread);
                         if let Some(snapshot) = self.threads.get_mut(thread) {
                             snapshot.meta.last_turn_completed_at = None;
                             snapshot.meta.updated_at = Utc::now();
@@ -2651,8 +2709,10 @@ impl Engine {
                     EventKind::TurnStarted { .. } => {
                         self.saw_compacted.remove(thread);
                         self.auto_compacting.remove(thread);
+                        self.compact_pending.remove(thread);
                         self.carry_on_noted(thread, &event.kind);
                         if let Some(snapshot) = self.threads.get_mut(thread) {
+                            snapshot.meta.compacting_since = None;
                             snapshot.meta.last_stop = None;
                             snapshot.meta.updated_at = Utc::now();
                         }
@@ -2697,10 +2757,37 @@ impl Engine {
                         slot.work_pending = false;
                     }
                 }
+                let pending_since = self.compact_pending.get(thread).copied();
+                if state.compacting_since.is_some() || state.status.is_busy() {
+                    self.compact_pending.remove(thread);
+                }
+                let has_normal_turn = self.turn_started.contains_key(thread);
                 let Some(snapshot) = self.threads.get_mut(thread) else { return };
                 let was_busy = snapshot.meta.status.is_busy();
                 let parent = snapshot.meta.parent.clone();
-                snapshot.meta.status = state.status;
+                if pending_since.is_some() && !state.status.is_busy() {
+                    // Stale pre-compact `Idle` state (e.g. from runner connect,
+                    // `Configure`, or the turn that triggered auto-compact): keep
+                    // showing compacting until the runner picks up `Compact`.
+                    snapshot.meta.status = ThreadStatus::Running;
+                    snapshot.meta.compacting_since = snapshot.meta.compacting_since.or(pending_since);
+                } else {
+                    snapshot.meta.status = state.status;
+                    if state.status.is_busy() {
+                        snapshot.meta.compacting_since = if state.compacting_since.is_some() {
+                            snapshot.meta.compacting_since.or(state.compacting_since)
+                        } else if !has_normal_turn {
+                            // Compatibility with an older runner that does not report
+                            // `compacting_since`: keep the engine's start timestamp
+                            // until the thread rests or a normal turn starts.
+                            snapshot.meta.compacting_since
+                        } else {
+                            None
+                        };
+                    } else {
+                        snapshot.meta.compacting_since = None;
+                    }
+                }
                 let is_busy = snapshot.meta.status.is_busy();
                 let rests = was_busy && !is_busy;
                 if !is_busy {
@@ -2784,6 +2871,9 @@ impl Engine {
             RunnerMessage::Answered { id, decision } if Engine::is_secret_question(&id) => {
                 self.secret_answered(thread, &id, decision)
             }
+            RunnerMessage::Answered { id, decision } if Engine::is_remote_delegate_question(&id) => {
+                self.remote_delegate_answered(thread, &id, decision)
+            }
             RunnerMessage::Answered { id, decision } => self.browser_answered(thread, &id, decision),
             RunnerMessage::QuestionAnswered { id, answers, dismissed } => {
                 self.question_answered(thread, &id, answers, dismissed)
@@ -2825,6 +2915,7 @@ impl Engine {
         self.servers_runner_gone(thread);
         self.secrets_runner_gone(thread);
         self.questions_runner_gone(thread);
+        self.remote_delegate_runner_gone(thread);
         if self.quitting.is_some() {
             return;
         }
@@ -2854,9 +2945,12 @@ impl Engine {
     /// Mark a thread as failed and tell the windows watching it why. (Only a
     /// runner writes to a thread's log, so this message is shown live only.)
     fn thread_failed(&mut self, thread: &str, message: &str) {
+        self.compact_pending.remove(thread);
+        self.auto_compacting.remove(thread);
         let mut parent = None;
         if let Some(snapshot) = self.threads.get_mut(thread) {
             snapshot.meta.status = ThreadStatus::Error;
+            snapshot.meta.compacting_since = None;
             parent = snapshot.meta.parent.clone();
         }
         self.ended_unwatched(thread);
@@ -3883,6 +3977,8 @@ mod tests {
                     by_octet: false,
                     hold: false,
                     wait_for_helpers: false,
+                    from_thread: None,
+                    from_title: None,
                 },
                 false,
             )
@@ -3911,6 +4007,7 @@ mod tests {
                 queue_held: false,
                 questions: Vec::new(),
                 background: true,
+                compacting_since: None,
             }),
         );
         assert!(engine.keeps_runner("th"));
@@ -3972,6 +4069,8 @@ mod tests {
                     by_octet: false,
                     hold: false,
                     wait_for_helpers: false,
+                    from_thread: None,
+                    from_title: None,
                 },
                 false,
             )
@@ -3987,6 +4086,8 @@ mod tests {
             by_octet: false,
             queued_at: Some(Utc::now()),
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         engine.on_runner_message(
             1,
@@ -4000,6 +4101,7 @@ mod tests {
                 queue_held: false,
                 questions: Vec::new(),
                 background: false,
+                compacting_since: None,
             }),
         );
         assert!(!engine.runners["th"].work_pending, "State with busy/queue must clear work_pending");
@@ -4031,6 +4133,7 @@ mod tests {
                 queue_held: false,
                 questions: Vec::new(),
                 background: false,
+                compacting_since: None,
             }),
         );
         engine.runners.get_mut("th").unwrap().last_work_at = None;
@@ -4527,6 +4630,281 @@ mod tests {
             RunnerMessage::Event(Event { seq: Some(5), ts: Utc::now(), kind: EventKind::Cleared }),
         );
         assert!(engine.threads["th-ts"].meta.last_turn_completed_at.is_none());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn start_compact_marks_compacting_immediately_and_clears_when_done() {
+        let dir = std::env::temp_dir().join(format!("octet-compact-state-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (tx_in, _rx_in) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, tx_in).unwrap();
+        let now = Utc::now();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th-cmp",
+                "title": "Compact state",
+                "project_dir": dir.to_string_lossy(),
+                "target": { "provider": "claude", "model": "sonnet" },
+                "account": "a1",
+                "permission": "ask",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now
+            },
+            "queue": [],
+            "usage": null
+        }))
+        .unwrap();
+        engine.threads.insert("th-cmp".into(), snapshot);
+        let (tx, mut rx_runner) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "th-cmp".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        // Immediately upon start_compact, thread is Running with compacting_since set.
+        engine.start_compact("th-cmp").unwrap();
+        let cmd: RunnerCommand = serde_json::from_str(&rx_runner.try_recv().unwrap()).unwrap();
+        assert!(matches!(cmd, RunnerCommand::Compact));
+        assert_eq!(engine.threads["th-cmp"].meta.status, ThreadStatus::Running);
+        let started =
+            engine.threads["th-cmp"].meta.compacting_since.expect("compacting_since set immediately");
+
+        // A stale pre-compact Idle state from the runner does not flicker back to Idle.
+        engine.on_runner_message(
+            1,
+            "th-cmp",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Idle,
+                queue: Vec::new(),
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: false,
+                compacting_since: None,
+            }),
+        );
+        assert_eq!(engine.threads["th-cmp"].meta.status, ThreadStatus::Running);
+        assert_eq!(engine.threads["th-cmp"].meta.compacting_since, Some(started));
+
+        // Runner confirms compaction started, then finishes and goes Idle.
+        engine.on_runner_message(
+            1,
+            "th-cmp",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Running,
+                queue: Vec::new(),
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: false,
+                compacting_since: Some(Utc::now()),
+            }),
+        );
+        assert_eq!(engine.threads["th-cmp"].meta.status, ThreadStatus::Running);
+        assert_eq!(engine.threads["th-cmp"].meta.compacting_since, Some(started));
+
+        engine.on_runner_message(
+            1,
+            "th-cmp",
+            RunnerMessage::Event(Event {
+                seq: Some(1),
+                ts: Utc::now(),
+                kind: EventKind::Compacted { summary: "summary".into() },
+            }),
+        );
+        engine.on_runner_message(
+            1,
+            "th-cmp",
+            RunnerMessage::State(octet_core::proto::RunnerState {
+                status: ThreadStatus::Idle,
+                queue: Vec::new(),
+                sessions: BTreeMap::new(),
+                usage: None,
+                reset_sessions: false,
+                queue_held: false,
+                questions: Vec::new(),
+                background: false,
+                compacting_since: None,
+            }),
+        );
+        assert_eq!(engine.threads["th-cmp"].meta.status, ThreadStatus::Idle);
+        assert!(engine.threads["th-cmp"].meta.compacting_since.is_none());
+
+        // If a queued message starts a normal turn right after compact, TurnStarted clears compacting_since.
+        engine.start_compact("th-cmp").unwrap();
+        assert!(engine.threads["th-cmp"].meta.compacting_since.is_some());
+        engine.on_runner_message(
+            1,
+            "th-cmp",
+            RunnerMessage::Event(Event {
+                seq: Some(2),
+                ts: Utc::now(),
+                kind: EventKind::TurnStarted {
+                    target: octet_core::model::Target::new("claude", "sonnet"),
+                    account: Some("a1".into()),
+                },
+            }),
+        );
+        assert!(engine.threads["th-cmp"].meta.compacting_since.is_none());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inter_thread_send_and_steer_preserve_human_draft_and_pass_attribution() {
+        let dir = std::env::temp_dir().join(format!("octet-inter-thread-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (tx_in, _rx_in) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, tx_in).unwrap();
+        let now = Utc::now();
+        let account: Account = serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "provider": "claude",
+            "label": "Claude",
+            "kind": "api_key",
+            "created_at": now
+        }))
+        .unwrap();
+        engine.accounts.push(account);
+        let mut snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th-target",
+                "title": "Captain",
+                "project_dir": dir.to_string_lossy(),
+                "target": { "provider": "claude", "model": "sonnet" },
+                "account": "a1",
+                "permission": "ask",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now
+            },
+            "queue": [],
+            "usage": null
+        }))
+        .unwrap();
+        snapshot.draft =
+            Some(octet_core::model::ThreadDraft { text: "human unsent reply".into(), updated_at: now });
+        snapshot.meta.carried_on = 2;
+        engine.threads.insert("th-target".into(), snapshot);
+        let (tx, mut rx_runner) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "th-target".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        // 1. Inter-thread Request::Send passes from_thread/from_title and keeps draft + carried_on.
+        engine
+            .request(
+                0,
+                Request::Send {
+                    thread: "th-target".into(),
+                    text: "Worker finished.".into(),
+                    attachments: Vec::new(),
+                    wait_for_helpers: false,
+                    from_thread: Some("th-worker".into()),
+                    from_title: Some("Worker A".into()),
+                },
+            )
+            .unwrap();
+        let mut cmds: Vec<RunnerCommand> = Vec::new();
+        while let Ok(raw) = rx_runner.try_recv() {
+            cmds.push(serde_json::from_str(&raw).unwrap());
+        }
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                RunnerCommand::Send { ref from_thread, ref from_title, .. }
+                    if from_thread.as_deref() == Some("th-worker")
+                    && from_title.as_deref() == Some("Worker A")
+            )),
+            "expected attributed RunnerCommand::Send, got {cmds:?}"
+        );
+        assert_eq!(
+            engine.threads["th-target"].draft.as_ref().map(|d| d.text.as_str()),
+            Some("human unsent reply"),
+            "inter-thread Send must not clear the human's unsent draft"
+        );
+        assert_eq!(
+            engine.threads["th-target"].meta.carried_on, 2,
+            "inter-thread Send must not call user_spoke"
+        );
+
+        // 2. Inter-thread Request::Steer passes from_thread/from_title and does not call user_spoke.
+        engine
+            .request(
+                0,
+                Request::Steer {
+                    thread: "th-target".into(),
+                    queue_id: None,
+                    text: Some("Worker follow-up".into()),
+                    attachments: Vec::new(),
+                    from_thread: Some("th-worker".into()),
+                    from_title: Some("Worker A".into()),
+                },
+            )
+            .unwrap();
+        let mut cmds2: Vec<RunnerCommand> = Vec::new();
+        while let Ok(raw) = rx_runner.try_recv() {
+            cmds2.push(serde_json::from_str(&raw).unwrap());
+        }
+        assert!(
+            cmds2.iter().any(|cmd| matches!(
+                cmd,
+                RunnerCommand::Steer { ref from_thread, ref from_title, .. }
+                    if from_thread.as_deref() == Some("th-worker")
+                    && from_title.as_deref() == Some("Worker A")
+            )),
+            "expected attributed RunnerCommand::Steer, got {cmds2:?}"
+        );
+        assert_eq!(engine.threads["th-target"].meta.carried_on, 2);
+
+        // 3. Human Request::Send clears the draft and calls user_spoke.
+        engine
+            .request(
+                0,
+                Request::Send {
+                    thread: "th-target".into(),
+                    text: "Human message".into(),
+                    attachments: Vec::new(),
+                    wait_for_helpers: false,
+                    from_thread: None,
+                    from_title: None,
+                },
+            )
+            .unwrap();
+        assert!(engine.threads["th-target"].draft.is_none(), "human Send must clear unsent draft");
+        assert_eq!(engine.threads["th-target"].meta.carried_on, 0, "human Send calls user_spoke");
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

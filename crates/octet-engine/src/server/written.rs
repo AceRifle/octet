@@ -21,12 +21,29 @@ use super::*;
 /// The longest a one-off run may take. A debug build takes another from
 /// `OCTET_WRITTEN_WAIT_MS`, so the tests need not wait that long.
 fn wait() -> Duration {
+    wait_or(Duration::from_secs(20))
+}
+
+/// The longest a dictation cleanup run may take (10 s; overridable via
+/// `OCTET_WRITTEN_WAIT_MS` in debug builds).
+fn cleanup_wait() -> Duration {
+    wait_or(Duration::from_secs(10))
+}
+
+fn wait_or(default: Duration) -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("OCTET_WRITTEN_WAIT_MS").ok().and_then(|ms| ms.parse().ok()) {
         return Duration::from_millis(ms);
     }
-    Duration::from_secs(20)
+    default
 }
+
+/// Maximum characters of dictated text accepted for grammar/spelling cleanup.
+const CLEANUP_MAX_CHARS: usize = 8_000;
+/// Maximum custom words included in a dictation cleanup prompt.
+const CLEANUP_WORDS_MAX: usize = 200;
+/// Maximum characters per custom word in a dictation cleanup prompt.
+const CLEANUP_WORD_CHARS: usize = 60;
 
 /// The longest a written thread name may be.
 const TITLE_MOST: usize = 50;
@@ -162,6 +179,77 @@ impl Engine {
         Ok(None)
     }
 
+    /// `Request::DictationCleanup`: clean up punctuation, capitalization and
+    /// technical terms in dictated text off the engine's loop using a small
+    /// model, falling back to the original text on any error, timeout or
+    /// hallucinated expansion. Never logs the text.
+    pub(super) fn dictation_cleanup(
+        &mut self,
+        reply: Reply,
+        text: String,
+        thread: Option<String>,
+        words: Vec<String>,
+    ) -> Result<Option<Response>> {
+        if text.trim().is_empty() || text.chars().count() > CLEANUP_MAX_CHARS {
+            return Ok(Some(Response::Text { text }));
+        }
+        let Some(asker) = self.cleanup_asker(thread.as_deref()) else {
+            return Ok(Some(Response::Text { text }));
+        };
+        let question = cleanup_question(&text, &words);
+        let most = text.len().saturating_mul(2).saturating_add(200);
+        let (paths, inbox) = (self.paths.clone(), self.inbox.clone());
+        tokio::spawn(async move {
+            let written = ask_with_limit(&paths, asker, &question, most, true, cleanup_wait()).await;
+            let cleaned = accept_cleanup(&text, written);
+            let _ = inbox.send(Msg::Then(Box::new(move |engine: &mut Engine| {
+                engine.answer(reply, Ok(Response::Text { text: cleaned }));
+            })));
+        });
+        Ok(None)
+    }
+
+    /// An account and its smallest model, if usable for a one-off run right now.
+    fn account_asker(&self, account: &Account, now: DateTime<Utc>) -> Option<Asker> {
+        if !account.is_available(now)
+            || account.signed_out
+            || !one_answer::can_ask(&account.provider)
+            || self.held_by_update(&account.provider)
+        {
+            return None;
+        }
+        let catalog = self.provider_catalog(&account.provider);
+        let ids: Vec<&str> = catalog.models.iter().map(|model| model.id.as_str()).collect();
+        let model = one_answer::smallest_model(&account.provider, &ids)?;
+        Some(Asker { account: account.clone(), model, _using: self.using(&account.provider) })
+    }
+
+    /// The small-model asker for `Request::DictationCleanup`: independent of
+    /// `settings.written_names`, preferring the thread's own account, then an
+    /// account on the default target's provider, then any usable account.
+    fn cleanup_asker(&self, thread: Option<&str>) -> Option<Asker> {
+        let now = Utc::now();
+        if let Some(id) =
+            thread.and_then(|tid| self.threads.get(tid)).and_then(|snapshot| snapshot.meta.account.as_deref())
+        {
+            if let Some(account) = self.accounts.iter().find(|account| account.id == id) {
+                if let Some(asker) = self.account_asker(account, now) {
+                    return Some(asker);
+                }
+            }
+        }
+        let preferred = self.default_target().provider;
+        if let Some(asker) = self
+            .accounts
+            .iter()
+            .filter(|account| account.provider == preferred)
+            .find_map(|account| self.account_asker(account, now))
+        {
+            return Some(asker);
+        }
+        self.accounts.iter().find_map(|account| self.account_asker(account, now))
+    }
+
     /// The account the thread is on and its smallest model, when the switch
     /// is on and that account can be asked at all. Never another account
     /// (no surprise spending), never the thread's own large model.
@@ -185,6 +273,17 @@ impl Engine {
 /// afterwards. The key of an API-key account is read here, off the loop,
 /// and goes no further than the request.
 async fn ask(paths: &Paths, asker: Asker, question: &str, most: usize, keep_lines: bool) -> Option<String> {
+    ask_with_limit(paths, asker, question, most, keep_lines, wait()).await
+}
+
+async fn ask_with_limit(
+    paths: &Paths,
+    asker: Asker,
+    question: &str,
+    most: usize,
+    keep_lines: bool,
+    limit: Duration,
+) -> Option<String> {
     let scratch = paths.one_answer_dir().join(octet_core::new_id());
     tokio::fs::create_dir_all(&scratch).await.ok()?;
     let api = match asker.account.kind {
@@ -207,7 +306,7 @@ async fn ask(paths: &Paths, asker: Asker, question: &str, most: usize, keep_line
         api,
         scratch: scratch.clone(),
     };
-    let answer = one_answer::one_answer(&account, &asker.model, question, most, keep_lines, wait()).await;
+    let answer = one_answer::one_answer(&account, &asker.model, question, most, keep_lines, limit).await;
     // A program that was just ended may hold its folder a moment longer.
     for _ in 0..10 {
         if tokio::fs::remove_dir_all(&scratch).await.is_ok() || !scratch.exists() {
@@ -248,6 +347,48 @@ fn first_chars(text: &str, most: usize) -> String {
 /// A text between two marks, so that what it says is read as material.
 fn quoted(text: &str) -> String {
     format!("<<<\n{}\n>>>", text.trim())
+}
+
+fn cleanup_question(text: &str, words: &[String]) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in words {
+        let word: String = raw.trim().chars().take(CLEANUP_WORD_CHARS).collect::<String>().trim_end().into();
+        if !word.is_empty() && !terms.contains(&word) {
+            terms.push(word);
+            if terms.len() >= CLEANUP_WORDS_MAX {
+                break;
+            }
+        }
+    }
+    let glossary = if terms.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nPreferred technical terms and custom words (use these spellings when phonetically close):\n{}",
+            terms.join(", ")
+        )
+    };
+    format!(
+        "Clean up this speech-to-text transcript. Fix ONLY punctuation, capitalization, sentence boundaries, \
+         and obvious speech-to-text misspellings. Preserve the exact meaning, wording, code identifiers, and \
+         language. Do not rephrase, summarize, expand, or answer the text. Output ONLY the cleaned text with \
+         no quotes, preamble, or explanation.{glossary}\n\nDictated text:\n{}",
+        quoted(text)
+    )
+}
+
+/// Sanity-check a small model's dictation cleanup answer: empty or expanded
+/// beyond twice the original length falls back to the original text unchanged.
+fn accept_cleanup(original: &str, candidate: Option<String>) -> String {
+    let Some(candidate) = candidate else {
+        return original.to_string();
+    };
+    let trimmed = candidate.trim();
+    let orig_chars = original.trim().chars().count();
+    if trimmed.is_empty() || trimmed.chars().count() > orig_chars.saturating_mul(2) {
+        return original.to_string();
+    }
+    trimmed.to_string()
 }
 
 fn title_question(message: &str, answer: &str) -> String {
@@ -412,6 +553,102 @@ mod tests {
             first_exchange(&file),
             Some(("Fix the login page".to_string(), "Looking.\nDone.".to_string()))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_prompt_and_sanity_checks_guard_against_hallucinations() {
+        let q = cleanup_question(
+            "check octect proto dot rs and fix the bug",
+            &["Octet".into(), "  proto.rs  ".into(), "".into(), "Octet".into()],
+        );
+        assert!(q.contains("Preferred technical terms"));
+        assert!(q.contains("Octet, proto.rs"));
+        assert!(q.contains("Fix ONLY punctuation, capitalization"));
+        assert!(q.contains("<<<\ncheck octect proto dot rs and fix the bug\n>>>"));
+
+        let bare = cleanup_question("hello world", &[]);
+        assert!(!bare.contains("Preferred technical terms"));
+
+        // Sanity checks: normal cleanup passes, empty / None / >2x falls back.
+        assert_eq!(
+            accept_cleanup("check octet proto", Some("Check Octet proto.".into())),
+            "Check Octet proto."
+        );
+        assert_eq!(accept_cleanup("ok", Some("OK.".into())), "OK.");
+        assert_eq!(accept_cleanup("check octet", None), "check octet");
+        assert_eq!(accept_cleanup("check octet", Some("   ".into())), "check octet");
+        assert_eq!(
+            accept_cleanup("use rust", Some("Sure! Here is the cleaned up version: Use Rust.".into())),
+            "use rust"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_asker_ignores_written_names_and_falls_back_gracefully() {
+        let dir = std::env::temp_dir().join(format!("octet-written-cleanup-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        // Explicitly turn written_names OFF: DictationCleanup must still work.
+        engine.settings.written_names = false;
+
+        // No accounts -> immediate graceful fallback returning original text.
+        assert!(engine.cleanup_asker(None).is_none());
+        let reply = Reply { conn: 1, id: 1, token: 0 };
+        let res = engine
+            .dictation_cleanup(reply, "raw dictated words".into(), None, vec![])
+            .unwrap()
+            .expect("no-account fallback returns synchronously");
+        assert!(matches!(res, Response::Text { ref text } if text == "raw dictated words"));
+
+        // Empty and > 8_000 char inputs also short-circuit synchronously.
+        let empty = engine
+            .dictation_cleanup(reply, "   ".into(), None, vec![])
+            .unwrap()
+            .expect("empty text returns synchronously");
+        assert!(matches!(empty, Response::Text { ref text } if text == "   "));
+        let huge = "a".repeat(CLEANUP_MAX_CHARS + 1);
+        let huge_res = engine
+            .dictation_cleanup(reply, huge.clone(), None, vec![])
+            .unwrap()
+            .expect("overlong text returns synchronously");
+        assert!(matches!(huge_res, Response::Text { ref text } if text == &huge));
+
+        // Add paused claude account and active claude account + unsupported antigravity account.
+        let now = Utc::now();
+        let mk = |id: &str, provider: &str, paused: bool| Account {
+            id: id.into(),
+            provider: provider.into(),
+            kind: AccountKind::Subscription,
+            label: id.into(),
+            profile_dir: None,
+            identity: None,
+            usage: Vec::new(),
+            exhausted_until: None,
+            paused,
+            base_url: None,
+            created_at: now,
+            limit_resets_at: None,
+            sharing: None,
+            usage_checked_at: None,
+            usage_check: false,
+            plan: None,
+            spend: None,
+            signed_out: false,
+            usage_check_failed: false,
+        };
+        engine.accounts = vec![
+            mk("a-agy", "antigravity", false),
+            mk("a-paused", "claude", true),
+            mk("a-claude", "claude", false),
+        ];
+        let asker = engine.cleanup_asker(None).expect("active claude account is picked");
+        assert_eq!(asker.account.id, "a-claude");
+        assert_eq!(asker.model, "haiku");
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -190,6 +190,7 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                 "name": "thread_send",
                 "title": "Message another thread",
                 "description": "Send a message to another existing Octet thread by ID. Cannot target your own thread. \
+                    Messages are queued by default (`steer` defaults to `false`), and never interrupt an active user turn. \
                     Returns immediately unless `wait` is true, in which case it waits for that thread's turn to finish \
                     and returns its reply.",
                 "inputSchema": {
@@ -205,7 +206,7 @@ pub fn thread_tools(read_only: bool) -> Vec<Value> {
                         },
                         "steer": {
                             "type": "boolean",
-                            "description": "Optional, false when left out. Inject mid-turn if the target thread is currently busy.",
+                            "description": "Optional, false when left out (queued). Inject mid-turn only if the target thread is not running an active user turn; never interrupts a user turn.",
                         },
                         "wait": {
                             "type": "boolean",
@@ -588,10 +589,11 @@ pub async fn call_thread_tool(
                 0
             };
 
+            let from_title = current.as_ref().map(|t| t.meta.title.as_str());
             if steer {
-                client.steer_text(&target_id, &message).await?;
+                client.steer_from(&target_id, &message, current_thread, from_title).await?;
             } else {
-                client.send(&target_id, &message).await?;
+                client.send_from(&target_id, &message, current_thread, from_title).await?;
             }
 
             if wait {
@@ -949,6 +951,8 @@ mod tests {
                 muted: false,
                 failed_over_from: None,
                 last_turn_completed_at: None,
+                compacting_since: None,
+                remote_helpers: Vec::new(),
             },
             queue: Vec::new(),
             usage: None,

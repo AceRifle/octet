@@ -751,6 +751,7 @@ fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
         "voice_words" => json!(settings.voice.words),
         "voice_language" => json!(settings.voice.language),
         "voice_languages" => json!(settings.voice_languages),
+        "voice_cleanup" => json!(settings.voice_cleanup),
         "guard" => json!(settings.guard),
         "wait_for_reset" => json!(settings.wait_for_reset),
         "longest_wait" => json!(settings.longest_wait),
@@ -833,6 +834,7 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
             settings.voice_languages =
                 bounded_voice_languages(take(name, content, built_in.voice_languages)?);
         }
+        "voice_cleanup" => settings.voice_cleanup = take(name, content, built_in.voice_cleanup)?,
         "guard" => settings.guard = take(name, content, built_in.guard)?,
         "wait_for_reset" => settings.wait_for_reset = take(name, content, built_in.wait_for_reset)?,
         "longest_wait" => settings.longest_wait = take(name, content, built_in.longest_wait)?,
@@ -1605,6 +1607,7 @@ mod tests {
         set_setting(&mut settings, "auto_update", Some(&json!(false))).unwrap();
         set_setting(&mut settings, "voice_language", Some(&json!("sv"))).unwrap();
         set_setting(&mut settings, "voice_languages", Some(&json!(["en", "sv"]))).unwrap();
+        set_setting(&mut settings, "voice_cleanup", Some(&json!(true))).unwrap();
         set_setting(&mut settings, "finish_sound", Some(&json!(false))).unwrap();
         set_setting(&mut settings, "enter_steers", Some(&json!(true))).unwrap();
         set_setting(&mut settings, "shortcuts", Some(&json!({ "new_thread": "Alt+N", "dictation": null })))
@@ -1629,6 +1632,8 @@ mod tests {
         assert_eq!(setting_item(&settings, "diff_layout"), Some(json!("split")));
         assert_eq!(setting_item(&settings, "list_arrange"), Some(json!("project")));
         assert_eq!(setting_item(&settings, "voice_languages"), Some(json!(["en", "sv"])));
+        assert!(settings.voice_cleanup);
+        assert_eq!(setting_item(&settings, "voice_cleanup"), Some(json!(true)));
         assert!(settings.removed_builtins.skills.contains("tdd"));
         assert_eq!(setting_item(&settings, "failover"), Some(json!(true)));
         assert_eq!(setting_item(&settings, "notifications"), Some(json!(false)));
@@ -1683,6 +1688,7 @@ mod tests {
             ("disabled_skills", json!([1])),
             ("voice_words", json!({ "a": "b" })),
             ("voice_languages", json!("en")),
+            ("voice_cleanup", json!("yes")),
             ("guard", json!("off")),
             ("wait_for_reset", json!("off")),
             ("longest_wait", json!("forever")),

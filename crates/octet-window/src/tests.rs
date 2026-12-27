@@ -998,6 +998,8 @@ async fn a_machine_that_is_off_is_read_from_connects_copy_until_it_is_back() {
         text: "And the beans?".into(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     };
     let refused = app.connect.request(send, Some(machine.id())).await.unwrap_err();
     assert_eq!(refused, "Server is off. Connect's copy of its conversations can only be read.");

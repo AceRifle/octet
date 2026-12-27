@@ -15,11 +15,13 @@
 //! each with ten seconds, never prompting, and without the token variables
 //! of Octet's own surroundings (so that `gh` answers from its own store).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -653,6 +655,169 @@ pub(crate) fn git_run_as(dir: &Path, account: Option<&AsAccount>, args: &[&str])
 
 // ───────────────────────── GitHub's API ─────────────────────────
 
+/// Maximum number of conditional ETag GET entries kept in memory.
+const ETAG_CACHE_MAX: usize = 64;
+
+/// One cached GitHub REST GET response keyed by account tag + URL.
+#[derive(Clone)]
+struct CachedGet {
+    etag: String,
+    body: String,
+    used_at: Instant,
+}
+
+static ETAG_CACHE: OnceLock<Mutex<HashMap<String, CachedGet>>> = OnceLock::new();
+
+fn etag_cache() -> &'static Mutex<HashMap<String, CachedGet>> {
+    ETAG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Non-reversible 128-bit fingerprint of a token so separate GitHub accounts
+/// never share cached ETag responses and the raw token is never stored in the
+/// cache map.
+fn token_tag(token: &str) -> String {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x8422_2325_cbf2_9ce4;
+    for &byte in token.as_bytes() {
+        a ^= u64::from(byte);
+        a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        b = b.wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= u64::from(byte).wrapping_add(0x9e);
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+fn etag_cache_key(token: &str, url: &str) -> String {
+    format!("{}|{url}", token_tag(token))
+}
+
+/// Whether `stderr_or_err` indicates a GitHub primary or secondary API rate
+/// limit (HTTP 403/429 or GraphQL `RATE_LIMITED` / `API rate limit exceeded`).
+pub fn looks_like_rate_limit(stderr_or_err: &str) -> bool {
+    let lower = stderr_or_err.to_ascii_lowercase();
+    [
+        "api rate limit",
+        "rate limit exceeded",
+        "secondary rate limit",
+        "abuse detection mechanism",
+        "x-ratelimit-remaining: 0",
+        "x-ratelimit-remaining:0",
+        "http 429",
+        "status 429",
+        "(429)",
+        "too many requests",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Parse how long to wait from GitHub rate-limit response headers
+/// (`Retry-After`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`).
+///
+/// Returns `Some(wait)` when `Retry-After` is set or when
+/// `X-RateLimit-Remaining` is `"0"` (or absent) and `X-RateLimit-Reset` gives
+/// a Unix timestamp. Returns `None` when `X-RateLimit-Remaining` is non-zero
+/// (not exhausted) or no reset header is present.
+pub fn parse_rate_limit_reset<'a, I>(headers: I) -> Option<Duration>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let now_epoch_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    parse_rate_limit_reset_at(headers, now_epoch_secs)
+}
+
+fn parse_rate_limit_reset_at<'a, I>(headers: I, now_epoch_secs: u64) -> Option<Duration>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut retry_after: Option<u64> = None;
+    let mut remaining: Option<&str> = None;
+    let mut reset: Option<u64> = None;
+    for (name, value) in headers {
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("retry-after") {
+            if let Ok(secs) = value.parse::<u64>() {
+                retry_after = Some(secs);
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+            remaining = Some(value);
+        } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+            if let Ok(epoch) = value.parse::<u64>() {
+                reset = Some(epoch);
+            }
+        }
+    }
+    if let Some(secs) = retry_after {
+        return Some(Duration::from_secs(secs));
+    }
+    if remaining.is_some_and(|rem| rem != "0") {
+        return None;
+    }
+    reset.map(|epoch| Duration::from_secs(epoch.saturating_sub(now_epoch_secs)))
+}
+
+enum GetError {
+    Http(Box<ureq::Error>),
+    Io(std::io::Error),
+}
+
+fn lock_cache(
+    cache: &Mutex<HashMap<String, CachedGet>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, CachedGet>> {
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Conditional GET using `If-None-Match` against `cache`: returns the cached
+/// JSON body on `304 Not Modified` (0 GitHub API points) and stores `ETag` +
+/// body on `200 OK` (LRU-capped at [`ETAG_CACHE_MAX`]).
+fn get_cached_in(
+    cache: &Mutex<HashMap<String, CachedGet>>,
+    url: &str,
+    token: &str,
+    limit: Duration,
+) -> Result<String, GetError> {
+    let key = etag_cache_key(token, url);
+    let cached = {
+        let guard = lock_cache(cache);
+        guard.get(&key).cloned()
+    };
+    let mut req = asked(agent(limit).get(url), token);
+    if let Some(entry) = &cached {
+        req = req.set("If-None-Match", &entry.etag);
+    }
+    let response = req.call().map_err(|err| GetError::Http(Box::new(err)))?;
+    let status = response.status();
+    if status == 304 {
+        if let Some(entry) = cached {
+            let mut guard = lock_cache(cache);
+            if let Some(slot) = guard.get_mut(&key) {
+                slot.used_at = Instant::now();
+            }
+            return Ok(entry.body);
+        }
+        // Defensively re-fetch without If-None-Match if the entry vanished.
+        let fresh =
+            asked(agent(limit).get(url), token).call().map_err(|err| GetError::Http(Box::new(err)))?;
+        return fresh.into_string().map_err(GetError::Io);
+    }
+    let etag = response.header("etag").map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    let body = response.into_string().map_err(GetError::Io)?;
+    if status == 200 {
+        if let Some(etag) = etag {
+            let mut guard = lock_cache(cache);
+            if guard.len() >= ETAG_CACHE_MAX && !guard.contains_key(&key) {
+                if let Some(oldest) =
+                    guard.iter().min_by_key(|(_, entry)| entry.used_at).map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(key, CachedGet { etag, body: body.clone(), used_at: Instant::now() });
+        }
+    }
+    Ok(body)
+}
+
 fn agent(limit: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         // A token is never carried to another address.
@@ -693,7 +858,31 @@ fn failure(err: ureq::Error, host: &str, doing: &str) -> anyhow::Error {
     match err {
         ureq::Error::Status(401, _) => anyhow!(NOT_ACCEPTED),
         ureq::Error::Status(code, response) => {
+            let remaining = response.header("x-ratelimit-remaining").map(str::to_string);
+            let reset = response.header("x-ratelimit-reset").map(str::to_string);
+            let retry_after = response.header("retry-after").map(str::to_string);
             let body = response.into_string().unwrap_or_default();
+            let mut headers: Vec<(&str, &str)> = Vec::new();
+            if let Some(v) = remaining.as_deref() {
+                headers.push(("x-ratelimit-remaining", v));
+            }
+            if let Some(v) = reset.as_deref() {
+                headers.push(("x-ratelimit-reset", v));
+            }
+            if let Some(v) = retry_after.as_deref() {
+                headers.push(("retry-after", v));
+            }
+            let rate_limited = code == 429
+                || remaining.as_deref().is_some_and(|v| v.trim() == "0")
+                || looks_like_rate_limit(&body);
+            if rate_limited {
+                let wait = parse_rate_limit_reset(headers);
+                let hint = wait
+                    .filter(|d| !d.is_zero())
+                    .map(|d| format!(" (resets in about {} min)", d.as_secs().div_ceil(60)))
+                    .unwrap_or_default();
+                return anyhow!("GitHub API rate limit exceeded while trying to {doing}{hint} ({code}).");
+            }
             anyhow!("GitHub refused to {doing}: {} ({code}).", github_reason(&body))
         }
         ureq::Error::Transport(transport) => {
@@ -707,11 +896,30 @@ fn failure(err: ureq::Error, host: &str, doing: &str) -> anyhow::Error {
 /// not take: [`NOT_ACCEPTED`].
 pub fn user(host: &str, token: &str) -> Result<String> {
     let url = format!("{}/user", api_base(host));
-    let response = asked(agent(API_LIMIT).get(&url), token).call().map_err(|err| match err {
-        ureq::Error::Status(403, _) => anyhow!(NOT_ACCEPTED),
-        other => failure(other, host, "read the token's login"),
+    let raw = get_cached_in(etag_cache(), &url, token, API_LIMIT).map_err(|err| match err {
+        GetError::Http(boxed) => match *boxed {
+            ureq::Error::Status(403, response) => {
+                let remaining = response.header("x-ratelimit-remaining").map(str::to_string);
+                let retry_after = response.header("retry-after").map(str::to_string);
+                let is_rate = remaining.as_deref().is_some_and(|v| v.trim() == "0") || retry_after.is_some();
+                if is_rate {
+                    failure(ureq::Error::Status(403, response), host, "read the token's login")
+                } else {
+                    let body = response.into_string().unwrap_or_default();
+                    if looks_like_rate_limit(&body) {
+                        anyhow!(
+                            "GitHub API rate limit exceeded while trying to read the token's login (403)."
+                        )
+                    } else {
+                        anyhow!(NOT_ACCEPTED)
+                    }
+                }
+            }
+            other => failure(other, host, "read the token's login"),
+        },
+        GetError::Io(io) => anyhow!(io),
     })?;
-    let body: Value = serde_json::from_str(&response.into_string()?)
+    let body: Value = serde_json::from_str(&raw)
         .map_err(|_| anyhow!("GitHub's answer about the token could not be read."))?;
     body.get("login")
         .and_then(Value::as_str)
@@ -762,10 +970,11 @@ pub fn repositories(account: &AsAccount, search: Option<&str>) -> Result<Vec<Git
             "{}/user/repos?sort=pushed&per_page={PAGE}&affiliation=owner,collaborator,organization_member&page={page}",
             api_base(account.host())
         );
-        let response = asked(agent(left).get(&url), &account.token)
-            .call()
-            .map_err(|err| failure(err, account.host(), "list the repositories"))?;
-        let listed: Value = serde_json::from_str(&response.into_string()?)
+        let raw = get_cached_in(etag_cache(), &url, &account.token, left).map_err(|err| match err {
+            GetError::Http(boxed) => failure(*boxed, account.host(), "list the repositories"),
+            GetError::Io(io) => anyhow!(io),
+        })?;
+        let listed: Value = serde_json::from_str(&raw)
             .map_err(|_| anyhow!("GitHub's list of repositories could not be read."))?;
         let listed = listed.as_array().cloned().unwrap_or_default();
         let count = listed.len();
@@ -1052,13 +1261,18 @@ fn pull_request_details_with(
     };
 
     // 3. Inline diff review comments (`gh api repos/{owner}/{repo}/pulls/<number>/comments`).
-    // If `gh api` fails (e.g. unsupported or empty), keep the comments from `gh pr view`.
+    // If `gh api` fails (e.g. unsupported or empty), keep the comments from `gh pr view`,
+    // unless GitHub returned a rate-limit error (which must trigger backoff).
     let mut api_cmd = gh_in_dir(program, dir, account);
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{num}/comments");
     api_cmd.args(["api", &endpoint]);
-    if let Ran::Done { status, out, .. } = run_limited(api_cmd, GH_LIMIT) {
+    if let Ran::Done { status, out, err } = run_limited(api_cmd, GH_LIMIT) {
         if status.success() {
             comments.extend(parse_pr_inline_comments(&out));
+        } else if looks_like_rate_limit(&err) || looks_like_rate_limit(&out) {
+            let msg = err.trim();
+            let err = anyhow!("{}", if msg.is_empty() { out.trim() } else { msg });
+            return Err(refused("pull request comments", account, err));
         }
     }
 
@@ -1448,5 +1662,127 @@ mod tests {
         assert!(trunc);
         assert!(log.len() <= PR_CHECK_LOG_MAX_BYTES);
         assert!(log.chars().all(|c| c == '🔥'));
+    }
+
+    #[test]
+    fn rate_limit_detection_and_header_parsing() {
+        for hit in [
+            "HTTP 403: API rate limit exceeded for user ID 123.",
+            "You have exceeded a secondary rate limit. Please wait a few minutes.",
+            "HTTP 429: Too Many Requests",
+            "GitHub returned status 429",
+            "X-RateLimit-Remaining: 0",
+            "Triggered an abuse detection mechanism",
+        ] {
+            assert!(looks_like_rate_limit(hit), "expected rate limit: {hit}");
+        }
+        for miss in [
+            "HTTP 403: Resource not accessible by integration",
+            "HTTP 502: Bad Gateway",
+            "no pull requests found for branch \"fix-rate-limit\"",
+            "",
+        ] {
+            assert!(!looks_like_rate_limit(miss), "unexpected rate limit: {miss}");
+        }
+
+        let now = 1_700_000_000u64;
+        assert_eq!(parse_rate_limit_reset_at([("Retry-After", "120")], now), Some(Duration::from_secs(120)));
+        assert_eq!(
+            parse_rate_limit_reset_at(
+                [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1700000300")],
+                now
+            ),
+            Some(Duration::from_secs(300))
+        );
+        // Non-zero remaining means quota is not exhausted.
+        assert_eq!(
+            parse_rate_limit_reset_at(
+                [("X-RateLimit-Remaining", "42"), ("X-RateLimit-Reset", "1700000300")],
+                now
+            ),
+            None
+        );
+        // Reset timestamp in the past clamps cleanly to 0s.
+        assert_eq!(
+            parse_rate_limit_reset_at(
+                [("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "1699999900")],
+                now
+            ),
+            Some(Duration::from_secs(0))
+        );
+    }
+
+    #[test]
+    fn etag_cache_sends_if_none_match_serves_304_and_isolates_tokens() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen_headers: Vec<Option<String>> = Vec::new();
+            for step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut if_none_match = None;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("if-none-match") {
+                            if_none_match = Some(v.trim().to_string());
+                        }
+                    }
+                    line.clear();
+                }
+                seen_headers.push(if_none_match.clone());
+                let response = match step {
+                    0 => {
+                        let body = r#"{"login":"alice"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 if if_none_match.as_deref() == Some("\"v1\"") => {
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    _ => {
+                        let body = r#"{"login":"bob"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            seen_headers
+        });
+
+        let cache = Mutex::new(HashMap::new());
+        let url = format!("http://{addr}/user");
+        // 1st call for alice: 200 OK, stores ETag "v1" + body.
+        let body1 = get_cached_in(&cache, &url, "token-alice", Duration::from_secs(5))
+            .ok()
+            .expect("first GET succeeds");
+        assert_eq!(body1, r#"{"login":"alice"}"#);
+        // 2nd call for alice: sends If-None-Match: "v1", server answers 304, returns cached body!
+        let body2 = get_cached_in(&cache, &url, "token-alice", Duration::from_secs(5))
+            .ok()
+            .expect("304 GET serves cached body");
+        assert_eq!(body2, r#"{"login":"alice"}"#);
+        // Call for bob (different token): does NOT send alice's ETag or receive alice's body.
+        let body3 = get_cached_in(&cache, &url, "token-bob", Duration::from_secs(5))
+            .ok()
+            .expect("separate token GET succeeds");
+        assert_eq!(body3, r#"{"login":"bob"}"#);
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen, vec![None, Some("\"v1\"".to_string()), None]);
+        assert!(!etag_cache_key("token-alice", &url).contains("token-alice"));
     }
 }

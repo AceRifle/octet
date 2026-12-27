@@ -528,6 +528,8 @@ mod tests {
                 steer: false,
                 attachments: vec![Attachment::of(&sent)],
                 by_octet: false,
+                from_thread: None,
+                from_title: None,
             },
         };
         std::fs::write(&events_file, format!("{}\n", serde_json::to_string(&event).unwrap())).unwrap();

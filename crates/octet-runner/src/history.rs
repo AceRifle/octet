@@ -222,7 +222,14 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> EventKind {
-        EventKind::UserMessage { text: text.into(), steer: false, attachments: Vec::new(), by_octet: false }
+        EventKind::UserMessage {
+            text: text.into(),
+            steer: false,
+            attachments: Vec::new(),
+            by_octet: false,
+            from_thread: None,
+            from_title: None,
+        }
     }
 
     #[test]
@@ -236,6 +243,8 @@ mod tests {
                 octet_core::model::Attachment::of("/work/notes.txt"),
             ],
             by_octet: false,
+            from_thread: None,
+            from_title: None,
         });
         history.note(&EventKind::AssistantMessage { text: "a login page".into() });
         history.note(&user("and now?"));

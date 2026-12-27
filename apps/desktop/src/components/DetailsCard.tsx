@@ -47,6 +47,7 @@ import {
   removeThreadExtraDir,
   selectThread,
   setThreadMuted,
+  showHelpersPane,
   toast,
   useStore,
 } from "../lib/store";
@@ -67,6 +68,7 @@ export function DetailsCard({
   diff,
   problem,
   onOpenChanges,
+  onOpenHelpers,
   onClose,
 }: {
   thread: ThreadSnapshot;
@@ -79,6 +81,7 @@ export function DetailsCard({
   /** Why the changes could not be said, in the engine's words. */
   problem: string | null;
   onOpenChanges: () => void;
+  onOpenHelpers?: () => void;
   onClose: () => void;
 }) {
   const { meta } = thread;
@@ -206,6 +209,11 @@ export function DetailsCard({
           onOpenChanges={() => {
             if (mode === "over") onClose();
             onOpenChanges();
+          }}
+          onOpenHelpers={() => {
+            if (mode === "over") onClose();
+            if (onOpenHelpers !== undefined) onOpenHelpers();
+            else showHelpersPane(true);
           }}
         />
       ))}
@@ -427,13 +435,33 @@ function SubAgentItem({ child }: { child: SubAgent }) {
 }
 
 /** Active sub-agents shown directly; finished ones grouped under a folded toggle. */
-export function SubAgents({ thread, working, threads }: { thread: string; working: number; threads: readonly SubAgent[] }) {
+export function SubAgents({
+  thread,
+  working,
+  threads,
+  onOpenOverview,
+}: {
+  thread: string;
+  working: number;
+  threads: readonly SubAgent[];
+  onOpenOverview?: () => void;
+}) {
   const [finishedOpen, setFinishedOpen] = useState(false);
   const { active, finished } = splitSubAgents(threads);
   const finishedListId = `finished-sub-agents-${thread}`;
   return (
     <div className="details-group details-sub-agents">
-      <p className="details-heading">{subAgentsLine(working)}</p>
+      <div className="details-sub-head">
+        <p className="details-heading">{subAgentsLine(working)}</p>
+        <button
+          type="button"
+          className="button button-quiet button-small details-sub-overview"
+          title="Open helpers & swarm overview"
+          onClick={() => (onOpenOverview !== undefined ? onOpenOverview() : showHelpersPane(true))}
+        >
+          Overview
+        </button>
+      </div>
       {active.length > 0 && (
         <ul className="details-list">
           {active.map((child) => (
@@ -544,6 +572,7 @@ function Row({
   onPromoteWorktree,
   onPick,
   onOpenChanges,
+  onOpenHelpers,
 }: {
   row: DetailRow;
   thread: ThreadSnapshot;
@@ -555,6 +584,7 @@ function Row({
   onPromoteWorktree: () => void;
   onPick: (action: GitAction) => void;
   onOpenChanges: () => void;
+  onOpenHelpers: () => void;
 }) {
   const { meta } = thread;
   switch (row.kind) {
@@ -715,7 +745,15 @@ function Row({
     case "tasks":
       return <TasksRow items={row.items} done={row.done} />;
     case "sub_agents":
-      return <SubAgents key={meta.id} thread={meta.id} working={row.working} threads={row.threads} />;
+      return (
+        <SubAgents
+          key={meta.id}
+          thread={meta.id}
+          working={row.working}
+          threads={row.threads}
+          onOpenOverview={onOpenHelpers}
+        />
+      );
     case "about":
       // (Its own state per thread: folded again each time a thread is opened.)
       return <About key={meta.id} thread={meta.id} notes={row.notes} />;

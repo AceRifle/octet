@@ -383,6 +383,9 @@ struct Turn {
     /// Set when this turn is compacting the conversation rather than
     /// answering a user message.
     compact: Option<CompactMode>,
+    /// True when this turn was started (or steered) by the human user rather
+    /// than by Octet carry-on or another thread's `thread_send`.
+    is_human_turn: bool,
 }
 
 /// The account ran out of usage in the middle of a turn, and the engine has
@@ -482,6 +485,8 @@ struct Runner {
     shared: Shared,
     /// Whether any child sub-agent of this thread is currently busy.
     helpers_busy: bool,
+    /// When the current compaction turn began (`None` outside compaction).
+    compacting_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Runner {
@@ -548,6 +553,7 @@ impl Runner {
             answers,
             shared,
             helpers_busy: false,
+            compacting_since: None,
         })
     }
 
@@ -621,6 +627,8 @@ impl Runner {
                 by_octet,
                 hold,
                 wait_for_helpers,
+                from_thread,
+                from_title,
             } => {
                 // What the engine did to make the thread's copy ready
                 // (files brought, a set-up command and its output): plain
@@ -638,7 +646,15 @@ impl Runner {
                 if let Some(note) = note {
                     self.append(EventKind::Info { text: note });
                 }
-                let message = Message { text, prompt, attachments, by_octet, wait_for_helpers };
+                let message = Message {
+                    text,
+                    prompt,
+                    attachments,
+                    by_octet,
+                    wait_for_helpers,
+                    from_thread,
+                    from_title,
+                };
                 if by_octet {
                     // Octet carrying on by itself goes first: messages held
                     // in the queue follow it, as they would have followed
@@ -656,17 +672,25 @@ impl Runner {
                 self.paused = false;
                 self.pump().await
             }
-            RunnerCommand::Steer { queue_id, text, attachments } => {
+            RunnerCommand::Steer { queue_id, text, attachments, from_thread, from_title } => {
                 // A queued message goes in as what it was written out as,
                 // with the files it was queued with.
                 let message = match queue_id {
-                    Some(id) => self.queue.remove(id),
+                    Some(id) => self.queue.remove(id).map(|mut msg| {
+                        if msg.from_thread.is_none() {
+                            msg.from_thread = from_thread;
+                            msg.from_title = from_title;
+                        }
+                        msg
+                    }),
                     None => text.map(|text| Message {
                         text,
                         prompt: None,
                         attachments,
                         by_octet: false,
                         wait_for_helpers: false,
+                        from_thread,
+                        from_title,
                     }),
                 };
                 match message.filter(|message| !message.text.trim().is_empty()) {
@@ -720,6 +744,7 @@ impl Runner {
                 self.deny_own();
                 self.approvals.clear();
                 self.force_stop_backend().await;
+                self.compacting_since = None;
                 if self.turn.is_some() {
                     self.close_turn(StopReason::Interrupted, None);
                     self.queue.save();
@@ -736,6 +761,10 @@ impl Runner {
                 if !busy {
                     return self.pump().await;
                 }
+                Flow::Continue
+            }
+            RunnerCommand::AgentNotice { title, text, urgent } => {
+                self.append(EventKind::AgentNotice { title, text, urgent });
                 Flow::Continue
             }
             RunnerCommand::Ask { id, tool, summary, detail } => {
@@ -996,8 +1025,15 @@ impl Runner {
         }
         let Some(config) = self.config.clone() else {
             self.refuse("The thread has no settings yet.");
+            self.send_state();
             return Flow::Continue;
         };
+        // Mark the thread as compacting right away so windows show live
+        // progress even while the vendor CLI starts up or resumes its session.
+        self.status = ThreadStatus::Running;
+        self.compacting_since = Some(chrono::Utc::now());
+        self.send_state();
+
         let key = BackendKey::of(&config);
         let profile_dir = config.account.as_ref().and_then(|account| account.profile_dir.clone());
         let own_key = session_key(&config.target.provider, key.account.as_deref());
@@ -1020,6 +1056,7 @@ impl Runner {
                     Ok(CompactOutcome::Started) => {
                         let session = self.live.as_ref().map(|live| live.session_key.clone());
                         self.status = ThreadStatus::Running;
+                        self.compacting_since.get_or_insert_with(chrono::Utc::now);
                         self.turn = Some(Turn {
                             text: String::new(),
                             attachments: Vec::new(),
@@ -1033,6 +1070,7 @@ impl Runner {
                             message_seq: self.log.last_seq(),
                             pointed: false,
                             compact: Some(CompactMode::Native { emitted: false }),
+                            is_human_turn: false,
                         });
                         self.send_state();
                         return Flow::Continue;
@@ -1159,6 +1197,7 @@ impl Runner {
             };
             let start = if try_live { Start::Normal } else { Start::Fresh };
             self.status = ThreadStatus::Running;
+            self.compacting_since.get_or_insert_with(chrono::Utc::now);
             self.turn = Some(Turn {
                 text: prompt.clone(),
                 attachments: Vec::new(),
@@ -1176,6 +1215,7 @@ impl Runner {
                     captured: String::new(),
                     deltas: String::new(),
                 }),
+                is_human_turn: false,
             });
             self.send_state();
             match self.dispatch(&prompt, &[], start).await {
@@ -1218,12 +1258,14 @@ impl Runner {
                             self.usage = usage;
                         }
                         self.status = ThreadStatus::Idle;
+                        self.compacting_since = None;
                         self.touch();
                         self.send_state();
                     }
                     StopReason::Interrupted => {
                         self.append(EventKind::Info { text: "Compaction was stopped.".into() });
                         self.status = ThreadStatus::Idle;
+                        self.compacting_since = None;
                         self.touch();
                         self.send_state();
                     }
@@ -1236,6 +1278,7 @@ impl Runner {
                             return self.start_summary_compact(false).await;
                         }
                         self.status = ThreadStatus::Error;
+                        self.compacting_since = None;
                         self.touch();
                         self.send_state();
                     }
@@ -1258,6 +1301,7 @@ impl Runner {
                     StopReason::Interrupted => {
                         self.append(EventKind::Info { text: "Compaction was stopped.".into() });
                         self.status = ThreadStatus::Idle;
+                        self.compacting_since = None;
                         self.touch();
                         self.send_state();
                     }
@@ -1310,6 +1354,7 @@ impl Runner {
         self.approvals.clear();
         self.limit = None;
         self.status = ThreadStatus::Idle;
+        self.compacting_since = None;
         self.touch();
         self.send(RunnerMessage::State(RunnerState { reset_sessions: true, ..self.state() }));
     }
@@ -1556,6 +1601,20 @@ impl Runner {
     }
 
     async fn steer(&mut self, message: Message) -> Flow {
+        if message.from_thread.is_some()
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.is_human_turn || self.status == ThreadStatus::WaitingApproval)
+        {
+            // Never interrupt or mid-turn hijack an active human turn (or a
+            // turn waiting for the person's approval/answer): queue the
+            // inter-thread message politely until the turn finishes.
+            self.queue.push(message);
+            self.queue.save();
+            self.send_state();
+            return Flow::Continue;
+        }
         self.paused = false;
         if self.turn.is_none() {
             // Nothing is running, so "now" simply means next.
@@ -1580,11 +1639,18 @@ impl Runner {
         };
         match outcome {
             SteerOutcome::Injected => {
+                if message.from_thread.is_none() {
+                    if let Some(turn) = self.turn.as_mut() {
+                        turn.is_human_turn = true;
+                    }
+                }
                 self.append(EventKind::UserMessage {
                     text: message.text,
                     steer: true,
                     attachments: message.attachments,
                     by_octet: false,
+                    from_thread: message.from_thread,
+                    from_title: message.from_title,
                 });
                 self.queue.save();
                 self.send_state();
@@ -1945,11 +2011,14 @@ impl Runner {
         // that was written out as, when it was (a `/command`, a `/skill`).
         let text = message.for_ai().to_string();
         let attachments = message.attachments;
+        let is_human_turn = !message.by_octet && message.from_thread.is_none();
         self.append(EventKind::UserMessage {
             text: message.text,
             steer,
             attachments: attachments.clone(),
             by_octet: message.by_octet,
+            from_thread: message.from_thread,
+            from_title: message.from_title,
         });
         let message_seq = self.log.last_seq();
         self.append(EventKind::TurnStarted {
@@ -1970,6 +2039,7 @@ impl Runner {
             message_seq,
             pointed: false,
             compact: None,
+            is_human_turn,
         });
         self.queue.save();
         self.send_state();
@@ -2280,6 +2350,7 @@ impl Runner {
         }
         self.append(EventKind::TurnCompleted { stop, usage });
         self.status = if stop == StopReason::Failed { ThreadStatus::Error } else { ThreadStatus::Idle };
+        self.compacting_since = None;
         let carry_on = match stop {
             StopReason::Completed => true,
             // Interrupted on purpose, to make room for a steered message.
@@ -2394,6 +2465,7 @@ impl Runner {
             queue_held: self.paused && !self.queue.is_empty(),
             questions: self.questions.clone(),
             background: self.background,
+            compacting_since: self.compacting_since,
         }
     }
 
@@ -2726,6 +2798,7 @@ mod tests {
             message_seq: 1,
             pointed: false,
             compact: None,
+            is_human_turn: true,
         });
 
         // First-turn error matching "No message found with message.uuid" is
@@ -2804,6 +2877,8 @@ mod tests {
                 by_octet: false,
                 hold: false,
                 wait_for_helpers: true,
+                from_thread: None,
+                from_title: None,
             })
             .await;
         assert!(runner.turn.is_none(), "hard-queued message must not start while helpers are busy");
@@ -2837,6 +2912,8 @@ mod tests {
                 by_octet: false,
                 hold: false,
                 wait_for_helpers: false,
+                from_thread: None,
+                from_title: None,
             })
             .await;
         assert!(runner.queue.is_empty(), "regular message should not wait for helpers");
@@ -2846,6 +2923,120 @@ mod tests {
                 |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "regular follow-up")
             ),
             "regular message should dispatch immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn agent_notice_command_appends_event_to_log() {
+        let root = std::env::temp_dir().join(format!("octet-runner-notice-{}", octet_core::new_id()));
+        let paths = Paths::at(&root);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-notice", tx).unwrap();
+
+        let flow = runner
+            .on_command(RunnerCommand::AgentNotice {
+                title: "Build ready".into(),
+                text: "Preview is up.".into(),
+                urgent: true,
+            })
+            .await;
+        assert!(matches!(flow, Flow::Continue));
+
+        let events = eventlog::read(&paths.events_file("t-notice"), 0).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::AgentNotice { title, text, urgent: true }
+                if title == "Build ready" && text == "Preview is up."
+        )));
+        let emitted = rx.try_recv().ok();
+        assert!(matches!(
+            emitted,
+            Some(Out::Message(RunnerMessage::Event(Event {
+                kind: EventKind::AgentNotice { urgent: true, .. },
+                ..
+            })))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn inter_thread_steer_queues_instead_of_interrupting_active_human_turn() {
+        let root = std::env::temp_dir().join(format!("octet-runner-priority-{}", octet_core::new_id()));
+        let paths = Paths::at(&root);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut runner = Runner::open(&paths, "t-prio", tx).unwrap();
+        runner.status = ThreadStatus::Running;
+        runner.turn = Some(Turn {
+            text: "human prompt".into(),
+            attachments: Vec::new(),
+            resumed: false,
+            forked: false,
+            resume_at_failed: false,
+            produced: false,
+            retried: false,
+            session: None,
+            mark: 0,
+            message_seq: 1,
+            pointed: false,
+            compact: None,
+            is_human_turn: true,
+        });
+
+        let flow = runner
+            .on_command(RunnerCommand::Steer {
+                queue_id: None,
+                text: Some("worker finished".into()),
+                attachments: Vec::new(),
+                from_thread: Some("t-worker".into()),
+                from_title: Some("Worker 1".into()),
+            })
+            .await;
+        assert!(matches!(flow, Flow::Continue));
+        assert!(runner.turn.is_some(), "human turn must keep running without interruption");
+        assert!(runner.steer_next.is_none(), "inter-thread steer must not set steer_next");
+        assert!(runner.interrupt_deadline.is_none(), "inter-thread steer must not interrupt");
+        let queued = runner.queue.items();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "worker finished");
+        assert_eq!(queued[0].from_thread.as_deref(), Some("t-worker"));
+        assert_eq!(queued[0].from_title.as_deref(), Some("Worker 1"));
+
+        // WaitingApproval on a non-human turn is also protected from inter-thread steer.
+        runner.turn.as_mut().unwrap().is_human_turn = false;
+        runner.status = ThreadStatus::WaitingApproval;
+        let _ = runner
+            .on_command(RunnerCommand::Steer {
+                queue_id: None,
+                text: Some("second worker ping".into()),
+                attachments: Vec::new(),
+                from_thread: Some("t-worker-2".into()),
+                from_title: Some("Worker 2".into()),
+            })
+            .await;
+        assert!(runner.turn.is_some());
+        assert_eq!(runner.queue.items().len(), 2);
+        assert_eq!(runner.queue.items()[1].from_thread.as_deref(), Some("t-worker-2"));
+
+        // Human steer (`from_thread: None`) is NOT deferred by the inter-thread guard.
+        runner.status = ThreadStatus::Running;
+        runner.turn.as_mut().unwrap().is_human_turn = true;
+        let _ = runner
+            .on_command(RunnerCommand::Steer {
+                queue_id: None,
+                text: Some("human correction".into()),
+                attachments: Vec::new(),
+                from_thread: None,
+                from_title: None,
+            })
+            .await;
+        // Without a live backend, human steer interrupts and closes the turn
+        // (then starts/fails with no config), proving it was NOT merely deferred behind the guard.
+        assert!(
+            runner.turn.is_none(),
+            "human steer must interrupt an active turn when live backend cannot inject"
         );
 
         let _ = std::fs::remove_dir_all(&root);

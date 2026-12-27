@@ -15,7 +15,7 @@
 //! is found later is told to every window (`Notification::ThreadGit`).
 
 use octet_core::model::Workspace;
-use octet_core::proto::{PullRequestInfo, ThreadGit};
+use octet_core::proto::{PullRequestDetails, PullRequestInfo, ThreadGit};
 use octet_workspace as git;
 
 use super::*;
@@ -27,13 +27,24 @@ const FRESH: Duration = Duration::from_secs(30);
 /// How long nothing is looked for after the GitHub CLI could not be
 /// started, or said nobody is signed in to it.
 const REST: Duration = Duration::from_secs(15 * 60);
+/// How long a cached `PullRequestDetails` answer is served without calling `gh`.
+const DETAILS_KEEP: Duration = Duration::from_secs(30);
+/// Maximum number of `(repo, number)` PR detail entries kept in memory.
+const DETAILS_CACHE_MAX: usize = 64;
+/// Default backoff when GitHub reports an API rate limit.
+const RATE_LIMIT_REST: Duration = Duration::from_secs(5 * 60);
+/// Hard cap on rate-limit backoff duration.
+const RATE_LIMIT_REST_MAX: Duration = Duration::from_secs(15 * 60);
+/// Plain-language message returned when GitHub's API rate limit is hit.
+const RATE_LIMIT_MESSAGE: &str = "GitHub's API rate limit was reached. Octet will pause PR checks for a few minutes and try again automatically.";
 /// How long the GitHub CLI is given to answer.
 const LOOK_LIMIT: Duration = Duration::from_secs(20);
 /// How many looks run at once.
 const AT_ONCE: usize = 2;
 
 /// The times above; a debug build takes them from `OCTET_PR_KEEP_SECS`,
-/// `OCTET_PR_FRESH_SECS`, `OCTET_PR_REST_SECS` and `OCTET_PR_LOOK_SECS`
+/// `OCTET_PR_FRESH_SECS`, `OCTET_PR_REST_SECS`, `OCTET_PR_LOOK_SECS`,
+/// `OCTET_PR_DETAILS_KEEP_SECS` and `OCTET_PR_RATE_LIMIT_REST_SECS`
 /// (for the tests).
 #[derive(Clone, Copy)]
 struct Times {
@@ -41,6 +52,8 @@ struct Times {
     fresh: Duration,
     rest: Duration,
     look: Duration,
+    details_keep: Duration,
+    rate_limit_rest: Duration,
 }
 
 impl Times {
@@ -50,6 +63,8 @@ impl Times {
             fresh: seconds("OCTET_PR_FRESH_SECS", FRESH),
             rest: seconds("OCTET_PR_REST_SECS", REST),
             look: seconds("OCTET_PR_LOOK_SECS", LOOK_LIMIT),
+            details_keep: seconds("OCTET_PR_DETAILS_KEEP_SECS", DETAILS_KEEP),
+            rate_limit_rest: seconds("OCTET_PR_RATE_LIMIT_REST_SECS", RATE_LIMIT_REST),
         }
     }
 }
@@ -110,6 +125,13 @@ pub(super) enum Why {
     Opened,
 }
 
+/// Why background PR looks are paused (`PullRequests::resting_until`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestReason {
+    Unavailable,
+    RateLimited,
+}
+
 /// What the engine knows of the threads' branches and pull requests.
 pub(super) struct PullRequests {
     times: Times,
@@ -126,6 +148,10 @@ pub(super) struct PullRequests {
     waiting: VecDeque<(Key, PathBuf)>,
     /// Nothing is looked for until then.
     resting_until: Option<Instant>,
+    /// Why looks are resting (to tell rate limits apart from missing/signed-out `gh`).
+    rest_reason: Option<RestReason>,
+    /// Short-TTL cache for `PullRequestDetails`, keyed by `(repo, pr_number)`.
+    details_cache: HashMap<(PathBuf, u64), (Instant, PullRequestDetails)>,
     /// What every window was last told of each thread (a thread that is not
     /// here was told nothing: no branch, no pull request).
     told: HashMap<String, ThreadGit>,
@@ -141,6 +167,8 @@ impl Default for PullRequests {
             again: HashSet::new(),
             waiting: VecDeque::new(),
             resting_until: None,
+            rest_reason: None,
+            details_cache: HashMap::new(),
             told: HashMap::new(),
         }
     }
@@ -149,6 +177,57 @@ impl Default for PullRequests {
 impl PullRequests {
     fn resting(&self, now: Instant) -> bool {
         self.resting_until.is_some_and(|until| now < until)
+    }
+
+    fn resting_for_rate_limit(&self, now: Instant) -> bool {
+        self.resting(now) && self.rest_reason == Some(RestReason::RateLimited)
+    }
+
+    /// Enter rate-limit backoff (default 5 min, capped at 15 min) and drop any
+    /// queued background PR looks so GitHub stops being hammered.
+    fn note_rate_limit(&mut self, now: Instant, suggested: Option<Duration>) {
+        let rest = suggested
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(RATE_LIMIT_REST_MAX))
+            .unwrap_or_else(|| self.times.rate_limit_rest.min(RATE_LIMIT_REST_MAX));
+        self.resting_until = Some(now + rest);
+        self.rest_reason = Some(RestReason::RateLimited);
+        self.again.clear();
+        self.waiting.clear();
+    }
+
+    /// Return a fresh cached `PullRequestDetails` for `(repo, number)`, if within TTL.
+    fn cached_details(&self, repo: &Path, number: u64, now: Instant) -> Option<PullRequestDetails> {
+        let (at, details) = self.details_cache.get(&(repo.to_path_buf(), number))?;
+        (now.saturating_duration_since(*at) < self.times.details_keep).then(|| details.clone())
+    }
+
+    /// Store `details` in the short-TTL cache, evicting expired/oldest entries past the cap.
+    fn store_details(&mut self, repo: PathBuf, details: PullRequestDetails, now: Instant) {
+        let keep = self.times.details_keep;
+        self.details_cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < keep);
+        let key = (repo, details.number);
+        if self.details_cache.len() >= DETAILS_CACHE_MAX && !self.details_cache.contains_key(&key) {
+            if let Some(oldest) =
+                self.details_cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+            {
+                self.details_cache.remove(&oldest);
+            }
+        }
+        self.details_cache.insert(key, (now, details));
+    }
+
+    /// Invalidate cached `PullRequestDetails` for a specific PR (`Some(number)`)
+    /// or all PRs in `repo` (`None`).
+    fn invalidate_details(&mut self, repo: &Path, number: Option<u64>) {
+        match number {
+            Some(number) => {
+                self.details_cache.remove(&(repo.to_path_buf(), number));
+            }
+            None => {
+                self.details_cache.retain(|(cached_repo, _), _| cached_repo != repo);
+            }
+        }
     }
 
     /// What is known of `thread` now.
@@ -227,8 +306,20 @@ impl Engine {
         Response::PullRequests { found }
     }
 
+    /// Canonical repository key for `details_cache` for a thread (shared across
+    /// the project folder and all of its worktree copies).
+    fn details_repo_key(&self, thread: &str) -> Option<PathBuf> {
+        let snapshot = self.threads.get(thread)?;
+        let owner = self.owner(&snapshot.meta);
+        if snapshot.meta.no_project || owner.no_project {
+            return None;
+        }
+        Some(owner.workspace.as_ref().map(|w| w.repo.clone()).unwrap_or_else(|| owner.project_dir.clone()))
+    }
+
     /// `Request::PullRequestDetails`: fetch checks and review comments for
-    /// `thread`'s pull request off the loop.
+    /// `thread`'s pull request off the loop, serving from the short-TTL cache
+    /// when fresh and backing off cleanly on GitHub rate limits.
     pub(super) fn pull_request_details_asked(
         &mut self,
         reply: Reply,
@@ -241,9 +332,20 @@ impl Engine {
         if snapshot.meta.no_project || owner.no_project {
             bail!("This thread has no project folder, so it has no pull request.");
         }
+        let repo_key =
+            owner.workspace.as_ref().map(|w| w.repo.clone()).unwrap_or_else(|| owner.project_dir.clone());
+        let cached_number = self.pull.known(&thread).pull_request.map(|pr| pr.number);
+        let now = Instant::now();
+        if let Some(number) = cached_number {
+            if let Some(details) = self.pull.cached_details(&repo_key, number, now) {
+                return Ok(Some(Response::PullRequestDetails(details)));
+            }
+        }
+        if self.pull.resting_for_rate_limit(now) {
+            bail!(RATE_LIMIT_MESSAGE);
+        }
         let work_dir = owner.work_dir().to_path_buf();
         let run_as = self.run_as(&owner.project_dir);
-        let cached_number = self.pull.known(&thread).pull_request.map(|pr| pr.number);
         let limit = self.pull.times.look;
         self.later(
             reply,
@@ -259,6 +361,9 @@ impl Engine {
                         git::PullRequestLook::SignedOut => {
                             bail!("Sign in to the GitHub CLI (`gh auth login`) first.")
                         }
+                        git::PullRequestLook::RateLimited => {
+                            bail!("API rate limit exceeded")
+                        }
                         git::PullRequestLook::None | git::PullRequestLook::Unknown => {
                             bail!("No pull request found for this thread's branch.")
                         }
@@ -266,7 +371,19 @@ impl Engine {
                 };
                 git::pull_request_details(&work_dir, number, account.as_ref())
             },
-            |_engine, done| Ok(Response::PullRequestDetails(done?)),
+            move |engine, done| match done {
+                Ok(details) => {
+                    engine.pull.store_details(repo_key, details.clone(), Instant::now());
+                    Ok(Response::PullRequestDetails(details))
+                }
+                Err(err) => {
+                    if git::github::looks_like_rate_limit(&format!("{err:#}")) {
+                        engine.pull.note_rate_limit(Instant::now(), None);
+                        bail!(RATE_LIMIT_MESSAGE);
+                    }
+                    Err(err)
+                }
+            },
         );
         Ok(None)
     }
@@ -292,6 +409,9 @@ impl Engine {
         if snapshot.meta.no_project || owner.no_project {
             bail!("This thread has no project folder, so it has no pull request.");
         }
+        let repo_key =
+            owner.workspace.as_ref().map(|w| w.repo.clone()).unwrap_or_else(|| owner.project_dir.clone());
+        let cached_number = self.pull.known(&thread).pull_request.map(|pr| pr.number);
         let work_dir = owner.work_dir().to_path_buf();
         let run_as = self.run_as(&owner.project_dir);
         let asked = thread.clone();
@@ -303,6 +423,7 @@ impl Engine {
             },
             move |engine, done| {
                 let count = done?;
+                engine.pull.invalidate_details(&repo_key, cached_number);
                 engine.pull_request_moved(&asked, Why::Pushed);
                 Ok(Response::PullRequestRerun { count })
             },
@@ -342,8 +463,17 @@ impl Engine {
     }
 
     /// Octet's own Push or Pull request action for `thread` went through:
-    /// its pull request is looked for again at once.
+    /// invalidate cached PR details and look for its pull request again at once.
     pub(super) fn pull_request_moved(&mut self, thread: &str, why: Why) {
+        if matches!(why, Why::Pushed | Why::Opened) {
+            if let Some(repo_key) = self.details_repo_key(thread) {
+                let number = match why {
+                    Why::Opened => None,
+                    _ => self.pull.known(thread).pull_request.map(|pr| pr.number),
+                };
+                self.pull.invalidate_details(&repo_key, number);
+            }
+        }
         let Some(snapshot) = self.threads.get(thread) else { return };
         let owner = self.owner(&snapshot.meta);
         if owner.no_project {
@@ -400,6 +530,7 @@ impl Engine {
         if why == Why::Opened {
             // The GitHub CLI has just opened a pull request: it works.
             self.pull.resting_until = None;
+            self.pull.rest_reason = None;
         }
         let mut due: Vec<(Key, PathBuf)> = Vec::new();
         let mut threads = Vec::with_capacity(places.len());
@@ -497,6 +628,19 @@ impl Engine {
                 self.start_looks();
                 return;
             }
+            git::PullRequestLook::RateLimited => {
+                if !self.pull.resting(now) {
+                    let mins =
+                        self.pull.times.rate_limit_rest.min(RATE_LIMIT_REST_MAX).as_secs().div_ceil(60);
+                    eprintln!(
+                        "[{}] GitHub's API rate limit was reached, so pull requests are not looked for \
+                         during the next {mins} minutes",
+                        Utc::now(),
+                    );
+                }
+                self.pull.note_rate_limit(now, None);
+                return;
+            }
             git::PullRequestLook::Missing | git::PullRequestLook::SignedOut => {
                 // Said once, in Octet's own words: nothing of the GitHub
                 // CLI's (which could name the person) goes into the log.
@@ -513,6 +657,7 @@ impl Engine {
                     );
                 }
                 self.pull.resting_until = Some(now + self.pull.times.rest);
+                self.pull.rest_reason = Some(RestReason::Unavailable);
                 self.pull.again.clear();
                 None
             }
@@ -563,7 +708,14 @@ mod tests {
     }
 
     fn times() -> Times {
-        Times { keep: KEEP, fresh: FRESH, rest: REST, look: LOOK_LIMIT }
+        Times {
+            keep: KEEP,
+            fresh: FRESH,
+            rest: REST,
+            look: LOOK_LIMIT,
+            details_keep: DETAILS_KEEP,
+            rate_limit_rest: RATE_LIMIT_REST,
+        }
     }
 
     #[test]
@@ -641,5 +793,115 @@ mod tests {
             pull.known("never-asked"),
             ThreadGit { thread: "never-asked".into(), ..Default::default() }
         );
+    }
+
+    #[test]
+    fn details_cache_serves_within_ttl_invalidates_and_caps_rate_limit_backoff() {
+        let mut pull = PullRequests { times: times(), ..Default::default() };
+        let now = Instant::now();
+        let repo = PathBuf::from("/work/app");
+        let details = PullRequestDetails { number: 42, checks: Vec::new(), comments: Vec::new() };
+
+        pull.store_details(repo.clone(), details.clone(), now);
+        assert_eq!(pull.cached_details(&repo, 42, now + Duration::from_secs(10)), Some(details.clone()));
+        assert_eq!(pull.cached_details(&repo, 42, now + DETAILS_KEEP), None);
+
+        // Invalidate specific PR number leaves sibling PR intact.
+        let other = PullRequestDetails { number: 43, checks: Vec::new(), comments: Vec::new() };
+        pull.store_details(repo.clone(), details.clone(), now);
+        pull.store_details(repo.clone(), other.clone(), now);
+        pull.invalidate_details(&repo, Some(42));
+        assert_eq!(pull.cached_details(&repo, 42, now), None);
+        assert_eq!(pull.cached_details(&repo, 43, now), Some(other));
+
+        // Invalidate whole repo clears remaining entries.
+        pull.invalidate_details(&repo, None);
+        assert_eq!(pull.cached_details(&repo, 43, now), None);
+
+        // Rate-limit backoff pauses background looks and is capped at 15 minutes.
+        let fix = key("octet/fix");
+        pull.waiting.push_back((fix.clone(), repo.clone()));
+        pull.again.insert(fix.clone());
+        pull.note_rate_limit(now, Some(Duration::from_secs(60 * 60)));
+        assert!(pull.resting_for_rate_limit(now + Duration::from_secs(14 * 60)));
+        assert!(!pull.resting_for_rate_limit(now + RATE_LIMIT_REST_MAX + Duration::from_secs(1)));
+        assert!(pull.waiting.is_empty() && pull.again.is_empty());
+        assert!(!pull.wanted(&fix, Why::Asked, now + Duration::from_secs(10)));
+    }
+
+    #[tokio::test]
+    async fn pull_request_details_returns_cached_synchronously_and_backs_off_when_rate_limited() {
+        let dir = std::env::temp_dir().join(format!("octet-pr-cache-{}", octet_core::new_id()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (inbox, _rx) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let now = Utc::now();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "t-pr",
+                "title": "PR thread",
+                "project_dir": repo,
+                "target": { "provider": "claude", "model": "opus" },
+                "permission": "accept_edits",
+                "status": "idle",
+                "created_at": now,
+                "updated_at": now,
+            }
+        }))
+        .unwrap();
+        engine.threads.insert("t-pr".into(), snapshot);
+
+        let pr_key = Key { repo: repo.join(".git"), branch: "feat/cache".into() };
+        engine.pull.places.insert(
+            "t-pr".into(),
+            Some(Place {
+                branch: "feat/cache".into(),
+                key: Some(pr_key.clone()),
+                look_in: Some(repo.clone()),
+            }),
+        );
+        engine.pull.found.insert(
+            pr_key.clone(),
+            Found {
+                at: Instant::now(),
+                pull_request: Some(PullRequestInfo {
+                    number: 99,
+                    url: "https://github.com/me/app/pull/99".into(),
+                    title: "Cache PR".into(),
+                    state: octet_core::proto::PullRequestState::Open,
+                }),
+                unsure: false,
+            },
+        );
+        let cached = PullRequestDetails { number: 99, checks: Vec::new(), comments: Vec::new() };
+        engine.pull.store_details(repo.clone(), cached.clone(), Instant::now());
+
+        // Fresh cache hit returns synchronously with 0 gh calls.
+        let reply = Reply { conn: 1, id: 1, token: 0 };
+        let res = engine
+            .pull_request_details_asked(reply, "t-pr".into())
+            .unwrap()
+            .expect("cached PrDetails must return synchronously");
+        assert!(matches!(res, Response::PullRequestDetails(ref d) if d == &cached));
+
+        // Mutation (Why::Pushed) invalidates the cached details.
+        engine.pull_request_moved("t-pr", Why::Pushed);
+        assert_eq!(engine.pull.cached_details(&repo, 99, Instant::now()), None);
+
+        // Background look hitting RateLimited pauses checks and preserves known PR info.
+        engine.looked(pr_key.clone(), repo.clone(), git::PullRequestLook::RateLimited);
+        assert!(engine.pull.resting_for_rate_limit(Instant::now()));
+        assert_eq!(engine.pull.known("t-pr").pull_request.map(|p| p.number), Some(99));
+
+        // Cache-miss PullRequestDetails during rate-limit backoff returns clear plain-language sentence.
+        let err = engine.pull_request_details_asked(reply, "t-pr".into()).unwrap_err().to_string();
+        assert_eq!(err, RATE_LIMIT_MESSAGE);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,8 @@ export const CHANGED_TAG = "Changed";
 export const BACK_TO_OCTET = "Back to Octet's own";
 export const BRING_BACK = "Bring back the ones Octet came with";
 export const MAY_CHANGE_FILES = "May change files";
+export const FILE_PATTERNS_LABEL = "Applies to files";
+export const FILE_PATTERNS_NOTE = "Kept as written in this agent's file when you save.";
 /** The quiet line under each list (no file format on screen otherwise). */
 export const PROJECT_CARRIES: Record<LibraryKind, string> = {
   agent: "A project can carry agents of its own in its .octet folder.",
@@ -229,6 +231,20 @@ export function agentEfforts(catalog: readonly ProviderCatalog[], choice: string
 /** The effort that is kept when the model changes: the same one when the new model offers it, else "Default". */
 export function effortAfter(catalog: readonly ProviderCatalog[], choice: string | null, effort: string | null): string | null {
   return effort !== null && (agentModel(catalog, choice)?.efforts ?? []).includes(effort) ? effort : null;
+}
+
+const NONE_PATHS: readonly string[] = Object.freeze([]);
+
+/** Clean, non-empty file-match patterns for an agent (returns one shared empty list when none). */
+export function agentPaths(paths: readonly string[] | null | undefined): readonly string[] {
+  if (!paths || paths.length === 0) return NONE_PATHS;
+  const cleaned = paths.map((pattern) => pattern.trim()).filter((pattern) => pattern !== "");
+  return cleaned.length === 0 ? NONE_PATHS : cleaned;
+}
+
+/** One comma-separated line of an agent's file-match patterns, or "" when none. */
+export function formatAgentPaths(paths: readonly string[] | null | undefined): string {
+  return agentPaths(paths).join(", ");
 }
 
 /**

@@ -262,6 +262,8 @@ fn send(thread: &str, text: &str) -> Request {
         text: text.to_string(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     }
 }
 

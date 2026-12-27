@@ -30,6 +30,8 @@ fn send(text: &str) -> Request {
         text: text.into(),
         attachments: Vec::new(),
         wait_for_helpers: false,
+        from_thread: None,
+        from_title: None,
     }
 }
 

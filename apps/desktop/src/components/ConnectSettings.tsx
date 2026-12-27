@@ -37,6 +37,7 @@ import {
   localOverridesWith,
   mayChoose,
   notSharedWords,
+  overrideDriftSummary,
   secretsWords,
   SHARED_SETTINGS,
   standingWords,
@@ -54,8 +55,10 @@ import {
   loadShared,
   pairDevice,
   pairingShown,
+  pushLocalOverrideToShared,
   putAskAside,
   removeDevice,
+  resetAllLocalOverrides,
   chooseKeptVersion,
   updateMachineOctet,
   useStore,
@@ -71,7 +74,7 @@ import { ProgramsThere } from "./ProgramInstall";
 /** On a phone: the tag of the computer that stands in, and of the phone among the devices. */
 const STANDS_IN = "Stands in";
 const THIS_PHONE_TAG = "This phone";
-import { Button, Dialog, Spinner } from "./ui";
+import { Button, Dialog, Icon, Spinner } from "./ui";
 import { MarkedBox, Row, RowText, SettingBox, SubHead } from "./SettingRow";
 import { SectionTitle, useMarked } from "./SettingsSearch";
 import { CONNECT, settingTarget, thingTarget, type SettingText } from "../lib/settingstexts";
@@ -726,6 +729,8 @@ function Shared({ connect }: { connect: ConnectInfo }) {
   /** The version being used or dropped right now. */
   const [busy, setBusy] = useState<string | null>(null);
   const [choiceProblem, setChoiceProblem] = useState<string | null>(null);
+  const [resettingOverrides, setResettingOverrides] = useState(false);
+  const [pushingOverride, setPushingOverride] = useState<string | null>(null);
   const choose = mayChoose(connect.rights);
   const now = Date.now();
 
@@ -767,10 +772,51 @@ function Shared({ connect }: { connect: ConnectInfo }) {
   const secrets = secretsWords(connect.secrets);
   const notShared = notSharedWords(connect.shared, accounts);
   const changed = overview !== null ? changedLast(overview.items, accounts, now) : [];
+  const localOverrides = settings?.local_setting_overrides ?? [];
+  const driftSummary =
+    canSyncedSettings && settings !== null ? overrideDriftSummary(localOverrides, whereLabel) : null;
+  const canResetOverrides = atTheComputer() || choose;
+
+  const resetAll = async () => {
+    if (resettingOverrides) return;
+    setResettingOverrides(true);
+    try {
+      await resetAllLocalOverrides();
+    } finally {
+      setResettingOverrides(false);
+    }
+  };
+
+  const pushOne = async (settingName: string) => {
+    if (pushingOverride !== null) return;
+    setPushingOverride(settingName);
+    try {
+      await pushLocalOverrideToShared(settingName);
+    } finally {
+      setPushingOverride(null);
+    }
+  };
+
   return (
     <>
       <SubHead text={CONNECT.shared} />
       <div className="card shared-card">
+        {driftSummary !== null && (
+          <div className="shared-drift-banner" role="status">
+            <Icon name="circle-alert" size={14} className="shared-drift-icon" />
+            <span className="shared-drift-text">{driftSummary}</span>
+            {canResetOverrides && (
+              <Button
+                size="small"
+                kind="quiet"
+                disabled={resettingOverrides || pushingOverride !== null}
+                onClick={() => void resetAll()}
+              >
+                {resettingOverrides ? "Resetting…" : "Reset all to shared"}
+              </Button>
+            )}
+          </div>
+        )}
         {(standing !== null || secrets !== null) && (
           <div className="setting shared-part">
             <div className="setting-text">
@@ -821,29 +867,43 @@ function Shared({ connect }: { connect: ConnectInfo }) {
             <p className="setting-about">
               Choose shared settings to keep separate on {whereLabel} instead of syncing them across your devices.
             </p>
-            {(settings.local_setting_overrides ?? []).length > 0 && (
-              <ul className="shared-lines">
-                {(settings.local_setting_overrides ?? []).map((name) => {
-                  const label = SHARED_SETTINGS.find((entry) => entry.name === name)?.label ?? name;
+            {localOverrides.length > 0 && (
+              <ul className="shared-lines shared-overrides-list">
+                {localOverrides.map((settingName) => {
+                  const label = SHARED_SETTINGS.find((entry) => entry.name === settingName)?.label ?? settingName;
                   return (
-                    <li key={name} className="shared-override-item">
-                      <span>{label}</span>{" "}
-                      <span className="tag">Local override</span>{" "}
-                      <Button
-                        size="small"
-                        kind="quiet"
-                        onClick={() =>
-                          void changeSettings({
-                            local_setting_overrides: localOverridesWith(
-                              settings.local_setting_overrides,
-                              name,
-                              false,
-                            ),
-                          })
-                        }
-                      >
-                        Use shared value
-                      </Button>
+                    <li key={settingName} className="shared-override-item">
+                      <span className="shared-override-label">
+                        <span>{label}</span> <span className="tag">Local override</span>
+                      </span>
+                      <span className="shared-override-actions">
+                        <Button
+                          size="small"
+                          kind="quiet"
+                          disabled={resettingOverrides || pushingOverride !== null}
+                          onClick={() =>
+                            void changeSettings({
+                              local_setting_overrides: localOverridesWith(
+                                settings.local_setting_overrides,
+                                settingName,
+                                false,
+                              ),
+                            })
+                          }
+                        >
+                          Use shared value
+                        </Button>
+                        {choose && (
+                          <Button
+                            size="small"
+                            kind="quiet"
+                            disabled={resettingOverrides || pushingOverride !== null}
+                            onClick={() => void pushOne(settingName)}
+                          >
+                            {pushingOverride === settingName ? "Pushing…" : "Push to all computers"}
+                          </Button>
+                        )}
+                      </span>
                     </li>
                   );
                 })}

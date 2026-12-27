@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   agentEfforts,
+  agentPaths,
   CAME_WITH_OCTET,
   CHANGES_LOST,
   choiceWords,
@@ -16,6 +17,9 @@ import {
   draftProblem,
   effortAfter,
   emptyDraft,
+  FILE_PATTERNS_LABEL,
+  FILE_PATTERNS_NOTE,
+  formatAgentPaths,
   GONE_FOR_GOOD,
   listChoiceAfter,
   listChoicesDropped,
@@ -241,5 +245,18 @@ describe("the questions", () => {
       destroys: true,
     });
     expect(CHANGES_LOST).toBe("Your changes to it are lost.");
+  });
+});
+
+describe("an agent's file-match patterns", () => {
+  it("cleans and formats paths while returning one stable empty list when absent", () => {
+    expect(agentPaths(undefined)).toEqual([]);
+    expect(agentPaths([])).toBe(agentPaths(undefined));
+    expect(agentPaths(["  ", ""])).toBe(agentPaths(undefined));
+    expect(agentPaths([" apps/desktop/src/** ", "", "*.tsx"])).toEqual(["apps/desktop/src/**", "*.tsx"]);
+    expect(formatAgentPaths(["apps/desktop/src/**", "*.tsx"])).toBe("apps/desktop/src/**, *.tsx");
+    expect(formatAgentPaths(undefined)).toBe("");
+    expect(FILE_PATTERNS_LABEL).toBe("Applies to files");
+    expect(FILE_PATTERNS_NOTE).toContain("Kept as written");
   });
 });

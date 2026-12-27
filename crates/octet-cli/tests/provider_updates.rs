@@ -731,7 +731,7 @@ async fn a_claude_thread_with_background_work_is_not_put_to_rest() {
     pages.set(CLAUDE_LATEST, 200, "2.1.400");
     pages.set(CODEX_LATEST, 200, r#"{"tag_name":"rust-v0.170.0"}"#);
     let root = scratch("background-rest");
-    let claude = program(&root.join(".local/bin").join(format!("claude{EXE}")), "2.1.326 (Claude Code)");
+    let claude = program(&native_claude(&root), "2.1.326 (Claude Code)");
     let codex = program(&root.join("other").join(format!("codex{EXE}")), "codex-cli 0.169.0");
     let mut h = start("upkeep-bg", &pages, &claude, &codex, &[]).await;
     h.account("claude", "mine").await;

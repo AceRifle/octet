@@ -210,13 +210,17 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) -> Position {
     let height = chat_area.height as usize;
     app.page = height;
     let status = app.thread().map(|thread| thread.meta.status);
+    let compacting = app.thread().is_some_and(|thread| thread.meta.compacting_since.is_some());
     let waiting = app.thread().and_then(|thread| thread.meta.waiting.clone());
     let tail = match (status, waiting) {
         (Some(ThreadStatus::Running), _) => vec![
             Line::default(),
             Line::from(vec![
                 Span::styled(format!("  {} ", spinner(app)), ACCENT),
-                Span::styled("working…  Esc stops it", DIM),
+                Span::styled(
+                    if compacting { "compacting…  Esc stops it" } else { "working…  Esc stops it" },
+                    DIM,
+                ),
             ]),
         ],
         // Octet carries on with this thread by itself later.

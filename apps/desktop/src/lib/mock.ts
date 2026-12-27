@@ -2389,6 +2389,7 @@ const SERVER_CAPABILITIES = [
   "hard_queue",
   "promote_worktree",
   "pr_check_logs",
+  "voice_cleanup",
   // Its programs' versions, updated from a device that may act there (an engine with `provider_install` takes `provider_update` so).
   "provider_updates",
   PROVIDER_INSTALL,
@@ -6647,6 +6648,13 @@ export function mockBackend(): Backend {
           : `Changes ${files.length === 1 ? "one file" : `${files.length} files`} for “${snapshot.meta.title}”.`;
       return { proposed: { title, body } };
     }
+    if ("dictation_cleanup" in req) {
+      if (!capable("voice_cleanup")) throw new Error("unknown variant `dictation_cleanup`");
+      const raw = req.dictation_cleanup.text.trim();
+      if (raw === "") return { text: { text: req.dictation_cleanup.text } };
+      const cleaned = raw.charAt(0).toUpperCase() + raw.slice(1) + (/[.!?]$/.test(raw) ? "" : ".");
+      return { text: { text: cleaned } };
+    }
     if ("merge" in req) {
       const snapshot = reviewable(req.merge.thread, true);
       const copy = snapshot.meta.workspace;
@@ -7073,6 +7081,10 @@ export function mockBackend(): Backend {
       if (snapshot.meta.status === "running" || snapshot.meta.status === "waiting_approval") {
         throw new Error("Wait until the AI has finished, or stop it first.");
       }
+      update(id, (thread) => {
+        thread.meta.status = "running";
+        thread.meta.compacting_since = new Date().toISOString();
+      });
       await pause(300);
       emit(id, {
         type: "compacted",
@@ -7081,6 +7093,8 @@ export function mockBackend(): Backend {
       emit(id, { type: "info", text: COMPACTED_TEXT });
       // The fresh start carries only the recent part.
       update(id, (thread) => {
+        thread.meta.status = "idle";
+        thread.meta.compacting_since = null;
         if (thread.usage) thread.usage = { ...thread.usage, context_used: 18_000 };
       });
       return "ok";
@@ -7110,7 +7124,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];
@@ -8164,7 +8178,7 @@ export function mockBackend(): Backend {
   // Dictation for the phone (capability `dictation`): the machine that stands in writes the recording down.
   // Server has no speech model and no API key; PC has the first model downloaded and the API keys of the
   // computer the preview plays. Nothing is sent anywhere, and the sound is dropped with the answer.
-  const DICTATION = new Set(["dictation_put", "dictation_write", "dictation_stop", "speech_models", "cloud_speech_models"]);
+  const DICTATION = new Set(["dictation_put", "dictation_write", "dictation_stop", "dictation_cleanup", "speech_models", "cloud_speech_models"]);
   const pcModels = (): SpeechModel[] =>
     speechModels.map((model, at) => (at === 0 ? { ...model, downloaded: true, partly: 0 } : model));
   const recordings = new Map<string, string>();
@@ -8189,6 +8203,12 @@ export function mockBackend(): Backend {
       recordings.delete(id);
       stopping.get(id)?.();
       return "ok";
+    }
+    if ("dictation_cleanup" in req) {
+      const raw = req.dictation_cleanup.text.trim();
+      if (raw === "") return { text: { text: req.dictation_cleanup.text } };
+      const cleaned = raw.charAt(0).toUpperCase() + raw.slice(1) + (/[.!?]$/.test(raw) ? "" : ".");
+      return { text: { text: cleaned } };
     }
     if (!("dictation_write" in req)) throw new Error("That is not a dictation.");
     const { id, place } = req.dictation_write;

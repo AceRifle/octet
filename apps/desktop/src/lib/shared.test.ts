@@ -12,11 +12,13 @@ import {
   keptWords,
   mayChoose,
   notSharedWords,
+  overrideDriftSummary,
+  pushOverridePatch,
   secretsWords,
   standingWords,
   whenWords,
 } from "./shared";
-import type { SharedHere, SharedOverview } from "./types";
+import type { Settings, SharedHere, SharedOverview } from "./types";
 
 type Item = SharedOverview["items"][number];
 const NOW = new Date(2026, 10, 18, 15, 0).getTime();
@@ -182,5 +184,106 @@ describe("the kept versions, against the stand-in", () => {
     await until(() => store.getState().connect?.rights === "look", "the rights never changed");
     expect(mayChoose(store.getState().connect!.rights)).toBe(false);
     expect((await store.loadShared()).kept).toHaveLength(1);
+  });
+});
+
+describe("local setting overrides drift summary and push helper", () => {
+  it("formats singular, plural and empty drift summaries", () => {
+    expect(overrideDriftSummary(undefined, "this computer")).toBeNull();
+    expect(overrideDriftSummary([], "this computer")).toBeNull();
+    expect(overrideDriftSummary(["finish_sound"], "this computer")).toBe(
+      "1 setting differs on this computer from your shared Connect settings.",
+    );
+    expect(overrideDriftSummary(["finish_sound", "enter_steers", "guard"], "this computer")).toBe(
+      "3 settings differ on this computer from your shared Connect settings.",
+    );
+    expect(overrideDriftSummary(["guard", "failover"], "Desktop")).toBe(
+      "2 settings differ on Desktop from your shared Connect settings.",
+    );
+    expect(overrideDriftSummary(["guard"], "  ")).toBe(
+      "1 setting differs on this computer from your shared Connect settings.",
+    );
+  });
+
+  it("builds an atomic pushOverridePatch for scalar, collection and nested voice settings", () => {
+    const base: Settings = {
+      failover: true,
+      notifications: false,
+      keep_awake: true,
+      sub_agents: true,
+      agent_models: { reviewer: "claude/opus" },
+      disabled_skills: ["tdd"],
+      finish_sound: false,
+      voice: { model: "parakeet-ultra", language: "sv", words: ["Octet", "Codex"] },
+      local_setting_overrides: ["agent_models", "disabled_skills", "finish_sound", "voice_language", "voice_words"],
+    };
+
+    expect(pushOverridePatch(base, "finish_sound")).toEqual({
+      local_setting_overrides: ["agent_models", "disabled_skills", "voice_language", "voice_words"],
+      finish_sound: false,
+    });
+
+    const skillsPatch = pushOverridePatch(base, "disabled_skills");
+    expect(skillsPatch).toEqual({
+      local_setting_overrides: ["agent_models", "finish_sound", "voice_language", "voice_words"],
+      disabled_skills: ["tdd"],
+    });
+    expect(skillsPatch.disabled_skills).not.toBe(base.disabled_skills);
+
+    const agentsPatch = pushOverridePatch(base, "agent_models");
+    expect(agentsPatch).toEqual({
+      local_setting_overrides: ["disabled_skills", "finish_sound", "voice_language", "voice_words"],
+      agent_models: { reviewer: "claude/opus" },
+    });
+    expect(agentsPatch.agent_models).not.toBe(base.agent_models);
+
+    // Nested voice fields map to `settings.voice` without clobbering sibling fields.
+    expect(pushOverridePatch(base, "voice_words")).toEqual({
+      local_setting_overrides: ["agent_models", "disabled_skills", "finish_sound", "voice_language"],
+      voice: { model: "parakeet-ultra", language: "sv", words: ["Octet", "Codex"] },
+    });
+    expect(pushOverridePatch(base, "voice_language")).toEqual({
+      local_setting_overrides: ["agent_models", "disabled_skills", "finish_sound", "voice_words"],
+      voice: { model: "parakeet-ultra", language: "sv", words: ["Octet", "Codex"] },
+    });
+
+    // Unknown setting name is cleanly removed from overrides without adding bogus keys.
+    expect(pushOverridePatch({ ...base, local_setting_overrides: ["unknown_key", "finish_sound"] }, "unknown_key")).toEqual({
+      local_setting_overrides: ["finish_sound"],
+    });
+  });
+
+  it("pushes a single override and resets all overrides against the stand-in", async () => {
+    const { store, asked } = await openWithOthers();
+    store.changeSettings({
+      finish_sound: false,
+      enter_steers: true,
+      local_setting_overrides: ["enter_steers", "finish_sound"],
+    });
+    await until(() => (store.getState().settings?.local_setting_overrides?.length ?? 0) === 2, "overrides not set");
+    asked.length = 0;
+
+    const pushed = await store.pushLocalOverrideToShared("finish_sound");
+    expect(pushed).toBe(true);
+    expect(store.getState().settings?.local_setting_overrides).toEqual(["enter_steers"]);
+    expect(store.getState().settings?.finish_sound).toBe(false);
+    expect(asked).toHaveLength(1);
+    const sent = asked[0]!.req as { set_settings: { settings: Settings } };
+    expect(sent.set_settings.settings.local_setting_overrides).toEqual(["enter_steers"]);
+    expect(sent.set_settings.settings.finish_sound).toBe(false);
+    expect(store.getState().toasts.some((t) => t.text.includes("Pushed") && t.text.includes("all computers"))).toBe(true);
+
+    // Reset all overrides clears the list and emits the confirmation toast.
+    const reset = await store.resetAllLocalOverrides();
+    expect(reset).toBe(true);
+    expect(store.getState().settings?.local_setting_overrides).toEqual([]);
+    expect(store.getState().toasts.some((t) => t.text === "All settings now follow your shared Connect settings.")).toBe(true);
+
+    // Look-only rights refuse pushing local overrides to all computers.
+    store.changeSettings({ local_setting_overrides: ["enter_steers"] });
+    switches().rights("look");
+    await until(() => store.getState().connect?.rights === "look", "rights never changed");
+    expect(await store.pushLocalOverrideToShared("enter_steers")).toBe(false);
+    expect(store.getState().settings?.local_setting_overrides).toEqual(["enter_steers"]);
   });
 });

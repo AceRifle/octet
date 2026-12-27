@@ -201,6 +201,8 @@ mod tests {
             by_octet: false,
             queued_at: None,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         }
     }
 

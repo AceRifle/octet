@@ -14,6 +14,41 @@ pub(super) fn desktop_active_window() -> Duration {
     Duration::from_secs(120)
 }
 
+const NOTIFY_TEXT_MAX: usize = 1000;
+const NOTIFY_TITLE_MAX: usize = 120;
+const NOTIFY_WINDOW: Duration = Duration::from_secs(60);
+const NOTIFY_MIN_GAP: Duration = Duration::from_secs(2);
+const NOTIFY_MAX_PER_WINDOW: usize = 10;
+
+fn notify_no_throttle() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("OCTET_NOTIFY_NO_THROTTLE").ok().as_deref() == Some("1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn clean_notice_title(title: Option<String>) -> Option<String> {
+    let raw = title?;
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    Some(cap_chars(&single, NOTIFY_TITLE_MAX))
+}
+
 /// Whether `thread` itself, or any ancestor along `meta.parent`, has alerts muted.
 fn is_thread_muted(threads: &BTreeMap<String, ThreadSnapshot>, thread: &str) -> bool {
     let mut cur = Some(thread);
@@ -70,6 +105,83 @@ impl Engine {
             text: text.to_string(),
         });
         crate::notify::show(title, text);
+    }
+
+    /// Record a non-blocking mid-turn notice from the AI (`Request::NotifyUser`)
+    /// via the thread's runner and dispatch a desktop/phone alert respecting
+    /// mute, `AlertPrefs`, and per-thread rate limits.
+    pub(super) fn notify_user(
+        &mut self,
+        thread: &str,
+        title: Option<String>,
+        text: String,
+        urgent: bool,
+    ) -> Result<Response> {
+        self.notify_user_at(thread, title, text, urgent, Instant::now(), !notify_no_throttle())
+    }
+
+    fn notify_user_at(
+        &mut self,
+        thread: &str,
+        title: Option<String>,
+        text: String,
+        urgent: bool,
+        now: Instant,
+        throttle: bool,
+    ) -> Result<Response> {
+        let snapshot = self.thread(thread)?;
+        if !snapshot.meta.status.is_busy() && !self.turn_started.contains_key(thread) {
+            bail!("The thread is not working right now.");
+        }
+        let thread_title = snapshot.meta.title.clone();
+
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("The notification message cannot be empty.");
+        }
+        let text = cap_chars(trimmed, NOTIFY_TEXT_MAX);
+        let custom_title = clean_notice_title(title);
+
+        if throttle {
+            let times = self.notice_times.entry(thread.to_string()).or_default();
+            while let Some(&front) = times.front() {
+                if now.saturating_duration_since(front) >= NOTIFY_WINDOW {
+                    times.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let too_soon =
+                times.back().is_some_and(|&last| now.saturating_duration_since(last) < NOTIFY_MIN_GAP);
+            if too_soon || times.len() >= NOTIFY_MAX_PER_WINDOW {
+                bail!("Too many notifications sent recently; wait a moment before pinging the user again.");
+            }
+            times.push_back(now);
+        }
+
+        let (display_title, alert_title) = match custom_title {
+            Some(custom) => {
+                let alert = if custom.eq_ignore_ascii_case(&thread_title) || thread_title.trim().is_empty() {
+                    custom.clone()
+                } else {
+                    format!("{thread_title}: {custom}")
+                };
+                (custom, alert)
+            }
+            None => {
+                let display = cap_chars(thread_title.trim(), NOTIFY_TITLE_MAX);
+                (display, thread_title)
+            }
+        };
+
+        self.command_runner(
+            thread,
+            RunnerCommand::AgentNotice { title: display_title, text: text.clone(), urgent },
+            false,
+        )?;
+        let kind = if urgent { AlertKind::Approval } else { AlertKind::Notice };
+        self.alert_kind(Some(thread), kind, &alert_title, &text);
+        Ok(Response::Ok)
     }
 
     pub(super) fn approval_wanted(&mut self, thread: &str, summary: &str) {
@@ -222,6 +334,8 @@ mod tests {
                 muted,
                 failed_over_from: None,
                 last_turn_completed_at: None,
+                compacting_since: None,
+                remote_helpers: Vec::new(),
                 created_at: now,
                 updated_at: now,
             },
@@ -339,6 +453,135 @@ mod tests {
         }
         assert!(!saw_finished_alert2);
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn notify_user_validates_sends_runner_command_alerts_and_rate_limits() {
+        let home = std::env::temp_dir().join(format!("octet-alert-notify-{}", octet_core::new_id()));
+        let paths = Paths::at(home.clone());
+        paths.ensure().unwrap();
+        let notify_file = home.join("notify.jsonl");
+        let prev_notify = std::env::var_os("OCTET_NOTIFY_FILE");
+        if prev_notify.is_none() {
+            std::env::set_var("OCTET_NOTIFY_FILE", &notify_file);
+        }
+
+        let (inbox, _) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, inbox).unwrap();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        engine.uis.insert(1, Ui { tx: ui_tx, subscriptions: HashSet::new(), background: false });
+
+        let mut thread = snap("t-work", None, false);
+        thread.meta.title = "Swarm captain".into();
+        thread.meta.status = ThreadStatus::Idle;
+        engine.threads.insert("t-work".into(), thread);
+
+        let (runner_tx, mut runner_rx) = mpsc::unbounded_channel();
+        engine.runners.insert(
+            "t-work".into(),
+            Slot {
+                phase: Phase::Connected { conn: 1, tx: runner_tx, version: octet_core::VERSION.into() },
+                pid: None,
+                pending: Vec::new(),
+                resume_queue: false,
+                handover: false,
+                instructions: None,
+                background: false,
+                work_pending: false,
+                last_work_at: None,
+            },
+        );
+
+        let t0 = Instant::now();
+
+        // 1. Idle thread is refused.
+        let err = engine.notify_user_at("t-work", None, "hi".into(), false, t0, true).unwrap_err();
+        assert!(err.to_string().contains("not working"), "{err}");
+
+        // 2. Running thread refuses empty message.
+        engine.threads.get_mut("t-work").unwrap().meta.status = ThreadStatus::Running;
+        let err = engine.notify_user_at("t-work", None, "   ".into(), false, t0, true).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        // 3. Normal notice sends RunnerCommand::AgentNotice and AlertKind::Notice.
+        while ui_rx.try_recv().is_ok() {}
+        engine
+            .notify_user_at("t-work", Some("Build ready".into()), "Preview on :5173".into(), false, t0, true)
+            .unwrap();
+        let cmd: RunnerCommand = serde_json::from_str(&runner_rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            cmd,
+            RunnerCommand::AgentNotice { ref title, ref text, urgent: false }
+                if title == "Build ready" && text == "Preview on :5173"
+        ));
+        let frame: EngineFrame = serde_json::from_str(&ui_rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            frame,
+            EngineFrame::Notify(Notification::Alert {
+                kind: Some(AlertKind::Notice),
+                ref title,
+                ref text,
+                ..
+            }) if title == "Swarm captain: Build ready" && text == "Preview on :5173"
+        ));
+
+        // 4. Immediate second notice (< 2s) is rate-limited.
+        let err = engine
+            .notify_user_at("t-work", None, "too fast".into(), false, t0 + Duration::from_secs(1), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("Too many notifications"), "{err}");
+
+        // 5. Under "Only when a thread needs you" (finished = false, approval = true):
+        // normal notice is suppressed from alerts, urgent notice breaks through via AlertKind::Approval.
+        engine.settings.alert_prefs.finished = false;
+        engine.settings.alert_prefs.approval = true;
+        engine
+            .notify_user_at("t-work", None, "routine update".into(), false, t0 + Duration::from_secs(3), true)
+            .unwrap();
+        let _ = runner_rx.try_recv().unwrap();
+        assert!(ui_rx.try_recv().is_err(), "routine notice must be suppressed when finished alerts are off");
+
+        engine
+            .notify_user_at(
+                "t-work",
+                Some("Blocked".into()),
+                "Need API key".into(),
+                true,
+                t0 + Duration::from_secs(6),
+                true,
+            )
+            .unwrap();
+        let cmd2: RunnerCommand = serde_json::from_str(&runner_rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(cmd2, RunnerCommand::AgentNotice { urgent: true, .. }));
+        let frame2: EngineFrame = serde_json::from_str(&ui_rx.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            frame2,
+            EngineFrame::Notify(Notification::Alert { kind: Some(AlertKind::Approval), .. })
+        ));
+
+        // 6. Muted parent suppresses alerts for sub-agent child too.
+        engine.settings.alert_prefs.finished = true;
+        engine.threads.get_mut("t-work").unwrap().meta.muted = true;
+        let mut child = snap("t-child", Some("t-work"), false);
+        child.meta.status = ThreadStatus::Running;
+        engine.threads.insert("t-child".into(), child);
+        engine.notify_user_at("t-child", None, "sub-agent ping".into(), true, t0, true).unwrap();
+        assert!(ui_rx.try_recv().is_err(), "sub-agent under muted parent must not emit alerts");
+
+        // 7. Rolling 60s window caps at 10 notices.
+        let mut t = t0 + Duration::from_secs(10);
+        // Already recorded 3 notices on t-work (at t0, t0+3s, t0+6s); send 7 more spaced by 3s.
+        for i in 0..7 {
+            engine.notify_user_at("t-work", None, format!("msg {i}"), false, t, true).unwrap();
+            t += Duration::from_secs(3);
+        }
+        let err = engine.notify_user_at("t-work", None, "11th msg".into(), false, t, true).unwrap_err();
+        assert!(err.to_string().contains("Too many notifications"), "{err}");
+
+        if prev_notify.is_none() {
+            std::env::remove_var("OCTET_NOTIFY_FILE");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

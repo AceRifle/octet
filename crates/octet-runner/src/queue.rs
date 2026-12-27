@@ -29,12 +29,24 @@ pub struct Message {
     /// Hold in the queue until both the main thread and all active child
     /// sub-agents finish (Hard Queue).
     pub wait_for_helpers: bool,
+    /// Thread ID that sent this message via `thread_send`, if another thread sent it.
+    pub from_thread: Option<String>,
+    /// Title of the sending thread at the time it sent the message.
+    pub from_title: Option<String>,
 }
 
 impl Message {
     #[cfg(test)]
     pub fn plain(text: String) -> Self {
-        Self { text, prompt: None, attachments: Vec::new(), by_octet: false, wait_for_helpers: false }
+        Self {
+            text,
+            prompt: None,
+            attachments: Vec::new(),
+            by_octet: false,
+            wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
+        }
     }
 
     /// What the AI is given.
@@ -51,6 +63,8 @@ impl From<QueuedMessage> for Message {
             attachments: queued.attachments,
             by_octet: queued.by_octet,
             wait_for_helpers: queued.wait_for_helpers,
+            from_thread: queued.from_thread,
+            from_title: queued.from_title,
         }
     }
 }
@@ -93,6 +107,8 @@ impl Queue {
             by_octet: message.by_octet,
             queued_at: Some(QueuedMessage::now()),
             wait_for_helpers: message.wait_for_helpers,
+            from_thread: message.from_thread,
+            from_title: message.from_title,
         }
     }
 
@@ -162,6 +178,8 @@ mod tests {
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         };
         queue.push(written_out.clone());
         assert_eq!(written_out.for_ai(), "Fix it properly.");
@@ -197,6 +215,8 @@ mod tests {
             attachments: vec![Attachment::of("/work/shot.png")],
             by_octet: false,
             wait_for_helpers: false,
+            from_thread: None,
+            from_title: None,
         });
         assert!(queue.edit(2, "use the blue one".into(), None));
         assert!(!queue.edit(9, "nothing here".into(), None), "only a message that is queued");
@@ -236,6 +256,30 @@ mod tests {
         let reloaded = Queue::load(&path);
         assert_eq!(reloaded.items()[0].queued_at, None);
         assert_eq!(reloaded.items()[1].queued_at, stamped_at);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_messages_preserve_inter_thread_attribution_across_reload() {
+        let dir = std::env::temp_dir().join(format!("octet-queue-from-{}", octet_core::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.json");
+        let mut queue = Queue::load(&path);
+        queue.push(Message {
+            text: "Worker finished.".into(),
+            prompt: None,
+            attachments: Vec::new(),
+            by_octet: false,
+            wait_for_helpers: false,
+            from_thread: Some("t-worker".into()),
+            from_title: Some("Backend worker".into()),
+        });
+        queue.save();
+
+        let mut reloaded = Queue::load(&path);
+        let popped = reloaded.pop_front().unwrap();
+        assert_eq!(popped.from_thread.as_deref(), Some("t-worker"));
+        assert_eq!(popped.from_title.as_deref(), Some("Backend worker"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -254,11 +254,35 @@ describe("the question a use raises", () => {
     expect(serverAsk("server_run", "Something else", "ls")).toMatchObject({ head: "Something else", address: "", detail: "ls" });
   });
 
+  it("is the card of a workspace sync, with or without a command", () => {
+    const syncDetail = "Server: deploy@203.0.113.5:22\nDestination: .octet-offload/app";
+    expect(serverAsk("server_sync", "Sync workspace to buildbox (deploy@203.0.113.5)", syncDetail)).toEqual({
+      head: "Sync workspace to buildbox",
+      address: "deploy@203.0.113.5",
+      detail: syncDetail,
+      firstTime: null,
+    });
+    expect(
+      serverAsk(
+        "mcp__octet__server_sync",
+        "Sync workspace & run on buildbox (deploy@203.0.113.5)",
+        `${syncDetail}\nCommand: cargo test\n\nFirst time: its fingerprint is SHA256:Qm4Lr8Tz1Xc6`,
+      ),
+    ).toEqual({
+      head: "Sync & run on buildbox",
+      address: "deploy@203.0.113.5",
+      detail: `${syncDetail}\nCommand: cargo test`,
+      firstTime: "First time connecting. The server's fingerprint is SHA256:Qm4Lr8Tz1Xc6",
+    });
+  });
+
   it("knows the tools by every program's naming", () => {
     for (const name of ["server_run", "mcp__octet__server_run", "octet.server_run", "octet/server_run", "octet__server_run", "server_run (octet MCP Server)"]) {
       expect(serverTool(name), name).toBe("run");
     }
     expect(serverTool("mcp__octet__server_download")).toBe("download");
+    expect(serverTool("mcp__octet__server_sync")).toBe("sync");
+    expect(serverTool("server_sync (octet MCP Server)")).toBe("sync");
     expect(serverTool("mcp__other__server_run")).toBeNull();
     expect(serverTool("server_runs")).toBeNull();
   });
@@ -275,6 +299,22 @@ describe("a use in the transcript", () => {
     const fetched = serverUse("server_download", { server: "db-replica", from: "/var/log/x.log", to: "x.log" })!;
     expect([serverUseHead(fetched, false), serverUseHead(fetched, true)]).toEqual(["Fetched a file from db-replica", "Not fetched from db-replica"]);
     expect(serverUseHead(serverUse("server_list", {})!, false)).toBe("Listed the project's servers");
+    const syncedOnly = serverUse("mcp__octet__server_sync", { server: "buildbox", remote_dir: ".octet-offload/app" })!;
+    expect(syncedOnly).toEqual({ kind: "sync", server: "buildbox", summary: ".octet-offload/app" });
+    expect([serverUseHead(syncedOnly, false), serverUseHead(syncedOnly, true), serverUseHead(syncedOnly, false, false)]).toEqual([
+      "Synced workspace to buildbox",
+      "Not synced to buildbox",
+      "Sync workspace to buildbox",
+    ]);
+    const syncedCmd = serverUse("server_sync", { server: "buildbox", remote_dir: "/tmp/build", command: "cargo test" })!;
+    expect(syncedCmd).toEqual({ kind: "sync", server: "buildbox", summary: "/tmp/build · cargo test", hasCommand: true });
+    expect([serverUseHead(syncedCmd, false), serverUseHead(syncedCmd, true), serverUseHead(syncedCmd, false, false)]).toEqual([
+      "Synced & run on buildbox",
+      "Not synced & run on buildbox",
+      "Sync & run on buildbox",
+    ]);
+    const syncedCmdDefaultDir = serverUse("server_sync", { server: "buildbox", command: "cargo test" })!;
+    expect(syncedCmdDefaultDir).toEqual({ kind: "sync", server: "buildbox", summary: "cargo test", hasCommand: true });
     expect(serverUse("Bash", { command: "ls" })).toBeNull();
   });
 

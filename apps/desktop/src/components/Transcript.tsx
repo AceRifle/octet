@@ -28,6 +28,7 @@ import {
   openSettings,
   openSideQuestionWithQuote,
   projectKey,
+  selectThread,
   useStore,
 } from "../lib/store";
 import { resolvedRow } from "../lib/questions";
@@ -119,6 +120,9 @@ const ItemView = memo(function ItemView({
           </div>
         );
       }
+      if (typeof item.fromThread === "string" && item.fromThread !== "") {
+        return <FromThreadMessage item={item} at={at} thread={thread} machine={machine} />;
+      }
       return (
         <div className="item item-user" data-key={at} data-user-turn="true">
           <div className="bubble">
@@ -190,8 +194,65 @@ const ItemView = memo(function ItemView({
       return <CompactedDivider summary={item.summary} at={at} />;
     case "helper_silent":
       return <HelperSilentCard item={item} at={at} />;
+    case "agent_notice":
+      return <AgentNoticeCard item={item} at={at} />;
   }
 });
+
+function FromThreadMessage({
+  item,
+  at,
+  thread,
+  machine,
+}: {
+  item: Extract<Item, { type: "user" }>;
+  at: number;
+  thread: string;
+  machine: string | null;
+}) {
+  const fromId = item.fromThread!;
+  const exists = useStore((state) => state.threads[fromId] !== undefined);
+  const liveTitle = useStore((state) => state.threads[fromId]?.meta.title);
+  const label = item.fromTitle?.trim() || liveTitle?.trim() || fromId;
+  return (
+    <div className="item item-from-thread" data-key={at}>
+      <div className="from-thread-head">
+        <Icon name="chat" size={12} />
+        <span className="from-thread-prefix">From thread ·</span>
+        {exists ? (
+          <button type="button" className="from-thread-link" onClick={() => selectThread(fromId)}>
+            {label}
+          </button>
+        ) : (
+          <span className="from-thread-title">{label}</span>
+        )}
+        {item.steer && <span className="steer-tag">steered</span>}
+      </div>
+      <div className="from-thread-text">{item.text}</div>
+      <SentAttachments thread={thread} list={item.attachments} machine={machine} />
+    </div>
+  );
+}
+
+function AgentNoticeCard({
+  item,
+  at,
+}: {
+  item: Extract<Item, { type: "agent_notice" }>;
+  at: number;
+}) {
+  const cls = item.urgent ? "item item-agent-notice item-agent-notice-urgent" : "item item-agent-notice";
+  return (
+    <div className={cls} role="status" data-key={at}>
+      <div className="agent-notice-head">
+        <Icon name="bell" size={13} />
+        <span className="agent-notice-title">{item.title || "Notice"}</span>
+        {item.urgent && <span className="agent-notice-urgent-pill">Urgent</span>}
+      </div>
+      <div className="agent-notice-text">{item.text}</div>
+    </div>
+  );
+}
 
 function HelperSilentCard({
   item,
@@ -366,7 +427,13 @@ function MessageActions({
   );
 }
 
-export function WorkingTimer({ startedAt }: { startedAt: string | null }) {
+export function WorkingTimer({
+  startedAt,
+  verb = "Working",
+}: {
+  startedAt: string | null;
+  verb?: string;
+}) {
   const startedMs = startedAt === null ? Number.NaN : Date.parse(startedAt);
   const valid = !Number.isNaN(startedMs);
   const [now, setNow] = useState(() => Date.now());
@@ -376,9 +443,13 @@ export function WorkingTimer({ startedAt }: { startedAt: string | null }) {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [valid, startedMs]);
-  if (!valid) return <>Working…</>;
+  if (!valid) return <>{verb}…</>;
   const seconds = Math.max(0, Math.floor((now - startedMs) / 1000));
-  return <>Working for {duration(seconds * 1000)}</>;
+  return (
+    <>
+      {verb} for {duration(seconds * 1000)}
+    </>
+  );
 }
 
 function Thinking({ text, at }: { text: string; at: number }) {
@@ -1104,6 +1175,8 @@ export function Transcript({
   const loaded = useStore((state) => state.loaded[id] === true);
   const rewinding = useStore((state) => state.rewinding[id]);
   const busy = thread.meta.status === "running" || thread.meta.status === "waiting_approval";
+  const compactingSince = thread.meta.compacting_since ?? null;
+  const compacting = thread.meta.status === "running" && compactingSince !== null;
   const topLevel = (thread.meta.parent ?? null) === null;
   const [shown, setShown] = useState(PAGE);
   const scroller = useRef<HTMLDivElement>(null);
@@ -1249,7 +1322,7 @@ export function Transcript({
     return () => {
       if (rafId !== 0) cancelAnimationFrame(rafId);
     };
-  }, [id, items.length, transcript.streaming.length, transcript.thinking.length, loaded, shown]);
+  }, [id, items.length, transcript.streaming.length, transcript.thinking.length, loaded, shown, compacting]);
 
   // In the phone layout the keyboard opening makes the conversation lower: what was at its end stays there.
   useEffect(() => {
@@ -1272,10 +1345,13 @@ export function Transcript({
   const first = Math.max(0, items.length - shown);
   const prevEntries = useRef<readonly Entry[]>([]);
   const entries = useMemo(() => {
-    const next = stabilizeTimeline(prevEntries.current, timeline(items, transcript.times, { busy, pending: transcript.pending }));
+    const next = stabilizeTimeline(
+      prevEntries.current,
+      timeline(items, transcript.times, { busy, pending: transcript.pending, compacting }),
+    );
     prevEntries.current = next;
     return next;
-  }, [items, transcript.times, transcript.pending, busy]);
+  }, [items, transcript.times, transcript.pending, busy, compacting]);
   /** The turns' work the person opened or folded themselves; the rest open and fold by themselves. */
   const [folds, setFolds] = useState<Readonly<Record<number, boolean>>>({});
   useEffect(() => setFolds({}), [id]);
@@ -1449,7 +1525,14 @@ export function Transcript({
             <StreamingMarkdown text={transcript.streaming} />
           </div>
         )}
-        {!hasLiveWork && thread.meta.status === "running" && quiet && (
+        {compacting && (
+          <div className="live-status" aria-live="polite" data-compacting="true">
+            <span className="live-status-label live-shine">
+              <WorkingTimer startedAt={compactingSince} verb="Compacting" />
+            </span>
+          </div>
+        )}
+        {!compacting && !hasLiveWork && thread.meta.status === "running" && quiet && (
           <div className="live-status" aria-live="polite">
             <span className="live-status-label live-shine">
               <WorkingTimer startedAt={activeStartedAt} />

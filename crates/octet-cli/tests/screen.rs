@@ -326,6 +326,21 @@ async fn profiles_switches_and_sub_agents_at_the_keyboard() {
     let h = Harness::start("screen-routing").await;
     h.account("claude", "work").await;
     h.account("codex", "play").await;
+    // Wait for background catalog discovery from the stand-in so `sonnet`
+    // resolves deterministically to the stand-in's `sonnet` rather than the
+    // built-in fallback (`claude-sonnet-5-6`) under heavy CPU load.
+    let deadline = std::time::Instant::now() + common::PATIENCE;
+    while !h
+        .client
+        .catalog(false)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.provider == "claude" && c.models.iter().any(|m| m.id == "sonnet"))
+    {
+        assert!(std::time::Instant::now() < deadline, "stand-in claude catalog never arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let mut term = Terminal::open(&h);
     term.see("Type what you want done");
 

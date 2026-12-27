@@ -131,11 +131,18 @@ export function detailRows(state: State, thread: string, changes: ChangesKnown =
       working: children.filter((child) => busy(child)).length,
       threads: children.map((child) => {
         const waiting = waitingShown(state, child.meta.id);
+        const compacting = child.meta.status === "running" && child.meta.compacting_since != null;
         return {
           id: child.meta.id,
           title: child.meta.agent ?? child.meta.title,
-          state: cardState(rowMark(child.meta, waiting, isUnread(state, child.meta.id), asksQuestion(state, child.meta.id, child.meta)), waiting, now),
-          status: STATUS_WORD[child.meta.status],
+          state: cardState(
+            rowMark(child.meta, waiting, isUnread(state, child.meta.id), asksQuestion(state, child.meta.id, child.meta)),
+            waiting,
+            now,
+            child.meta.last_stop,
+            compacting,
+          ),
+          status: compacting ? "compacting" : STATUS_WORD[child.meta.status],
           updated: child.meta.updated_at,
           active: busy(child) || waiting !== null,
         };

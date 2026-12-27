@@ -60,12 +60,14 @@ import { BY_OCTET } from "../lib/carryon";
 import {
   boxes,
   cancelDictation,
+  clearDictationCleanup,
   clearFailedDictation,
   finishDictationNow,
   retryFailedDictation,
   setVoice,
   showBox,
   toggleDictation,
+  undoCleanedWords,
   unsent,
 } from "../lib/dictation";
 import { addToUnsent, deleteUnsent, setUnsent } from "../lib/unsent";
@@ -822,6 +824,8 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
   const [swapping, setSwapping] = useState(false);
   /** The large paste that went as a file and can still be undone. */
   const pasted = useStore((state) => pastedNow(state, key));
+  /** Most recent grammar/spelling cleanup undo chip for this box, if any. */
+  const lastCleanup = useStore((state) => (state.voice.lastCleanup?.key === key ? state.voice.lastCleanup : null));
   /** The engine's refusal of a change to a queued message that has left the queue since. */
   const lostRefusal = useStore((state) =>
     thread !== null && thread.queue.length === 0 ? (state.queueRefusals[thread.meta.id] ?? null) : null,
@@ -1090,6 +1094,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     // A new thread now has its own id; what was typed under "new" is done.
     cancelDraftSync(targetKey);
     deleteUnsent(targetKey);
+    clearDictationCleanup(targetKey);
     if (currentKeyRef.current === targetKey) {
       setText("");
       setPendingSecrets([]);
@@ -1139,6 +1144,17 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     setCaret(done.caret);
     change(done.text);
     box.current?.focus();
+  };
+
+  /** Undo the dictation grammar/spelling cleanup back to the raw transcribed words. */
+  const undoDictationCleanup = () => {
+    if (lastCleanup === null) return;
+    const reverted = undoCleanedWords(boxText, lastCleanup);
+    if (reverted !== null) {
+      changeBox(reverted);
+      box.current?.focus();
+    }
+    clearDictationCleanup(key);
   };
 
   const submit = async (how: "send" | "steer"): Promise<boolean> => {
@@ -1463,6 +1479,7 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
     !noAccount &&
     ((lostRefusal !== null && thread !== null && !reading) ||
       showCacheChip ||
+      (lastCleanup !== null && messageNotes) ||
       (pendingSecrets.length > 0 && messageNotes) ||
       (aside !== null && messageNotes) ||
       (pasted !== null && messageNotes) ||
@@ -1597,6 +1614,27 @@ export function Composer({ thread }: { thread: ThreadSnapshot | null }) {
                 <Button kind="quiet" size="small" onMouseDown={(event) => event.preventDefault()} onClick={undoPasted}>
                   Undo
                 </Button>
+              </p>
+            )}
+            {lastCleanup !== null && messageNotes && (
+              <p className="composer-note composer-quiet composer-cleanup-chip" role="status">
+                <Icon name="check" size={13} />
+                <span>Dictation tidied</span>
+                <Button
+                  kind="quiet"
+                  size="small"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={undoDictationCleanup}
+                >
+                  Use raw words
+                </Button>
+                <IconButton
+                  icon="x"
+                  size={12}
+                  label="Dismiss"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => clearDictationCleanup(key)}
+                />
               </p>
             )}
             {preparing && (

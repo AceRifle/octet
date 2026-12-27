@@ -252,7 +252,8 @@ pub const BROWSER_TOOLS: [&str; 9] = [
 /// The AI's tools for a project's servers: handed only to a thread whose
 /// project has a server. Octet asks the person itself before each use (as
 /// the server's rule says), so the AI's program is not to ask again.
-pub const SERVER_TOOLS: [&str; 4] = ["server_list", "server_run", "server_upload", "server_download"];
+pub const SERVER_TOOLS: [&str; 5] =
+    ["server_list", "server_run", "server_upload", "server_download", "server_sync"];
 /// The AI's tools for the person's named secrets: handed to every thread
 /// (a secret added while the AI's program runs must be usable, and its
 /// list of tools is fixed when it starts). Octet asks the person itself
@@ -263,6 +264,11 @@ pub const SECRET_TOOLS: [&str; 2] = ["secret_list", "secret_run"];
 /// (a thread that may only look too). Octet puts the question to the person
 /// itself and waits for the answer, so the AI's program is not to ask first.
 pub const ASK_TOOL: &str = "ask";
+/// Non-blocking mid-turn progress note / alert for the user: handed to every
+/// thread (including read-only threads). Octet logs the notice and dispatches
+/// a desktop/phone alert without pausing or ending the turn, so the AI's
+/// program is not to ask first.
+pub const NOTIFY_USER_TOOL: &str = "notify_user";
 /// Cross-thread inspection and coordination tools (`thread_list`,
 /// `thread_read`, `thread_diff`, `thread_create`, `thread_send`,
 /// `thread_stop`): read-only tools are offered to every thread, action tools
@@ -299,6 +305,7 @@ pub fn is_own_tool(name: &str) -> bool {
         || SERVER_TOOLS.contains(&bare)
         || SECRET_TOOLS.contains(&bare)
         || bare == ASK_TOOL
+        || bare == NOTIFY_USER_TOOL
         || THREAD_TOOLS.contains(&bare)
 }
 
@@ -749,6 +756,36 @@ mod tests {
             assert!(is_own_tool(name), "{name}");
         }
         for name in ["ask", "mcp__other__ask", "mcp__octet__asks", "AskUserQuestion"] {
+            assert!(!is_own_tool(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_notify_user_tool_is_octets_own_by_every_naming() {
+        for name in [
+            "mcp__octet__notify_user",
+            "notify_user (octet MCP Server)",
+            "Run mcp_octet_notify_user",
+            "Run mcp_octet_notify_user?",
+        ] {
+            assert!(is_own_tool(name), "{name}");
+        }
+        for name in ["notify_user", "mcp__other__notify_user", "mcp__octet__notify_users"] {
+            assert!(!is_own_tool(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_server_sync_tool_is_octets_own_by_every_naming() {
+        for name in [
+            "mcp__octet__server_sync",
+            "server_sync (octet MCP Server)",
+            "Run mcp_octet_server_sync",
+            "Run mcp_octet_server_sync?",
+        ] {
+            assert!(is_own_tool(name), "{name}");
+        }
+        for name in ["server_sync", "mcp__other__server_sync", "mcp__octet__server_syncs"] {
             assert!(!is_own_tool(name), "{name}");
         }
     }

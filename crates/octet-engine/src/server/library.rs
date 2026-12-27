@@ -186,6 +186,8 @@ mod tests {
                 steer: false,
                 attachments: Vec::new(),
                 by_octet: false,
+                from_thread: None,
+                from_title: None,
             },
         )
     }

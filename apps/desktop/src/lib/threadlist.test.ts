@@ -5,6 +5,7 @@ import { groupThreads } from "./library";
 import {
   arrangeKept,
   cardState,
+  helperRollup,
   hideList,
   hueOf,
   isListKey,
@@ -14,6 +15,7 @@ import {
   MARK_HUES,
   projectMark,
   providerWord,
+  type HelperRollup,
 } from "./threadlist";
 import { shouldMarkUnreadOnThreadUpdate } from "./store";
 import type { ThreadSnapshot, Waiting } from "./types";
@@ -91,6 +93,7 @@ describe("the state a card says", () => {
   const now = NOON;
   it("is the row's mark in a word or two, or nothing (and the time is shown)", () => {
     expect(cardState("running", null, now)).toEqual({ mark: "running", words: "Working" });
+    expect(cardState("running", null, now, null, true)).toEqual({ mark: "running", words: "Compacting" });
     expect(cardState("asks", null, now)).toEqual({ mark: "asks", words: "Approval" });
     expect(cardState("failed", null, now)).toEqual({ mark: "failed", words: "Failed" });
     expect(cardState("unread", null, now)).toEqual({ mark: "unread", words: "Done" });
@@ -259,5 +262,176 @@ describe("what the list remembers", () => {
     expect(key({ ctrlKey: true, shiftKey: true })).toBe(false);
     expect(key({ ctrlKey: true, altKey: true })).toBe(false);
     expect(key({ key: "n", ctrlKey: true })).toBe(false);
+  });
+});
+
+describe("helper rollup", () => {
+  it("counts direct children and grandchildren by state and skips archived and unrelated threads", () => {
+    const map = byId([
+      thread("p", "C:\\shop", 10),
+      thread("other", "C:\\shop", 10),
+      thread("c-run", "C:\\shop", 1, { parent: "p", status: "running" }),
+      thread("c-ask", "C:\\shop", 2, { parent: "p", status: "waiting_approval" }),
+      thread("c-input", "C:\\shop", 3, { parent: "p", status: "waiting_approval", asks_question: true }),
+      thread("c-err", "C:\\shop", 4, { parent: "p", status: "error" }),
+      thread("c-done", "C:\\shop", 5, { parent: "p", status: "idle" }),
+      thread("c-arch", "C:\\shop", 6, { parent: "p", status: "running", archived: true }),
+      thread("gc-run", "C:\\shop", 0, { parent: "c-done", status: "running" }),
+      thread("other-child", "C:\\shop", 1, { parent: "other", status: "running" }),
+      thread("side", "C:\\shop", 1, { parent: null, side_of: "p", status: "running" }),
+    ]);
+
+    expect(helperRollup(map, "p")).toEqual({
+      total: 6,
+      running: 2,
+      asks: 1,
+      input: 1,
+      failed: 1,
+      active: 4,
+    });
+    expect(helperRollup(map, "other")).toEqual({
+      total: 1,
+      running: 1,
+      asks: 0,
+      input: 0,
+      failed: 0,
+      active: 1,
+    });
+    expect(helperRollup(map, "missing")).toEqual({
+      total: 0,
+      running: 0,
+      asks: 0,
+      input: 0,
+      failed: 0,
+      active: 0,
+    });
+  });
+
+  it("guards against parent cycles and enforces the 16-level depth cap", () => {
+    const list: ThreadSnapshot[] = [
+      thread("root", "C:\\shop", 20),
+      // Cycle disconnected from root
+      thread("cyc-a", "C:\\shop", 1, { parent: "cyc-b", status: "running" }),
+      thread("cyc-b", "C:\\shop", 1, { parent: "cyc-a", status: "running" }),
+      // Self cycle
+      thread("self", "C:\\shop", 1, { parent: "self", status: "running" }),
+    ];
+    let prev = "root";
+    for (let depth = 1; depth <= 18; depth++) {
+      const id = `d-${depth}`;
+      list.push(thread(id, "C:\\shop", 1, { parent: prev, status: "running" }));
+      prev = id;
+    }
+
+    const rollup = helperRollup(byId(list), "root");
+    expect(rollup.total).toBe(16);
+    expect(rollup.running).toBe(16);
+    expect(rollup.active).toBe(16);
+  });
+
+  it("rolls active helpers onto an idle, unread, or failed parent card without overriding parent active/waiting states", () => {
+    const now = NOON;
+    const oneRunning: HelperRollup = { total: 1, running: 1, asks: 0, input: 0, failed: 0, active: 1 };
+    const twoRunning: HelperRollup = { total: 2, running: 2, asks: 0, input: 0, failed: 0, active: 2 };
+    const withInput: HelperRollup = { total: 2, running: 1, asks: 0, input: 1, failed: 0, active: 2 };
+    const withApproval: HelperRollup = { total: 3, running: 1, asks: 1, input: 1, failed: 0, active: 3 };
+    const noneActive: HelperRollup = { total: 2, running: 0, asks: 0, input: 0, failed: 1, active: 0 };
+
+    // Idle / unread / error parent surfaces active helpers (never shows "Done" while helpers work).
+    expect(cardState(null, null, now, null, false, oneRunning)).toEqual({ mark: "running", words: "1 helper" });
+    expect(cardState(null, null, now, null, false, twoRunning)).toEqual({ mark: "running", words: "2 helpers" });
+    expect(cardState("unread", null, now, "completed", false, twoRunning)).toEqual({
+      mark: "running",
+      words: "2 helpers",
+    });
+    expect(cardState("failed", null, now, "failed", false, oneRunning)).toEqual({
+      mark: "running",
+      words: "1 helper",
+    });
+    expect(cardState(null, null, now, null, false, withInput)).toEqual({ mark: "input", words: "Input" });
+    expect(cardState("unread", null, now, "completed", false, withApproval)).toEqual({
+      mark: "asks",
+      words: "Approval",
+    });
+
+    // Parent's own running / compacting / approval / input / waiting always wins.
+    expect(cardState("running", null, now, null, false, withApproval)).toEqual({ mark: "running", words: "Working" });
+    expect(cardState("running", null, now, null, true, withApproval)).toEqual({
+      mark: "running",
+      words: "Compacting",
+    });
+    expect(cardState("asks", null, now, null, false, twoRunning)).toEqual({ mark: "asks", words: "Approval" });
+    expect(cardState("input", null, now, null, false, twoRunning)).toEqual({ mark: "input", words: "Input" });
+    const until = new Date(now + 10 * 60_000).toISOString();
+    expect(cardState("waiting", { until }, now, null, false, withApproval)).toEqual({
+      mark: "waiting",
+      words: `Waiting · ${clockWords(until, now)}`,
+    });
+
+    // When no helpers are active, normal parent state applies.
+    expect(cardState("unread", null, now, "completed", false, noneActive)).toEqual({ mark: "unread", words: "Done" });
+    expect(cardState("failed", null, now, "failed", false, noneActive)).toEqual({ mark: "failed", words: "Failed" });
+    expect(cardState(null, null, now, null, false, noneActive)).toBeNull();
+  });
+
+  it("includes non-archived linked remote_helpers present in threads and skips offline, archived, and duplicates", () => {
+    const map = byId([
+      thread("p", "C:\\shop", 10, {
+        remote_helpers: [
+          {
+            machine_id: "mac-1",
+            machine_name: "Mac Studio",
+            thread_id: "r-run",
+            agent: "test-writer",
+            title: "test-writer: Run iOS tests",
+          },
+          {
+            machine_id: "mac-1",
+            machine_name: "Mac Studio",
+            thread_id: "r-run",
+            agent: "test-writer",
+            title: "duplicate should be ignored",
+          },
+          {
+            machine_id: "linux-1",
+            machine_name: "Build Box",
+            thread_id: "r-ask",
+            agent: "debugger",
+            title: "debugger: Check CI",
+          },
+          {
+            machine_id: "linux-1",
+            machine_name: "Build Box",
+            thread_id: "r-arch",
+            agent: "explorer",
+            title: "explorer: Archived remote",
+          },
+          {
+            machine_id: "mac-2",
+            machine_name: "MacBook",
+            thread_id: "r-offline",
+            agent: "reviewer",
+            title: "reviewer: Offline machine",
+          },
+        ],
+      }),
+      thread("local-run", "C:\\shop", 1, { parent: "p", status: "running" }),
+      // Remote threads live as top-level threads on their remote machine (parent: null)
+      thread("r-run", "/Users/dev/shop", 1, { parent: null, status: "running" }),
+      thread("r-ask", "/srv/shop", 2, { parent: null, status: "waiting_approval" }),
+      thread("r-arch", "/srv/shop", 3, { parent: null, status: "running", archived: true }),
+    ]);
+
+    const rollup = helperRollup(map, "p");
+    expect(rollup).toEqual({
+      total: 3,
+      running: 2,
+      asks: 1,
+      input: 0,
+      failed: 0,
+      active: 3,
+    });
+    // Approval from remote helper rolls onto an idle parent card.
+    expect(cardState(null, null, NOON, null, false, rollup)).toEqual({ mark: "asks", words: "Approval" });
   });
 });

@@ -50,8 +50,101 @@ export function hueOf(name: string): number {
 export interface CardState {
   /** Which look it has: its icon and colour. */
   mark: Exclude<RowMark, null>;
-  /** A word or two: "Approval", "Input", "Working", "Waiting · 14:05", "Failed", "Done". */
+  /** A word or two: "Approval", "Input", "Working", "2 helpers", "Waiting · 14:05", "Failed", "Done". */
   words: string;
+}
+
+/** Active and total descendant sub-agents rolled up onto a parent thread. */
+export interface HelperRollup {
+  /** Total non-archived descendants (direct children, grandchildren, etc.). */
+  total: number;
+  /** Descendants with `status === "running"`. */
+  running: number;
+  /** Descendants with `status === "waiting_approval"` and `asks_question !== true`. */
+  asks: number;
+  /** Descendants with `status === "waiting_approval"` and `asks_question === true`. */
+  input: number;
+  /** Descendants with `status === "error"`. */
+  failed: number;
+  /** `running + asks + input`. */
+  active: number;
+}
+
+const MAX_HELPER_DEPTH = 16;
+
+/**
+ * All non-archived descendant sub-agent threads whose `meta.parent` chain leads
+ * to `parentId` within `MAX_HELPER_DEPTH` hops (cycle-safe, excludes side questions).
+ */
+export function helperDescendants(
+  threads: Readonly<Record<string, ThreadSnapshot>>,
+  parentId: string,
+): { thread: ThreadSnapshot; depth: number }[] {
+  const result: { thread: ThreadSnapshot; depth: number }[] = [];
+  for (const candidate of Object.values(threads)) {
+    const { meta } = candidate;
+    if (meta.id === parentId || meta.archived || meta.parent === null || (meta.side_of ?? null) !== null) {
+      continue;
+    }
+    let cur: string | null = meta.parent;
+    let depth = 1;
+    const visited = new Set<string>([meta.id]);
+    while (cur !== null && depth <= MAX_HELPER_DEPTH) {
+      if (cur === parentId) {
+        result.push({ thread: candidate, depth });
+        break;
+      }
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const ancestor: ThreadSnapshot | undefined = threads[cur];
+      if (ancestor === undefined) break;
+      cur = ancestor.meta.parent;
+      depth += 1;
+    }
+  }
+  return result;
+}
+
+/** Aggregate non-archived descendant and linked remote sub-agent states for a parent thread. */
+export function helperRollup(threads: Readonly<Record<string, ThreadSnapshot>>, parentId: string): HelperRollup {
+  let total = 0;
+  let running = 0;
+  let asks = 0;
+  let input = 0;
+  let failed = 0;
+  const seen = new Set<string>([parentId]);
+
+  const countThread = (thread: ThreadSnapshot) => {
+    total += 1;
+    const { status, asks_question } = thread.meta;
+    if (status === "running") {
+      running += 1;
+    } else if (status === "waiting_approval") {
+      if (asks_question === true) input += 1;
+      else asks += 1;
+    } else if (status === "error") {
+      failed += 1;
+    }
+  };
+
+  for (const { thread } of helperDescendants(threads, parentId)) {
+    if (seen.has(thread.meta.id)) continue;
+    seen.add(thread.meta.id);
+    countThread(thread);
+  }
+
+  const remoteHelpers = threads[parentId]?.meta.remote_helpers;
+  if (remoteHelpers !== undefined) {
+    for (const helper of remoteHelpers) {
+      if (seen.has(helper.thread_id)) continue;
+      const remoteThread = threads[helper.thread_id];
+      if (remoteThread === undefined || remoteThread.meta.archived) continue;
+      seen.add(helper.thread_id);
+      countThread(remoteThread);
+    }
+  }
+
+  return { total, running, asks, input, failed, active: running + asks + input };
 }
 
 /**
@@ -65,10 +158,12 @@ export function cardState(
   waiting: Pick<Waiting, "until"> | null,
   now = Date.now(),
   lastStop?: StopReason | null,
+  compacting = false,
+  helpers?: HelperRollup | null,
 ): CardState | null {
   switch (mark) {
     case "running":
-      return { mark, words: "Working" };
+      return { mark, words: compacting ? "Compacting" : "Working" };
     case "asks":
       return { mark, words: "Approval" };
     // (The AI's question with choices waits: T3 Code's "Input", in its own colour.)
@@ -79,6 +174,17 @@ export function cardState(
       const known = until !== null && !Number.isNaN(Date.parse(until));
       return { mark, words: known ? `Waiting · ${clockWords(until, now)}` : "Waiting" };
     }
+    default:
+      break;
+  }
+  if (helpers != null && helpers.active > 0) {
+    if (helpers.asks > 0) return { mark: "asks", words: "Approval" };
+    if (helpers.input > 0) return { mark: "input", words: INPUT_MARK };
+    if (helpers.running > 0) {
+      return { mark: "running", words: helpers.running === 1 ? "1 helper" : `${helpers.running} helpers` };
+    }
+  }
+  switch (mark) {
     case "failed":
       return { mark, words: "Failed" };
     case "unread":

@@ -9,6 +9,7 @@ import { modelChoiceName } from "../lib/format";
 import { isImeEvent } from "../lib/ime";
 import {
   agentEfforts,
+  agentPaths,
   BACK_TO_OCTET,
   BRING_BACK,
   descriptionLabel,
@@ -17,6 +18,9 @@ import {
   draftProblem,
   effortAfter,
   emptyDraft,
+  FILE_PATTERNS_LABEL,
+  FILE_PATTERNS_NOTE,
+  formatAgentPaths,
   LIBRARY_EDIT,
   MAY_CHANGE_FILES,
   NAME_EXAMPLE,
@@ -153,6 +157,7 @@ export function LibraryEditor({
   project,
   taken,
   chosenInList = null,
+  paths,
   onDone,
 }: {
   kind: LibraryKind;
@@ -165,6 +170,8 @@ export function LibraryEditor({
    * the agent and lets go of the row's choice.
    */
   chosenInList?: string | null;
+  /** Optional file-match glob patterns declared on this agent (`paths:` in its file header). */
+  paths?: readonly string[];
   onDone: () => void;
 }) {
   const catalog = useStore((state) => state.catalog);
@@ -251,6 +258,7 @@ export function LibraryEditor({
   }
 
   const agent = draft.agent;
+  const shownPaths = agentPaths(paths);
   const shown = problem ?? refusal;
   return (
     <div className={className} onKeyDown={onKey}>
@@ -307,6 +315,19 @@ export function LibraryEditor({
               onChange={(may) => change({ agent: { ...agent, read_only: !may } })}
             />
           </div>
+        </div>
+      )}
+      {agent !== undefined && shownPaths.length > 0 && (
+        <div className="field library-field-wide">
+          <span className="field-label">{FILE_PATTERNS_LABEL}</span>
+          <div className="agent-paths" aria-label={`${FILE_PATTERNS_LABEL}: ${formatAgentPaths(shownPaths)}`}>
+            {shownPaths.map((pattern) => (
+              <code key={pattern} className="agent-path-chip">
+                {pattern}
+              </code>
+            ))}
+          </div>
+          <span className="agent-paths-note">{FILE_PATTERNS_NOTE}</span>
         </div>
       )}
       <label className="field library-field-wide">

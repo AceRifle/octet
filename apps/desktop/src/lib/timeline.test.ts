@@ -172,6 +172,15 @@ describe("a turn's work", () => {
     expect(workLine(groups[0]!)).toBe("Worked for 2m 14s");
   });
 
+  it("keeps the previous finished turn folded while compacting", () => {
+    const done = oneTurn();
+    const groups = work(timeline(done.items, done.times, { busy: true, pending: [], compacting: true }));
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.live).toBe(false);
+    expect(opensByItself(groups[0]!)).toBe(false);
+    expect(workLine(groups[0]!)).toBe("Worked for 2m 14s");
+  });
+
   it("is open when it asks for an OK, and the request stays in view when folded", () => {
     const transcript = applyEvents(
       EMPTY,
@@ -456,5 +465,38 @@ describe("long threads and memoization stability", () => {
     const afterMore = stabilizeTimeline(after, timeline(turn2More.items, turn2More.times, { busy: true, pending: [] }));
     expect(work(afterMore)[0]).toBe(prevWork0);
     expect(work(afterMore)[1]).not.toBe(work(after)[1]);
+  });
+
+  it("keeps agent_notice visible when work is folded and preserves inter-thread user attribution", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "Worker finished", from_thread: "t-worker", from_title: "Worker A" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "npm test" } }],
+        [2, { type: "tool_result", id: "c1", output: "ok", is_error: false }],
+        [3, { type: "agent_notice", title: "Preview ready", text: "Running on :5173", urgent: true }],
+        [4, { type: "tool_call", id: "c2", name: "Read", input: { file_path: "a.ts" } }],
+        [5, { type: "tool_result", id: "c2", output: "ok", is_error: false }],
+        [6, { type: "assistant_message", text: "All set." }],
+        [7, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const first = transcript.items[0];
+    expect(first?.type).toBe("user");
+    if (first?.type === "user") {
+      expect(first.fromThread).toBe("t-worker");
+      expect(first.fromTitle).toBe("Worker A");
+    }
+    const [group] = work(timeline(transcript.items, transcript.times, IDLE));
+    expect(group!.items.map((inside) => inside.item.type)).toEqual(["tool", "agent_notice", "tool"]);
+    const kept = group!.items.filter((inside) => keepsItsPlace(inside.item)).map((inside) => inside.item);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({
+      type: "agent_notice",
+      title: "Preview ready",
+      text: "Running on :5173",
+      urgent: true,
+    });
   });
 });

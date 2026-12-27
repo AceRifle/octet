@@ -962,7 +962,17 @@ mod tests {
     }
 
     fn said(seq: u64, text: &str, steer: bool) -> Event {
-        at(seq, EventKind::UserMessage { text: text.into(), steer, attachments: Vec::new(), by_octet: false })
+        at(
+            seq,
+            EventKind::UserMessage {
+                text: text.into(),
+                steer,
+                attachments: Vec::new(),
+                by_octet: false,
+                from_thread: None,
+                from_title: None,
+            },
+        )
     }
 
     fn recorded(seq: u64, commit: &str, message_seq: u64) -> Event {
@@ -1040,6 +1050,8 @@ mod tests {
             muted: false,
             failed_over_from: None,
             last_turn_completed_at: None,
+            compacting_since: None,
+            remote_helpers: Vec::new(),
         }
     }
 
