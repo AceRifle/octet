@@ -596,3 +596,43 @@ async fn cli_computer_and_settings_smoke() {
 
     h.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn computer_use_standing_instructions_follow_setting() {
+    let mut h = Harness::start("computer-instructions").await;
+    h.account("claude", "main").await;
+
+    // 1. Off by default: `[instructions]` must omit `# Computer Use`.
+    assert!(!h.client.settings().await.unwrap().computer_use);
+    let t_off = h.thread().await;
+    let given_off = answer(&h.ask(&t_off, "[instructions]").await);
+    assert!(given_off.contains("# Browser"), "{given_off}");
+    assert!(!given_off.contains("# Computer Use"), "{given_off}");
+
+    // 2. Switched on: a fresh session receives `# Computer Use` naming `computer_windows` and `computer_snapshot`.
+    let mut settings = h.client.settings().await.unwrap();
+    settings.computer_use = true;
+    h.client.set_settings(settings).await.unwrap();
+
+    let t_on = h.thread().await;
+    let given_on = answer(&h.ask(&t_on, "[instructions]").await);
+    assert!(given_on.contains("# Computer Use"), "{given_on}");
+    assert!(given_on.contains("computer_windows"), "{given_on}");
+    assert!(given_on.contains("computer_snapshot"), "{given_on}");
+    let browser_pos = given_on.find("# Browser").unwrap();
+    let cu_pos = given_on.find("# Computer Use").unwrap();
+    let runtime_pos = given_on.find("# Runtime").unwrap();
+    assert!(browser_pos < cu_pos && cu_pos < runtime_pos, "out of order: {given_on}");
+
+    // 3. Switched back off: a fresh session omits `# Computer Use` again.
+    let mut settings = h.client.settings().await.unwrap();
+    settings.computer_use = false;
+    h.client.set_settings(settings).await.unwrap();
+
+    let t_off_again = h.thread().await;
+    let given_off_again = answer(&h.ask(&t_off_again, "[instructions]").await);
+    assert!(given_off_again.contains("# Browser"), "{given_off_again}");
+    assert!(!given_off_again.contains("# Computer Use"), "{given_off_again}");
+
+    h.finish().await;
+}

@@ -308,6 +308,41 @@ pub fn default_driver(own_pids: Vec<u32>) -> Arc<dyn Driver> {
     platform::real_driver(own_pids)
 }
 
+const MAX_SUMMARY_FIELD_CHARS: usize = 160;
+const MAX_SUMMARY_BYTES: usize = 32 * 1024;
+
+fn format_summary_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0usize;
+    let mut prev_cr = false;
+    let mut shortened = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\r' {
+            prev_cr = true;
+            ' '
+        } else if ch == '\n' {
+            if prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            ' '
+        } else {
+            prev_cr = false;
+            ch
+        };
+        if count >= max_chars {
+            shortened = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    if shortened {
+        out.push('…');
+    }
+    out
+}
+
 /// Build a compact, human-readable summary of a window snapshot.
 pub(crate) fn summarize_snapshot(
     window: &WindowInfo,
@@ -321,36 +356,148 @@ pub(crate) fn summarize_snapshot(
             window.title, window.app
         );
     }
-    let mut lines = Vec::with_capacity(nodes.len().min(32) + 2);
-    lines.push(format!("{} ({}) — {} controls", window.title, window.app, nodes.len()));
-    for node in nodes.iter().take(32) {
+    let header = format!("{} ({}) — {} controls", window.title, window.app, nodes.len());
+    let mut total_bytes = header.len();
+    let mut lines = Vec::with_capacity(nodes.len().min(64) + 2);
+    lines.push(header);
+    let mut omitted = false;
+    for node in nodes {
         let mut line = format!("[{}] {}", node.ref_id, node.role);
         if !node.name.is_empty() {
+            let name = format_summary_text(&node.name, MAX_SUMMARY_FIELD_CHARS);
             line.push(' ');
             line.push('"');
-            line.push_str(&node.name);
+            line.push_str(&name);
             line.push('"');
         }
         if let Some(val) = &node.value {
             if !val.is_empty() {
+                let val = format_summary_text(val, MAX_SUMMARY_FIELD_CHARS);
                 line.push_str(" = ");
                 line.push('"');
-                line.push_str(val);
+                line.push_str(&val);
                 line.push('"');
             }
         }
         if let Some(checked) = node.checked {
             line.push_str(if checked { " [checked]" } else { " [unchecked]" });
         }
+        if node.focused {
+            line.push_str(" [focused]");
+        }
         if !node.enabled {
             line.push_str(" (disabled)");
         }
+        if total_bytes + 1 + line.len() > MAX_SUMMARY_BYTES {
+            omitted = true;
+            break;
+        }
+        total_bytes += 1 + line.len();
         lines.push(line);
     }
-    if truncated || nodes.len() > 32 {
+    if truncated || omitted {
         lines.push("… (more controls omitted)".to_string());
     }
     lines.join("\n")
+}
+
+/// Return `Some(raw)` iff `raw` contains non-whitespace characters.
+#[allow(dead_code)]
+pub(crate) fn non_empty_value(raw: String) -> Option<String> {
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Determine whether an accessibility node carries meaningful information or
+/// supports interaction and should be included in a snapshot.
+#[allow(dead_code)]
+pub(crate) fn is_meaningful_ui_node(
+    name: &str,
+    value: Option<&str>,
+    checked: Option<bool>,
+    actions: &[String],
+    focused: bool,
+) -> bool {
+    !name.trim().is_empty()
+        || value.is_some_and(|v| !v.trim().is_empty())
+        || checked.is_some()
+        || !actions.is_empty()
+        || focused
+}
+
+#[allow(dead_code)]
+fn pick_preferred_window<'a>(candidates: impl Iterator<Item = &'a WindowInfo>) -> Option<&'a WindowInfo> {
+    let mut best: Option<&'a WindowInfo> = None;
+    for w in candidates {
+        let replace = match best {
+            None => true,
+            Some(cur) => (w.focused, !w.minimized) > (cur.focused, !cur.minimized),
+        };
+        if replace {
+            best = Some(w);
+        }
+    }
+    best
+}
+
+/// Find a brand-new window created by launching `expected_app` (priorities 1–3).
+#[allow(dead_code)]
+pub(crate) fn find_new_launched_window<'a>(
+    before: &[WindowInfo],
+    after: &'a [WindowInfo],
+    launched_pid: Option<u32>,
+    expected_app: &str,
+    isolated: bool,
+) -> Option<&'a WindowInfo> {
+    let before_ids: std::collections::HashSet<&str> = before.iter().map(|w| w.id.as_str()).collect();
+    let expected_norm = crate::policy::normalize_app_name(expected_app, expected_app);
+
+    let new_candidates =
+        || after.iter().filter(|w| w.virtual_desktop == isolated && !before_ids.contains(w.id.as_str()));
+
+    if let Some(pid) = launched_pid {
+        if let Some(win) = pick_preferred_window(new_candidates().filter(|w| w.pid == pid)) {
+            return Some(win);
+        }
+    }
+
+    if !expected_norm.is_empty() {
+        if let Some(win) = pick_preferred_window(
+            new_candidates().filter(|w| crate::policy::normalize_app_name(&w.app, &w.exe) == expected_norm),
+        ) {
+            return Some(win);
+        }
+    }
+
+    pick_preferred_window(new_candidates())
+}
+
+/// Match the window resulting from launching `expected_app`, falling back to an
+/// already-open window for single-instance apps (priorities 1–4).
+#[allow(dead_code)]
+pub(crate) fn select_launched_window<'a>(
+    before: &[WindowInfo],
+    after: &'a [WindowInfo],
+    launched_pid: Option<u32>,
+    expected_app: &str,
+    isolated: bool,
+) -> Option<&'a WindowInfo> {
+    if let Some(win) = find_new_launched_window(before, after, launched_pid, expected_app, isolated) {
+        return Some(win);
+    }
+
+    let expected_norm = crate::policy::normalize_app_name(expected_app, expected_app);
+    if !expected_norm.is_empty() {
+        return pick_preferred_window(after.iter().filter(|w| {
+            w.virtual_desktop == isolated
+                && crate::policy::normalize_app_name(&w.app, &w.exe) == expected_norm
+        }));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -400,5 +547,161 @@ mod tests {
         assert_eq!(minimal_win.scale_milli, 1000);
         assert!(!minimal_win.focused);
         assert!(!minimal_win.virtual_desktop);
+    }
+
+    fn test_window(
+        id: &str,
+        app: &str,
+        exe: &str,
+        pid: u32,
+        focused: bool,
+        minimized: bool,
+        virtual_desktop: bool,
+    ) -> WindowInfo {
+        WindowInfo {
+            id: id.to_string(),
+            app: app.to_string(),
+            exe: exe.to_string(),
+            title: format!("{app} window"),
+            pid,
+            bounds: Rect { x: 0, y: 0, width: 800, height: 600 },
+            focused,
+            minimized,
+            virtual_desktop,
+            scale_milli: 1000,
+        }
+    }
+
+    #[test]
+    fn summarize_snapshot_renders_more_than_32_nodes_and_marks_focused() {
+        let win = test_window("w1", "firefox", "firefox.exe", 100, true, false, false);
+        let nodes: Vec<UiNode> = (1..=60)
+            .map(|i| UiNode {
+                ref_id: format!("e{i}"),
+                role: "button".to_string(),
+                name: if i == 42 {
+                    format!("Search\r\nBox {}", "x".repeat(200))
+                } else {
+                    format!("Control {i}")
+                },
+                value: if i == 42 { Some("line1\nline2".to_string()) } else { None },
+                enabled: i != 50,
+                checked: if i == 10 { Some(true) } else { None },
+                focused: i == 42,
+                bounds: None,
+                actions: vec!["click".to_string()],
+            })
+            .collect();
+
+        let summary = summarize_snapshot(&win, &nodes, SnapshotSource::Accessibility, false);
+        for i in 1..=60 {
+            assert!(summary.contains(&format!("[e{i}]")), "missing [e{i}] in summary");
+        }
+        assert!(!summary.contains("more controls omitted"));
+
+        let focused_line = summary.lines().find(|l| l.starts_with("[e42]")).expect("missing [e42] line");
+        assert!(focused_line.contains("[focused]"));
+        assert!(focused_line.contains("Search Box "));
+        assert!(focused_line.contains("…\""));
+        assert!(focused_line.contains("= \"line1 line2\""));
+        assert!(!focused_line.contains('\r'));
+
+        let truncated_summary = summarize_snapshot(&win, &nodes, SnapshotSource::Accessibility, true);
+        assert!(truncated_summary.contains("… (more controls omitted)"));
+
+        // Verify overall byte safety cap stops cleanly and marks omitted.
+        let huge_nodes: Vec<UiNode> = (1..=500)
+            .map(|i| UiNode {
+                ref_id: format!("e{i}"),
+                role: "edit".to_string(),
+                name: "a".repeat(160),
+                value: Some("b".repeat(160)),
+                enabled: true,
+                checked: None,
+                focused: false,
+                bounds: None,
+                actions: vec!["set_value".to_string()],
+            })
+            .collect();
+        let capped = summarize_snapshot(&win, &huge_nodes, SnapshotSource::Accessibility, false);
+        assert!(capped.contains("… (more controls omitted)"));
+        assert!(capped.len() <= MAX_SUMMARY_BYTES + 64);
+    }
+
+    #[test]
+    fn is_meaningful_ui_node_prunes_empty_value_placeholders() {
+        assert_eq!(non_empty_value(String::new()), None);
+        assert_eq!(non_empty_value("   \t\r\n  ".to_string()), None);
+        assert_eq!(non_empty_value("hello".to_string()), Some("hello".to_string()));
+
+        let empty_val = non_empty_value(String::new());
+        let ws_val = non_empty_value("   ".to_string());
+        assert!(!is_meaningful_ui_node("", empty_val.as_deref(), None, &[], false));
+        assert!(!is_meaningful_ui_node("   ", ws_val.as_deref(), None, &[], false));
+        assert!(!is_meaningful_ui_node("", Some("   "), None, &[], false));
+
+        // Editable empty control is kept.
+        assert!(is_meaningful_ui_node("", None, None, &["set_value".to_string()], false));
+        // Named control is kept.
+        assert!(is_meaningful_ui_node("Submit", None, None, &[], false));
+        // Non-empty value is kept.
+        assert!(is_meaningful_ui_node("", Some("42"), None, &[], false));
+        // Checked/unchecked box is kept.
+        assert!(is_meaningful_ui_node("", None, Some(false), &[], false));
+        // Focused control is kept.
+        assert!(is_meaningful_ui_node("", None, None, &[], true));
+    }
+
+    #[test]
+    fn select_launched_window_handles_new_pid_single_instance_and_isolated() {
+        let existing_ff = test_window(
+            "w_ff",
+            "firefox",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            200,
+            false,
+            false,
+            false,
+        );
+        let existing_note = test_window("w_note", "notepad", "notepad.exe", 300, false, false, false);
+        let before = vec![existing_ff.clone(), existing_note.clone()];
+
+        // Priority 1: new window with exact launched PID.
+        let new_pid_win = test_window("w_new_pid", "other", "other.exe", 456, false, false, false);
+        let new_app_win = test_window("w_new_app", "firefox", "firefox.exe", 200, true, false, false);
+        let after_p1 = vec![existing_ff.clone(), new_app_win.clone(), new_pid_win.clone()];
+        let picked = select_launched_window(&before, &after_p1, Some(456), "firefox.exe", false).unwrap();
+        assert_eq!(picked.id, "w_new_pid");
+
+        // Priority 2: new window matching expected_app under existing PID (single-instance app opening a new window).
+        let unrelated_new = test_window("w_other", "spotify", "spotify.exe", 999, true, false, false);
+        let after_p2 = vec![existing_ff.clone(), unrelated_new.clone(), new_app_win.clone()];
+        let picked = select_launched_window(
+            &before,
+            &after_p2,
+            Some(777),
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            false,
+        )
+        .unwrap();
+        assert_eq!(picked.id, "w_new_app");
+
+        // Priority 3: UWP launcher stub (e.g. calc.exe spawning CalculatorApp.exe with different PID & name).
+        let uwp_calc = test_window("w_calc", "CalculatorApp", "CalculatorApp.exe", 888, true, false, false);
+        let after_p3 = vec![existing_ff.clone(), existing_note.clone(), uwp_calc.clone()];
+        let picked = select_launched_window(&before, &after_p3, Some(777), "calc.exe", false).unwrap();
+        assert_eq!(picked.id, "w_calc");
+
+        // Priority 4: already-open single-instance window reuse when no new window appeared.
+        assert!(find_new_launched_window(&before, &before, Some(777), "firefox", false).is_none());
+        let picked = select_launched_window(&before, &before, Some(777), "firefox", false).unwrap();
+        assert_eq!(picked.id, "w_ff");
+
+        // Isolated mode ignores non-virtual windows and only matches virtual_desktop == true.
+        assert!(select_launched_window(&before, &after_p1, Some(456), "firefox", true).is_none());
+        let isolated_win = test_window("w_iso", "notepad", "notepad.exe", 555, false, false, true);
+        let after_iso = vec![existing_ff, existing_note, isolated_win];
+        let picked = select_launched_window(&before, &after_iso, Some(555), "notepad", true).unwrap();
+        assert_eq!(picked.id, "w_iso");
     }
 }

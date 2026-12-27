@@ -764,37 +764,7 @@ impl Engine {
                                 let sentinel = sentinel_warning(&w.app, &w.exe);
                                 let norm = normalize_app_name(&w.app, &w.exe);
                                 let approved = allowed.is_approved(&norm, sentinel.is_some(), mode);
-                                let mut flags = Vec::new();
-                                if w.focused {
-                                    flags.push("focused");
-                                }
-                                if w.minimized {
-                                    flags.push("minimized");
-                                }
-                                if w.virtual_desktop {
-                                    flags.push("virtual_desktop");
-                                }
-                                if approved {
-                                    flags.push("approved");
-                                }
-                                if sentinel.is_some() {
-                                    flags.push("high-privilege");
-                                }
-                                let flag_str = if flags.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" [{}]", flags.join(", "))
-                                };
-                                lines.push(format!(
-                                    "- id={} | app={} | title=\"{}\" | {}x{} at ({}, {}){flag_str}",
-                                    w.id,
-                                    one_line(&w.app, 60),
-                                    one_line(&w.title, 120),
-                                    w.bounds.width,
-                                    w.bounds.height,
-                                    w.bounds.x,
-                                    w.bounds.y
-                                ));
+                                lines.push(format_window_line(w, approved, sentinel.is_some()));
                             }
                             let wrapped = wrap("desktop", "Window list", &lines.join("\n"));
                             done(
@@ -1317,6 +1287,38 @@ impl Engine {
                 }
             },
         );
+    }
+}
+
+/// Format one window entry for `computer_windows`, omitting bogus bounds on
+/// minimized windows and guiding the AI to restore them with `focus`.
+fn format_window_line(w: &WindowInfo, approved: bool, is_sentinel: bool) -> String {
+    let mut flags = Vec::new();
+    if w.focused {
+        flags.push("focused");
+    }
+    if w.virtual_desktop {
+        flags.push("virtual_desktop");
+    }
+    if approved {
+        flags.push("approved");
+    }
+    if is_sentinel {
+        flags.push("high-privilege");
+    }
+    let flag_str = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) };
+    let app = one_line(&w.app, 60);
+    let title = one_line(&w.title, 120);
+    if w.minimized {
+        format!(
+            "- id={} | app={app} | title=\"{title}\" | minimized (use focus action to restore){flag_str}",
+            w.id
+        )
+    } else {
+        format!(
+            "- id={} | app={app} | title=\"{title}\" | {}x{} at ({}, {}){flag_str}",
+            w.id, w.bounds.width, w.bounds.height, w.bounds.x, w.bounds.y
+        )
     }
 }
 
@@ -1961,5 +1963,64 @@ mod tests {
         h.engine.settings.computer_use = false;
         let off_err = h.run_tool("t2", "computer_windows", json!({})).await;
         assert!(off_err.error && off_err.text == DISABLED_FOR_AI, "{off_err:?}");
+    }
+
+    #[test]
+    fn format_window_line_handles_normal_and_minimized_windows() {
+        let normal = WindowInfo {
+            id: "win-calc".into(),
+            app: "calculator".into(),
+            exe: "calc.exe".into(),
+            title: "Calculator".into(),
+            pid: 100,
+            bounds: octet_computer::Rect { x: 120, y: 80, width: 400, height: 600 },
+            focused: true,
+            minimized: false,
+            virtual_desktop: false,
+            scale_milli: 1000,
+        };
+        assert_eq!(
+            format_window_line(&normal, true, false),
+            "- id=win-calc | app=calculator | title=\"Calculator\" | 400x600 at (120, 80) [focused, approved]"
+        );
+
+        let sentinel = WindowInfo { focused: false, ..normal.clone() };
+        assert_eq!(
+            format_window_line(&sentinel, false, true),
+            "- id=win-calc | app=calculator | title=\"Calculator\" | 400x600 at (120, 80) [high-privilege]"
+        );
+
+        let min_win32 = WindowInfo {
+            id: "win-min".into(),
+            app: "notepad".into(),
+            exe: "notepad.exe".into(),
+            title: "Notes".into(),
+            pid: 200,
+            bounds: octet_computer::Rect { x: -32000, y: -32000, width: 160, height: 28 },
+            focused: false,
+            minimized: true,
+            virtual_desktop: false,
+            scale_milli: 1000,
+        };
+        let min_win32_line = format_window_line(&min_win32, true, false);
+        assert_eq!(
+            min_win32_line,
+            "- id=win-min | app=notepad | title=\"Notes\" | minimized (use focus action to restore) [approved]"
+        );
+        assert!(!min_win32_line.contains("-32000"));
+        assert!(!min_win32_line.contains("[minimized]"));
+
+        let min_zero = WindowInfo {
+            bounds: octet_computer::Rect { x: 0, y: 0, width: 0, height: 0 },
+            virtual_desktop: true,
+            ..min_win32
+        };
+        let min_zero_line = format_window_line(&min_zero, false, true);
+        assert_eq!(
+            min_zero_line,
+            "- id=win-min | app=notepad | title=\"Notes\" | minimized (use focus action to restore) [virtual_desktop, high-privilege]"
+        );
+        assert!(!min_zero_line.contains("0x0 at (0, 0)"));
+        assert!(!min_zero_line.contains("[minimized"));
     }
 }

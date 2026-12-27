@@ -41,20 +41,23 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, EnumDesktopWindows, DESKTOP_CONTROL_FLAGS, HDESK,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, OpenProcess, QueryFullProcessImageNameW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    AttachThreadInput, CreateProcessW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTUPINFOW,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
     UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UIA_CONTROLTYPE_ID,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,11 +70,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
+    WindowFromPoint, ASFW_ANY, GA_ROOT, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -275,15 +279,21 @@ fn uia_sta_loop(rx: mpsc::Receiver<UiaRequest>, init_tx: mpsc::Sender<Result<()>
 fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
     match ct {
         UIA_ButtonControlTypeId => "button",
+        UIA_SplitButtonControlTypeId => "button",
         UIA_EditControlTypeId => "edit",
         UIA_TextControlTypeId => "text",
         UIA_CheckBoxControlTypeId => "checkbox",
         UIA_RadioButtonControlTypeId => "radiobutton",
         UIA_ComboBoxControlTypeId => "combobox",
+        UIA_ListControlTypeId => "list",
         UIA_ListItemControlTypeId => "listitem",
+        UIA_DataItemControlTypeId => "listitem",
+        UIA_MenuBarControlTypeId => "menubar",
         UIA_MenuItemControlTypeId => "menuitem",
+        UIA_TabControlTypeId => "tab",
         UIA_TabItemControlTypeId => "tabitem",
         UIA_HyperlinkControlTypeId => "hyperlink",
+        UIA_TreeControlTypeId => "tree",
         UIA_TreeItemControlTypeId => "treeitem",
         UIA_DocumentControlTypeId => "document",
         UIA_WindowControlTypeId => "window",
@@ -293,6 +303,9 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
         UIA_ScrollBarControlTypeId => "scrollbar",
         UIA_ToolBarControlTypeId => "toolbar",
         UIA_TableControlTypeId => "table",
+        UIA_ImageControlTypeId => "image",
+        UIA_StatusBarControlTypeId => "statusbar",
+        UIA_HeaderItemControlTypeId => "header",
         _ => "control",
     }
 }
@@ -349,7 +362,7 @@ fn uia_snapshot_hwnd(
             unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
         {
             if let Ok(v) = unsafe { val_pat.CurrentValue() } {
-                value = Some(v.to_string());
+                value = crate::non_empty_value(v.to_string());
             }
             if !unsafe { val_pat.CurrentIsReadOnly() }.map(|b| b.as_bool()).unwrap_or(true) {
                 actions.push("set_value".to_string());
@@ -377,8 +390,7 @@ fn uia_snapshot_hwnd(
             actions.push("select".to_string());
         }
 
-        let interesting =
-            !name.trim().is_empty() || value.is_some() || checked.is_some() || !actions.is_empty() || focused;
+        let interesting = crate::is_meaningful_ui_node(&name, value.as_deref(), checked, &actions, focused);
         if interesting && depth > 0 {
             if nodes.len() >= cap {
                 truncated = true;
@@ -631,6 +643,27 @@ fn resolve_process_exe(pid: u32) -> (String, String) {
     (app, exe)
 }
 
+fn is_overlay_ex_style(ex_style: u32) -> bool {
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+        return true;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return true;
+    }
+    if (ex_style & WS_EX_NOACTIVATE.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return true;
+    }
+    false
+}
+
+fn sanitize_minimized_bounds(minimized: bool, rect: Rect) -> Rect {
+    if minimized && rect.x <= -30000 && rect.y <= -30000 {
+        Rect::default()
+    } else {
+        rect
+    }
+}
+
 fn inspect_hwnd(
     hwnd: HWND,
     foreground: HWND,
@@ -643,7 +676,7 @@ fn inspect_hwnd(
 
     if !allow_hidden {
         let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        if is_overlay_ex_style(ex_style) {
             return None;
         }
         let mut cloaked: u32 = 0;
@@ -702,6 +735,7 @@ fn inspect_hwnd(
 
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale_milli = if dpi > 0 { (dpi * 1000) / 96 } else { 1000 };
+    let bounds = sanitize_minimized_bounds(minimized, Rect { x: rect.left, y: rect.top, width, height });
 
     Some(WindowInfo {
         id: format_hwnd(hwnd),
@@ -709,12 +743,128 @@ fn inspect_hwnd(
         exe,
         title,
         pid,
-        bounds: Rect { x: rect.left, y: rect.top, width, height },
+        bounds,
         focused: hwnd == foreground,
         minimized,
         virtual_desktop,
         scale_milli,
     })
+}
+
+struct ThreadInputGuard {
+    attach: u32,
+    attach_to: u32,
+    attached: bool,
+}
+
+impl ThreadInputGuard {
+    fn attach(attach: u32, attach_to: u32) -> Self {
+        let attached = if attach != 0 && attach_to != 0 && attach != attach_to {
+            unsafe { AttachThreadInput(attach, attach_to, true) }.as_bool()
+        } else {
+            false
+        };
+        Self { attach, attach_to, attached }
+    }
+}
+
+impl Drop for ThreadInputGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = AttachThreadInput(self.attach, self.attach_to, false);
+            }
+            self.attached = false;
+        }
+    }
+}
+
+fn is_foreground_target(hwnd: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.0.is_null() && (fg == hwnd || unsafe { GetAncestor(fg, GA_ROOT) } == hwnd)
+}
+
+fn activate_window(
+    hwnd: HWND,
+    info: &WindowInfo,
+    excluded_pids: &[u32],
+    extra_excluded_apps: &[String],
+    for_keyboard: bool,
+) -> Result<()> {
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    if is_foreground_target(hwnd) {
+        return Ok(());
+    }
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+    if is_foreground_target(hwnd) {
+        return Ok(());
+    }
+
+    {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_tid = if !fg.0.is_null() { unsafe { GetWindowThreadProcessId(fg, None) } } else { 0 };
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let our_tid = unsafe { GetCurrentThreadId() };
+
+        let _fg_guard = ThreadInputGuard::attach(our_tid, fg_tid);
+        let _target_guard =
+            if target_tid != fg_tid { Some(ThreadInputGuard::attach(our_tid, target_tid)) } else { None };
+
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = BringWindowToTop(hwnd);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    for _ in 0..10 {
+        if is_foreground_target(hwnd) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let active_fg = unsafe { GetForegroundWindow() };
+    let fg_info = if !active_fg.0.is_null() { inspect_hwnd(active_fg, active_fg, false, true) } else { None };
+
+    if let Some(ref fg) = fg_info {
+        if let Some(reason) = is_permanently_excluded(fg, excluded_pids, extra_excluded_apps) {
+            if for_keyboard {
+                bail!("Refusing keyboard input because an excluded window has focus: {reason}");
+            }
+            bail!("Could not focus {} because an excluded window kept focus: {reason}", info.title);
+        }
+    }
+
+    let fg_desc = match fg_info {
+        Some(fg) if !fg.title.trim().is_empty() => {
+            if fg.app.is_empty() {
+                fg.title
+            } else {
+                format!("{} ({})", fg.title, fg.app)
+            }
+        }
+        Some(fg) if !fg.app.is_empty() => fg.app,
+        _ => "unknown".to_string(),
+    };
+    bail!(
+        "Windows did not move focus to {} (current foreground: {fg_desc}). Click the target window and retry.",
+        info.title
+    );
 }
 
 struct EnumContext<'a> {
@@ -1071,12 +1221,7 @@ impl Driver for WindowsDriver {
 
         match action {
             Action::Focus => {
-                unsafe {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, false)?;
                 return Ok(ActionOutcome {
                     summary: format!("Focused {}", info.title),
                     used_accessibility: true,
@@ -1088,6 +1233,11 @@ impl Driver for WindowsDriver {
             | Action::ToggleRef { .. }
             | Action::SelectRef { .. } => {
                 return self.with_uia(|uia| uia.act(window_id.to_string(), action.clone()));
+            }
+            Action::Click { .. } | Action::Move { .. } | Action::Drag { .. } | Action::Scroll { .. }
+                if info.minimized =>
+            {
+                bail!("Window is minimized; call computer_act with action=\"focus\" before pointer input.");
             }
             _ => {}
         }
@@ -1201,12 +1351,7 @@ impl Driver for WindowsDriver {
                 format!("Scrolled ({dx}, {dy}) at screen ({sx}, {sy})")
             }
             Action::Type { text } => {
-                unsafe {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, true)?;
                 let active_fg = unsafe { GetForegroundWindow() };
                 if let Some(fg_info) = inspect_hwnd(active_fg, active_fg, false, true) {
                     if let Some(reason) = is_permanently_excluded(&fg_info, &all_pids, extra_excluded_apps) {
@@ -1244,12 +1389,7 @@ impl Driver for WindowsDriver {
                 format!("Typed {} characters into {}", text.chars().count(), info.title)
             }
             Action::Key { key, modifiers } => {
-                unsafe {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, true)?;
                 let active_fg = unsafe { GetForegroundWindow() };
                 if let Some(fg_info) = inspect_hwnd(active_fg, active_fg, false, true) {
                     if let Some(reason) = is_permanently_excluded(&fg_info, &all_pids, extra_excluded_apps) {
@@ -1344,6 +1484,8 @@ impl Driver for WindowsDriver {
             bail!("application name must not be empty");
         }
 
+        let before = self.list_windows(req.isolated).unwrap_or_default();
+
         if req.isolated {
             let desktop_name = self.ensure_virtual_desktop()?;
             let mut cmdline = quote_win_arg(&req.app);
@@ -1378,8 +1520,38 @@ impl Driver for WindowsDriver {
             .with_context(|| format!("CreateProcessW failed on desktop {desktop_name}"))?;
             let _hproc = OwnedHandle(pi.hProcess);
             let _hthread = OwnedHandle(pi.hThread);
+            let launched_pid = pi.dwProcessId;
+
+            let mut after = Vec::new();
+            for _ in 0..15 {
+                thread::sleep(Duration::from_millis(100));
+                after = self.list_windows(true).unwrap_or_default();
+                if let Some(win) =
+                    crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, true)
+                {
+                    return Ok(LaunchResult {
+                        pid: Some(win.pid),
+                        window_id: Some(win.id.clone()),
+                        virtual_desktop: true,
+                        note: format!(
+                            "Launched {} on isolated Windows desktop {desktop_name} ({}).",
+                            req.app, win.id
+                        ),
+                    });
+                }
+            }
+            if let Some(win) =
+                crate::select_launched_window(&before, &after, Some(launched_pid), &req.app, true)
+            {
+                return Ok(LaunchResult {
+                    pid: Some(win.pid),
+                    window_id: Some(win.id.clone()),
+                    virtual_desktop: true,
+                    note: format!("Matched existing {} window ({}).", req.app, win.id),
+                });
+            }
             return Ok(LaunchResult {
-                pid: Some(pi.dwProcessId),
+                pid: Some(launched_pid),
                 window_id: None,
                 virtual_desktop: true,
                 note: format!("Launched on isolated Windows desktop {desktop_name}."),
@@ -1392,9 +1564,50 @@ impl Driver for WindowsDriver {
         if let Some(cwd) = &req.cwd {
             cmd.current_dir(cwd);
         }
-        let child = cmd.spawn().with_context(|| format!("launch {}", req.app))?;
+        let mut child = cmd.spawn().with_context(|| format!("launch {}", req.app))?;
+        let launched_pid = child.id();
+
+        let mut after = Vec::new();
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            after = self.list_windows(false).unwrap_or_default();
+            if let Some(win) =
+                crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+            {
+                return Ok(LaunchResult {
+                    pid: Some(win.pid),
+                    window_id: Some(win.id.clone()),
+                    virtual_desktop: false,
+                    note: format!("Launched {} on the active desktop ({}).", req.app, win.id),
+                });
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                thread::sleep(Duration::from_millis(150));
+                after = self.list_windows(false).unwrap_or_default();
+                if let Some(win) =
+                    crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+                {
+                    return Ok(LaunchResult {
+                        pid: Some(win.pid),
+                        window_id: Some(win.id.clone()),
+                        virtual_desktop: false,
+                        note: format!("Launched {} on the active desktop ({}).", req.app, win.id),
+                    });
+                }
+                break;
+            }
+        }
+        if let Some(win) = crate::select_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+        {
+            return Ok(LaunchResult {
+                pid: Some(win.pid),
+                window_id: Some(win.id.clone()),
+                virtual_desktop: false,
+                note: format!("Matched existing {} window ({}).", req.app, win.id),
+            });
+        }
         Ok(LaunchResult {
-            pid: Some(child.id()),
+            pid: Some(launched_pid),
             window_id: None,
             virtual_desktop: false,
             note: format!("Launched {} on the active desktop.", req.app),
@@ -1556,5 +1769,30 @@ mod tests {
         assert_eq!(parse_virtual_key("a").unwrap(), VIRTUAL_KEY(b'A' as u16));
         assert_eq!(parse_virtual_key("7").unwrap(), VIRTUAL_KEY(b'7' as u16));
         assert!(parse_virtual_key("unknown_key_xyz").is_err());
+    }
+
+    #[test]
+    fn filters_click_through_and_non_activatable_overlay_styles() {
+        assert!(!is_overlay_ex_style(0));
+        assert!(!is_overlay_ex_style(WS_EX_APPWINDOW.0));
+
+        assert!(is_overlay_ex_style(WS_EX_TRANSPARENT.0));
+        assert!(is_overlay_ex_style(WS_EX_TRANSPARENT.0 | WS_EX_APPWINDOW.0));
+
+        assert!(is_overlay_ex_style(WS_EX_TOOLWINDOW.0));
+        assert!(!is_overlay_ex_style(WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0));
+
+        assert!(is_overlay_ex_style(WS_EX_NOACTIVATE.0));
+        assert!(!is_overlay_ex_style(WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0));
+    }
+
+    #[test]
+    fn sanitizes_minimized_sentinel_bounds_only_when_minimized() {
+        let sentinel = Rect { x: -32000, y: -32000, width: 160, height: 28 };
+        assert_eq!(sanitize_minimized_bounds(true, sentinel), Rect::default());
+        assert_eq!(sanitize_minimized_bounds(false, sentinel), sentinel);
+
+        let left_monitor = Rect { x: -1920, y: 0, width: 1280, height: 720 };
+        assert_eq!(sanitize_minimized_bounds(true, left_monitor), left_monitor);
     }
 }
