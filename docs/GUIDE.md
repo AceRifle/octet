@@ -442,16 +442,20 @@ that program are working. `octet account list` ends with the same versions
 programs* in *Settings → General* (`octet settings provider-updates off`)
 stops the looking, the buttons and the notice.
 
-**Another computer's programs** (new in 1.5.0). *Settings → Connect →
-Computers* shows, under each computer that has 1.5.0, the version of its
-Claude Code and Codex, and *Update to ‹version›* when a newer one is out
-there and that computer's switch is on. The question is the same, naming
-the computer ("Update Claude Code on Server?"), the update runs on that
-computer, and its output comes to the same kind of panel under the
-program. This needs a device that may do everything, on a computer set to
-`everything`; a device that may only look sees neither the versions nor
-the button. The notice in the corner is still only for the computer the
-app runs on.
+**Another computer's programs** (new in 1.5.0; fleet view in 1.9.3).
+*Settings → Updates* has an *AI programs* section that lists Claude Code
+and Codex across this computer and your joined Connect computers in one
+place, with *Check all* and *Update all (N)* buttons (each still asks once
+with the vendor's exact command and skips computers whose threads are
+working). *Settings → Connect → Computers* also shows, under each computer
+that has 1.5.0, the version of its Claude Code and Codex, and *Update to
+‹version›* when a newer one is out there and that computer's switch is on.
+The question is the same, naming the computer ("Update Claude Code on
+Server?"), the update runs on that computer, and its output comes to the
+same kind of panel under the program. This needs a device that may do
+everything, on a computer set to `everything`; a device that may only look
+sees neither the versions nor the buttons. The notice in the corner is
+still only for the computer the app runs on.
 
 Antigravity and the five untried programs show no version: Octet does
 not start them only to ask, and knows no documented command that updates
@@ -1092,11 +1096,16 @@ when the repository has a remote and the branch is not the main one
 (`main`, `master`, or what the remote calls its default), and never for a
 thread without a project. It looks again every 5 minutes while the window
 can be seen, when you open the thread, and at once after Octet's own
-*Push* or *Pull request*. A look that cannot tell (no network, GitHub
-answering an error) keeps what was known. Without `gh`, or with `gh`
-signed out, nothing is shown, Octet's engine writes one line in its log
-saying so, and `gh` is not asked again for 15 minutes. Nothing about a
-pull request is written to disk; the terminal screen does not show it.
+*Push* or *Pull request*. Pull request details are cached briefly in memory
+(30 seconds, cleared after *Push*, *Pull request*, or *Re-run*), GitHub API
+fetches use conditional `ETag` (`If-None-Match`) requests so unchanged PRs
+do not count against your quota, and if GitHub reports a rate limit Octet
+backs off automatically (5 to 15 minutes) instead of retrying. A look that
+cannot tell (no network, GitHub answering an error) keeps what was known.
+Without `gh`, or with `gh` signed out, nothing is shown, Octet's engine
+writes one line in its log saying so, and `gh` is not asked again for 15
+minutes. Nothing about a pull request is written to disk; the terminal
+screen does not show it.
 
 ### Names and suggestions written by a small model
 
@@ -1293,6 +1302,12 @@ Also in Settings → Voice:
   that take such words (and to OpenAI and Grok), and whatever wrote the
   text, these words are afterwards spelled the way you wrote them
   (`octet` becomes `Octet`).
+- **Clean up grammar and spelling** (*Settings → Voice*, off by default,
+  synced across Connect): after dictation finishes, asks a fast small model
+  on one of your accounts to tidy punctuation, capitalization, and
+  technical spelling (falling back to the raw words if it takes over 10
+  seconds or adds extra text). When text is tidied, a *Use raw words* link
+  appears in the message box so you can revert it in one click.
 - **Microphone**: which one to use.
 - **Try it**: shows what Octet heard without putting it into any message.
   With a cloud service chosen, the recording goes to that service like any
@@ -1457,7 +1472,10 @@ What has and has not been tried is under
   the project: `/remember we use pnpm, not npm`, `/memory` to see it. It is
   the file `.octet/memory.md` in the project.
 - **Free up memory** (`/compact`): in a very long conversation the AI
-  starts afresh and is told the recent part of it. On an API-key account
+  starts afresh and is told the recent part of it. While compaction is
+  running, both the app (in the thread, sidebar, and *Details* card) and
+  the terminal screen show a live *Compacting…* status just like a running
+  turn. On an API-key account
   Octet also does this by itself, by summarising the older part, when the
   conversation nearly fills the model's memory; you can also set an
   auto-compact fullness threshold per subscription program in Settings so
@@ -1777,21 +1795,47 @@ always up. An `octet run` that ends in a wait says so and exits with code 3
 The AI can hand a job to a sub-agent, on any provider: when a separate
 session would do part of the work better (a focused search or review, or
 work that suits another model or one of the agents), and whenever you ask
-for it — in your message ("have the code-reviewer check this on codex") or
-in instructions you wrote. Small tasks it does itself. Octet comes with six:
-`explorer`, `planner`, `code-reviewer`, `security-reviewer` (these four
-only read), `debugger` and `test-writer`. `/agents` lists them; `/agents
-model code-reviewer gemini flash` chooses the model one runs on. You can
-also define *Model router tiers* (`tier/<name>`) so an agent or task
-routes to a named tier of models instead of one fixed model. Your own
+for it — in your message ("have the code-reviewer check this on codex", or
+by describing the agent in plain words like "use website reviewer to
+review") or in instructions you wrote. Small tasks it does itself. Octet
+comes with six: `explorer`, `planner`, `code-reviewer`, `security-reviewer`
+(these four only read), `debugger` and `test-writer`. `/agents` lists them;
+`/agents model code-reviewer gemini flash` chooses the model one runs on.
+You can also define *Model router tiers* (`tier/<name>`) so an agent or
+task routes to a named tier of models instead of one fixed model. Your own
 agents are markdown files in `.octet/agents` or `.claude/agents`; in the
 app, *Settings → Agents* changes, removes and adds them, Octet's own
-included ([above](#-commands-skills-working-rules-memory)). A sub-agent
-shows up in the thread list under the thread that started it, and works
-where that thread works. If a helper never starts or stays silent for 10
-minutes, the parent thread is told once, and a silent turn can be
-force-stopped. `/settings sub-agents off` removes the ability
-altogether. (Before 1.4.0 the AI started one only when asked.)
+included ([above](#-commands-skills-working-rules-memory)).
+
+- **Smart agent matching & `paths:` file triggers:** An agent file may list
+  `paths:` (or `files:` / `globs:`) patterns in its front matter so Octet
+  highlights which agents match the files currently changed in the
+  repository (`[matches changed files]`) and shows those rules read-only in
+  *Settings → Agents* while preserving them on save. When delegating by
+  name or description, Octet matches exact names first and otherwise scores
+  candidates across names, descriptions, and paths (refusing ambiguous ties
+  rather than guessing).
+- **Live progress, Helpers pane, and sidebar rollup:** A sub-agent shows up
+  in the thread list under the thread that started it, and its parent
+  thread shows when helpers (local or remote) are working or waiting for
+  your approval even while collapsed. Any thread with helpers also gets a
+  **Helpers** overview pane showing every helper's live status, latest
+  activity, branch, and quick jump links. Agents can send non-blocking
+  progress updates via `notify_user` without stopping their turn, and
+  messages sent from one thread to another wait politely in the queue
+  whenever you have an active turn or approval open (leaving your typed
+  draft untouched) and show a clickable *From thread · ‹title›* card.
+- **Cross-machine delegation:** When Octet Connect is active, an AI can
+  delegate helper work to another joined computer (`machine` and
+  `project_dir` on `delegate`). Each `(thread, machine)` pair asks for your
+  approval the first time (unless the thread is in Full auto), resolves
+  models and accounts strictly on that remote computer (no logins or tokens
+  ever cross machines), and tracks the remote helper in both the sidebar
+  and the **Helpers** pane.
+- **Watchdog and switching off:** If a helper never starts or stays silent
+  for 10 minutes, the parent thread is told once, and a silent turn can be
+  force-stopped. `/settings sub-agents off` removes the ability altogether.
+  (Before 1.4.0 the AI started one only when asked.)
 
 ## Tool servers (MCP)
 
@@ -2056,14 +2100,17 @@ never sees the key or its passphrase.
   and unlocked at the computer itself; on another device the section
   shows the command to type there.
 - **What the AI can do:** run a command on one of the project's servers,
-  send a file there, fetch a file from it, and list the project's
-  servers. Each use is asked first, every time or once per thread as you
-  chose, also in Full auto: the question shows *Run on staging*, the
-  server's `user@host` and the command exactly as the AI wrote it, whole.
-  The first time a server is reached it also shows the server's
-  fingerprint. *Deny* tells the AI no. In the thread a use shows as *Ran
-  on staging* with the command; unfolded, how it ended and what it
-  printed.
+  send a file there, fetch a file from it, sync the project workspace to a
+  remote directory to offload heavy builds or tests (`server_sync`, which
+  packs files safely while skipping `.git`, `.env*`, symlinks, and build
+  directories, enforces size and file limits, and keeps your AI login
+  strictly on your own computer), and list the project's servers. Each use
+  is asked first, every time or once per thread as you chose, also in Full
+  auto: the question shows *Run on staging*, the server's `user@host` and
+  the command exactly as the AI wrote it, whole. The first time a server is
+  reached it also shows the server's fingerprint. *Deny* tells the AI no.
+  In the thread a use shows as *Ran on staging* with the command; unfolded,
+  how it ended and what it printed.
 - **What the AI cannot do:** see or copy the key or the passphrase, add,
   change or unlock a server, use another project's servers, or reach a
   server whose identity changed until you forget the old one.
@@ -2773,7 +2820,10 @@ A switch counts as a choice of yours only once it differs from how Octet
 comes: a freshly installed computer does not push its built-in values onto
 the others. For any shared setting you want to differ on one machine,
 *Keep different on this computer* lets that machine override the shared
-value locally without changing your other computers.
+value locally without changing your other computers. Whenever this computer
+has local overrides, *Settings → Connect* displays a drift banner listing
+them with one-click *Reset all to shared* and per-setting *Push to all
+computers* actions.
 
 **How a change travels.** The link on each computer looks every few
 seconds at what this computer has. A change goes to Connect, which tells
@@ -5319,6 +5369,14 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **PR failing check logs, worktree promotion, expanded imports, and GitHub owner rules:** on a real GitHub PR with a failing Actions check, test *View log* and *Send log to chat*; promote a folder-mode thread with *Move to its own copy*; import a chat from Cursor/OpenCode/Antigravity/Pi/T3 Code; and verify automatic GitHub account selection by repo owner.
 - **Opt-in 24-hour-soak AI CLI auto-updates, AC-only keep-awake, and Linux terminal `BROWSER`:** verify battery-vs-AC keep-awake on a laptop, `BROWSER` URL opening inside a Linux thread terminal, and automatic CLI updates after 24 hours when enabled.
 
+**New in 1.9.3** (tried in automated unit, integration, and desktop flow tests against stand-ins; live multi-PC Connect delegation, live SSH server workspace sync, live dictation cleanup, and live GitHub API rate-limit responses below have not been tried for real yet)
+
+- **Live `/compact` progress & Helpers overview:** run `/compact` on a long thread to confirm the live *Compacting…* indicator appears in the thread, sidebar, *Details* card, and terminal screen; run `/swarm` or sub-agents to inspect the sidebar rollup and **Helpers** overview pane.
+- **Cross-machine delegation & fleet AI program updates:** on two joined Connect computers, ask a thread to delegate a helper task to the other computer (confirming first-time approval and remote helper status) and test *Settings → Updates → AI programs* (*Check all* / *Update all*).
+- **Remote compute offloading (`server_sync`):** on a project with a real SSH Project Server configured, ask the AI to sync the workspace and run tests remotely, verifying `.git` and `.env*` stay excluded and approval prompts appear.
+- **Agent `paths:` triggers & smart search:** add a `paths:` pattern to an agent in `.octet/agents` and ask in plain words (for example *"use website reviewer to review"*) to verify matching and `[matches changed files]` hints.
+- **Dictation grammar & spelling cleanup, Connect drift banner, and GitHub PR caching:** enable *Clean up grammar and spelling* in *Settings → Voice* and verify *Use raw words* undo; keep a shared setting local on one computer and test *Reset all to shared* / *Push to all computers* in *Settings → Connect*; open a GitHub PR repeatedly to confirm smooth caching.
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5326,7 +5384,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.9.2.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.9.3.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
