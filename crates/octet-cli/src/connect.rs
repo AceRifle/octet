@@ -244,6 +244,10 @@ pub async fn run(paths: &Paths, action: ConnectAction) -> Result<()> {
 /// How often `octet __hub` checks whether a newer Octet binary was installed
 /// on disk so it can hand over cleanly to the new version.
 const HUB_UPDATE_POLL: Duration = Duration::from_secs(30);
+/// Grace window after detecting a newer binary on disk before stopping the
+/// hub, so any in-flight remote `OctetUpdate` reply from the local engine
+/// crosses the hub back to remote clients before connections close.
+const HUB_HANDOFF_DELAY: Duration = Duration::from_secs(1);
 
 fn hub_update_poll() -> Duration {
     #[cfg(debug_assertions)]
@@ -279,6 +283,7 @@ pub async fn hub(paths: &Paths) -> Result<()> {
                 continue;
             }
             eprintln!("[{}] Connect hub switching to Octet {installed}", chrono::Utc::now());
+            tokio::time::sleep(HUB_HANDOFF_DELAY).await;
             watch_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = admin::ask(&watch_paths, &Question::Stop).await;
             break;

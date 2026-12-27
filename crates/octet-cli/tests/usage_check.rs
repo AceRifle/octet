@@ -68,6 +68,23 @@ fn starts(h: &Harness, cue: &str) -> Vec<(Seen, bool)> {
         .collect()
 }
 
+/// Wait for background Claude Code model catalog discovery (started when the
+/// account is added) to finish before asserting exact `claude-initialize` counts.
+async fn wait_claude_catalog(h: &Harness) {
+    let deadline = Instant::now() + PATIENCE;
+    while !h
+        .client
+        .catalog(false)
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.provider == "claude" && c.models.iter().any(|m| m.id == "default"))
+    {
+        assert!(Instant::now() < deadline, "stand-in claude catalog never arrived");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// None of these stand-ins runs any more (it may take the system a moment).
 async fn none_left(seen: &[Seen]) {
     assert!(!seen.is_empty(), "nothing was asked");
@@ -442,6 +459,7 @@ async fn a_claude_code_whose_sign_in_ran_out_says_so_at_once() {
 async fn a_sign_in_the_service_refuses_is_told_at_the_first_check() {
     let h = Harness::start("uc-claude-revoked-erases").await;
     let account = h.account("claude", "main").await;
+    wait_claude_catalog(&h).await;
 
     usage_cue(&h, &account, "fake-claude-usage", "good");
     let good = find(&h.client.usage_check(Some(&account.id)).await.unwrap(), &account.id);
@@ -484,6 +502,7 @@ async fn a_sign_in_the_service_refuses_is_told_at_the_first_check() {
 async fn a_check_without_a_reading_is_marked_and_a_reading_clears_it() {
     let h = Harness::start("uc-claude-failed").await;
     let account = h.account("claude", "main").await;
+    wait_claude_catalog(&h).await;
 
     // Seed with a good reading so we can verify old windows are kept.
     usage_cue(&h, &account, "fake-claude-usage", "good");
