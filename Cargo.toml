@@ -7,7 +7,7 @@ members = ["crates/*", "tests/fake-agent", "apps/desktop/src-tauri", "apps/mobil
 default-members = ["crates/*", "tests/fake-agent"]
 
 [workspace.package]
-version = "1.9.3"
+version = "1.9.4"
 edition = "2021"
 publish = false
 

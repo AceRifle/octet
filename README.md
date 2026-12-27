@@ -20,7 +20,7 @@ Octet runs Claude, GPT, Gemini, and other coding AIs side by side from a single 
 - **Unlimited parallel threads** — Every active thread runs in its own background runner process, so closing the app, losing SSH, or updating Octet never stops running work.
 - **Git worktrees, diff review, and checkpoints** — Give a thread its own git worktree copy, review inline or side-by-side diffs with line comments, commit/merge/open PRs, and rewind both conversation and files to earlier checkpoints.
 - **Sub-agents, skills, MCP, and hooks** — Use built-in or custom agents, `/commands`, skills, working rules, project-scoped hooks, MCP tool servers, and named secrets that the AI can invoke without reading their values.
-- **Built-in browser, voice dictation, and safety guards** — Let threads inspect and test local web apps in a dedicated browser pane, dictate messages locally or via cloud speech APIs, and block catastrophic shell commands automatically.
+- **Built-in browser, Computer Use, voice dictation, and safety guards** — Let threads inspect and test local web apps in a dedicated browser pane, opt in per machine to watchable desktop [Computer Use](docs/GUIDE.md#computer-use-controlling-desktop-apps) (accessibility first, per-app approvals, permanent blocklists, live Take Over / Emergency Stop, virtual desktops & sandboxes), dictate messages locally or via cloud speech APIs, and block catastrophic shell commands automatically.
 - **Octet Connect** — Reach all your computers from Windows, macOS, Android, or iOS over Tailscale (`tailscale serve`) or a Cloudflare Tunnel (custom domain), with end-to-end encrypted messaging, synced settings, and an offline mirror of your threads.
 
 ---
@@ -93,7 +93,7 @@ All local data lives in `~/.octet`.
 
 | Guide | What's inside |
 |---|---|
-| **[Full Guide](docs/GUIDE.md)** | Complete manual: [Accounts](docs/GUIDE.md#accounts) · [Installing AI programs](docs/GUIDE.md#installing-the-ai-programs) · [The app](docs/GUIDE.md#the-app) · [Working with a thread](docs/GUIDE.md#working-with-a-thread) · [Failover & Model Profiles](docs/GUIDE.md#when-usage-runs-out-failover-and-model-profiles) · [Sub-agents](docs/GUIDE.md#sub-agents) · [MCP](docs/GUIDE.md#tool-servers-mcp) · [Projects & Git](docs/GUIDE.md#projects) · [Octet Connect](docs/GUIDE.md#octet-connect) · [Phone app](docs/GUIDE.md#the-phone-app-android) · [Browser](docs/GUIDE.md#a-browser-the-ai-can-use) · [Dictation](docs/GUIDE.md#dictation) · [CLI Commands](docs/GUIDE.md#commands) · [Known limitations](docs/GUIDE.md#known-limitations) |
+| **[Full Guide](docs/GUIDE.md)** | Complete manual: [Accounts](docs/GUIDE.md#accounts) · [Installing AI programs](docs/GUIDE.md#installing-the-ai-programs) · [The app](docs/GUIDE.md#the-app) · [Working with a thread](docs/GUIDE.md#working-with-a-thread) · [Failover & Model Profiles](docs/GUIDE.md#when-usage-runs-out-failover-and-model-profiles) · [Sub-agents](docs/GUIDE.md#sub-agents) · [MCP](docs/GUIDE.md#tool-servers-mcp) · [Projects & Git](docs/GUIDE.md#projects) · [Octet Connect](docs/GUIDE.md#octet-connect) · [Phone app](docs/GUIDE.md#the-phone-app-android) · [Browser](docs/GUIDE.md#a-browser-the-ai-can-use) · [Computer Use](docs/GUIDE.md#computer-use-controlling-desktop-apps) · [Dictation](docs/GUIDE.md#dictation) · [CLI Commands](docs/GUIDE.md#commands) · [Known limitations](docs/GUIDE.md#known-limitations) |
 
 ---
 
@@ -119,7 +119,7 @@ For local speech dictation (`--features speech`), Android APK builds/signing, re
 
 | Path | Description |
 |---|---|
-| `crates/` | Rust workspace (`octet-core`, `octet-backend`, `octet-runner`, `octet-engine`, `octet-accounts`, `octet-routing`, `octet-update`, `octet-workspace`, `octet-sandbox`, `octet-speech`, `octet-connect`, `octet-window`, `octet-browser`, `octet-cli`) |
+| `crates/` | Rust workspace (`octet-core`, `octet-backend`, `octet-runner`, `octet-engine`, `octet-accounts`, `octet-routing`, `octet-update`, `octet-workspace`, `octet-sandbox`, `octet-speech`, `octet-connect`, `octet-window`, `octet-browser`, `octet-computer`, `octet-cli`) |
 | `apps/desktop/` | Windows and macOS Tauri desktop shell (`src-tauri/`) and shared React/TypeScript UI (`src/`) |
 | `apps/mobile/` | Android and iOS Tauri shell (`src-tauri/`) reusing `apps/desktop/src`, plus build/sign/smoke scripts |
 | `builtin/` | Built-in sub-agents, skills, `/init`, and default working rules |

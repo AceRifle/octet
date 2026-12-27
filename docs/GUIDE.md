@@ -4853,6 +4853,98 @@ browser tools (Claude Code in its own plan mode, Codex asking about each
 call, the names the other programs give a call), a server in Docker or
 WSL, and a middle click in a tab of the browser that keeps sign-ins.
 
+## Computer Use (controlling desktop apps)
+
+Computer Use lets an AI thread inspect and control native desktop apps on
+a computer — off by default, strictly per-machine (never synced across
+Octet Connect), and built around explicit safety boundaries.
+
+### How it works (hybrid control)
+
+- **Accessibility tree first (`computer_inspect` / `computer_act`):**
+  Octet reads the app's native accessibility elements (UI Automation on
+  Windows, Accessibility API on macOS, AT-SPI on Linux) and clicks, types
+  or selects elements by ID without moving your mouse cursor whenever the
+  app exposes them.
+- **Window-scoped screenshots + bounds-checked fallback
+  (`computer_screenshot` / `computer_click` / `computer_type` /
+  `computer_key` / `computer_scroll`):** when an app does not expose an
+  element in its accessibility tree, Octet captures only the approved
+  window (never the full desktop) and validates every click coordinate
+  against that window's live bounds before dispatching input.
+- **Wait helper (`computer_wait`):** polls a window's accessibility tree
+  for a label or text to appear without taking unnecessary screenshots.
+
+### Safety boundaries and kill switches
+
+- **Off by default, per-machine only:** turning Computer Use on
+  (*Settings → Computer Use* or `octet computer on`) applies only to that
+  computer and requires sitting at it (`octet --on <machine> computer on`
+  is refused). Remote control over Octet Connect (`computer_use_remote`)
+  is a separate per-machine opt-in that is also off by default.
+- **Permanent exclusion blocklist:** Octet itself, password managers
+  (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Keychain Access,
+  and others), and OS security / UAC / authentication prompts are
+  permanently excluded from window listing, screenshots, accessibility
+  trees, and input — even in *Full auto* mode. You can add extra excluded
+  apps per computer in *Settings → Computer Use*.
+- **Per-app approvals & Sentinel warnings:** before reading or acting on
+  a desktop app, the thread asks for your permission for that app.
+  High-privilege apps (terminals, shells, file managers, registry/admin
+  tools, system settings) carry a Sentinel warning and **always** ask for
+  approval, even in *Full auto* or after approving other apps. In
+  *Plan first* / read-only mode, desktop actions and launches are refused.
+- **Prompt-injection wrapping & single-session lock:** all text read from
+  desktop accessibility trees is wrapped inside unique-nonce untrusted
+  content tags so screen text cannot spoof instructions, and only one
+  thread may hold desktop control on a computer at a time.
+- **Instant stop:** pressing **Escape** (or **Ctrl+Alt+Escape** from
+  anywhere in Octet), moving your physical mouse while the AI is in
+  control, or clicking **Emergency stop** immediately halts desktop
+  control and releases the lock. Typed characters are never written to
+  Octet's database or logs.
+- **Stay awake:** when *Keep the computer awake* is on (*Settings →
+  General*, on by default), active Computer Use or a running sandbox
+  keeps both the computer and the **display** awake (respecting *Only
+  while plugged into power*) so screen sleep or lock screens do not blank
+  screenshots mid-task.
+
+### Live Computer side pane, banner, and isolation modes
+
+- **Watch and take over:** click the monitor icon in a thread's header to
+  open the **Computer** side pane. Watch live window frames, switch the
+  target window, click **Take over** to send your own clicks, scroll, and
+  keystrokes directly into the window, click **Hand back** when ready, or
+  revoke individual approved apps at any time. Look-only Connect devices
+  can watch without being offered control actions.
+- **Active Control Banner:** while any AI thread is controlling a desktop
+  app, a high-visibility banner stays pinned at the top of Octet (on
+  desktop and phone) with **Open**, **Pause**, and **Emergency stop**.
+- **Three isolation modes (*Settings → Computer Use*):**
+  1. *Approved apps on this desktop* (`scoped`, default) — acts only on
+     apps you approve for that thread.
+  2. *Isolated virtual desktop* (`virtual_desktop`) — runs approved apps
+     on a separate desktop (`CreateDesktopW` on Windows, headless `Xvfb`
+     on Linux, per-window background capture on macOS).
+  3. *Sandboxed desktop* (`sandbox`) — launches an optional disposable
+     Windows Sandbox (`.wsb`, network off by default) or loopback-only
+     Docker Desktop container with optional read-only project mounting.
+- **Terminal & TUI:** use `octet computer status|on|off|windows|mode|remote|sandbox|stop`
+  from a shell, or `/computer` inside the terminal screen (`octet`).
+
+**Tried:** all platform driver policies, permanent/Sentinel exclusions,
+Windows DLL allowlist checks, engine safety rules, single-session lock,
+live frame streaming with backpressure acks, display-awake transitions,
+MCP tool wiring, CLI/TUI commands, zero-leak disk audits, and desktop /
+mobile UI state and rendering tests — all verified by automated tests
+against the built-in fake driver and mock engine.
+
+**Not yet tried for real:** live Windows UI Automation / Win32 input /
+`CreateDesktopW` / Windows Sandbox `.wsb`, live macOS Accessibility /
+Screen Recording permissions, live Linux `Xvfb` / `wmctrl` / `xdotool` /
+`pyatspi` / Docker Desktop containers, and real vendor AI threads
+driving live desktop apps (see [What only you can try](#what-only-you-can-try)).
+
 ## A guard against catastrophic commands
 
 Before a command the AI wants to run is run, Octet checks it against a
@@ -5167,6 +5259,14 @@ octet settings auto-update off  turn automatic Octet updates off (or on) on this
 octet install --add-to-path     set Octet up on this computer (once, after downloading)
 octet uninstall                 remove Octet from this computer; chats, accounts and settings are kept
 octet uninstall --everything    remove those too (--yes skips the question)
+octet browser status            whether the threads' browser is ready; `setup` downloads Chrome for Testing if none is found
+octet computer status           whether Computer Use is on, OS readiness, active control, and sandbox status (`--json`)
+octet computer on / off         turn Computer Use on or off on this computer (turning on is local-only)
+octet computer windows          list visible non-excluded desktop windows (`--virtual-desktop`, `--json`)
+octet computer mode <mode>      choose default isolation mode: `scoped`, `virtual-desktop`, or `sandbox`
+octet computer remote on / off  allow or disallow remote control through Connect (enabling is local-only)
+octet computer sandbox          start, stop, or inspect a virtual desktop / Windows Sandbox / Docker Desktop sandbox
+octet computer stop             emergency stop: immediately halt active AI desktop control and stop any active sandbox
 octet engine status             the background engine (also: start, stop)
 octet version
 ```
@@ -5212,8 +5312,8 @@ after Ctrl+C) and `"exit"`. `--attach <file>` sends a file along, and
 
 A thread is named by its id (as `octet threads` shows it) or its title.
 Bare command groups (`octet account`, `octet mcp`, `octet secret`,
-`octet connect`, `octet browser`, `octet engine`, `octet github`,
-`octet server`) default to `list` or `status`.
+`octet connect`, `octet browser`, `octet computer`, `octet engine`,
+`octet github`, `octet server`) default to `list` or `status`.
 `octet <command> --help` explains each one. `--cwd <folder>` makes any
 command act on another project folder than the current one, and
 `--on <machine>` makes it work with another of your computers
@@ -5377,6 +5477,14 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 - **Agent `paths:` triggers & smart search:** add a `paths:` pattern to an agent in `.octet/agents` and ask in plain words (for example *"use website reviewer to review"*) to verify matching and `[matches changed files]` hints.
 - **Dictation grammar & spelling cleanup, Connect drift banner, and GitHub PR caching:** enable *Clean up grammar and spelling* in *Settings → Voice* and verify *Use raw words* undo; keep a shared setting local on one computer and test *Reset all to shared* / *Push to all computers* in *Settings → Connect*; open a GitHub PR repeatedly to confirm smooth caching.
 
+**New in 1.9.4 — Computer Use (opt-in desktop control)** (tried in automated unit, engine, CLI/E2E, and desktop/mobile UI tests against the fake driver and mock engine; live OS accessibility/input/capture APIs and real sandboxes below have not been tried for real yet)
+
+- **Windows live Computer Use:** turn on *Settings → Computer Use* (or `octet computer on`), open a simple app such as Notepad, and ask a thread to inspect and type into it. Confirm the per-app approval card appears first, Octet itself and password managers never appear in `octet computer windows`, the live **Computer** pane streams frames and supports **Take over** / **Hand back** / **Pause** / **Emergency stop**, moving the mouse or pressing Escape pauses/stops AI control, and the display stays awake while active.
+- **Sentinel high-privilege warnings:** ask a thread to interact with a terminal or File Explorer (even in *Full auto*) and confirm Octet always prompts with the Sentinel warning.
+- **Virtual desktop & sandbox modes:** test *Isolated virtual desktop* (`CreateDesktopW` on Windows, `Xvfb` on Linux) and *Sandboxed desktop* (Windows Sandbox `.wsb` or Docker Desktop with network off by default) from *Settings → Computer Use* or `octet computer sandbox start`.
+- **macOS & Linux live readiness:** verify *Settings → Computer Use* readiness diagnostics and permissions hints on a physical Mac (Accessibility & Screen Recording prompts) and on Linux (`Xvfb`, `wmctrl`, `xdotool`, `scrot`/`import`/`grim`, `pyatspi`).
+- **Remote watching & opt-in remote control over Connect:** from a phone or second computer, verify a look-only device can watch the live **Computer** pane without control buttons, a full-rights device sees the top Active Control Banner with **Pause** / **Emergency stop**, and remote takeover works only after enabling *Allow remote control through Octet Connect* locally on the host computer.
+
 **With your own domain**
 
 - **The Cloudflare sign-in:** on the server, `octet connect publish <your name>`, open the address it prints and choose your domain: it should end with "Connect is published: your devices reach it at wss://<your name>."
@@ -5384,7 +5492,7 @@ Try it where `agy` is not installed yet. If it is, Google's script changes nothi
 
 **On the real server (Ubuntu)**
 
-- **Installing:** `install.sh`, then `octet version`: it should print 1.9.3.
+- **Installing:** `install.sh`, then `octet version`: it should print 1.9.4.
 - **Set up from `sudo -iu octet`, new in 1.4.1:** with the user and lingering as in [Getting started in a terminal](#getting-started-in-a-terminal-linux-or-windows-without-the-app), `octet connect setup` in that shell should no longer say "Failed to connect to bus". After a restart of the server, `octet connect status` and `octet engine status` should both say they run. If it still cannot, it should name `sudo loginctl enable-linger octet` and what to type afterwards.
 - **Connect through Tailscale:** `octet connect setup`: it should print a `wss://….ts.net` address and a pairing link, and Connect should be running again after a restart of the server (`octet connect status`).
 - **`stay-on`:** `octet settings stay-on on`, restart the server: `octet engine status` should say the engine runs.
@@ -6178,7 +6286,9 @@ trials:
 The stand-in AI (`tests/fake-agent`) uses the browser tools when a message
 holds `[browser:<tool> <json>]`, such as `[browser:open {"port": 3777}]`
 (the tool with or without `browser_`, the input may be left out), several
-in one message if need be.
+in one message if need be. Likewise, `[computer:<tool> <json>]` exercises
+the Computer Use tools against the built-in fake driver (enabled in tests
+via `OCTET_COMPUTER_DRIVER=fake` in `.cargo/config.toml`).
 
 ## Repository layout
 
@@ -6199,6 +6309,7 @@ crates/octet-speech    dictation: the list of speech models, fetching them, the 
 crates/octet-connect   Octet Connect: the meeting point, the link on each machine, pairing and its QR code, the way to reach another machine, the copy of conversations, the shared settings, the key for sharing secrets, and the phone app Connect keeps
 crates/octet-window    a window's side of Octet Connect, shared by the Windows app and the phone app: its connection, each other machine, files and pictures of a thread elsewhere, pairing, fetching the phone app (built for Android too, so it knows no engine, accounts or key store)
 crates/octet-browser   the threads' browser: finding or downloading it, starting it on a private connection, its tabs, pictures and pages as text
+crates/octet-computer  opt-in desktop Computer Use: hybrid accessibility + window-scoped screenshots, permanent/Sentinel blocklists, hardware kill switch, virtual desktops, and Windows Sandbox / Docker Desktop backends
 crates/octet-cli       the `octet` command and the terminal screen
 apps/desktop           the Windows app: src-tauri (the program) and src (its screens, which the phone app uses too)
 apps/mobile            the Android app: src-tauri (the phone's program; gen/android is the Android project, with the small Kotlin part for the key store, installing updates and leaving the app) and scripts (build, sign, smoke test)
