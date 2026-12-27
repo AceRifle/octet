@@ -128,6 +128,10 @@ pub(crate) struct PageState {
     /// Pictures being taken now, and when the last one ended.
     capturing: u32,
     captured: Option<Instant>,
+    /// The first screencast frame after a picture ended may still be that
+    /// picture's compositor echo even past [`crate::stream::ECHO`] on a busy
+    /// CPU (up to [`crate::stream::PICTURE_ECHO_MOST`]); cleared once seen.
+    capture_echo_pending: Option<Instant>,
     /// When a whole-page picture last gave the page its own size back (see
     /// [`crate::stream::PICTURE_ECHO_MOST`]).
     relaid: Option<Instant>,
@@ -185,6 +189,7 @@ impl PageState {
             stopped: HashSet::new(),
             capturing: 0,
             captured: None,
+            capture_echo_pending: None,
             relaid: None,
             frames: VecDeque::new(),
             console_rate: console::Rate::default(),
@@ -272,8 +277,20 @@ impl PageState {
     }
 
     pub(crate) fn capture_ended(&mut self) {
+        let now = Instant::now();
         self.capturing = self.capturing.saturating_sub(1);
-        self.captured = Some(Instant::now());
+        self.captured = Some(now);
+        self.capture_echo_pending = Some(now);
+    }
+
+    /// Whether this is the first screencast frame after a picture ended,
+    /// arriving within [`crate::stream::PICTURE_ECHO_MOST`]. On a busy CPU,
+    /// even a viewport screenshot's compositor echo can arrive past
+    /// [`crate::stream::ECHO`]; consuming it on the first post-capture frame
+    /// lets normal streaming resume immediately afterwards.
+    fn consume_capture_echo(&mut self) -> bool {
+        let Some(ended) = self.capture_echo_pending.take() else { return false };
+        ended.elapsed() < crate::stream::PICTURE_ECHO_MOST
     }
 
     /// A whole-page picture gave the page its own size back: for
@@ -368,10 +385,11 @@ impl PageState {
                     self.frames.pop_front();
                 }
                 let late_echo = self.relaid_echo();
+                let late_capture_echo = self.consume_capture_echo();
                 self.frames.push_back(Arrival {
                     number: params["sessionId"].as_i64().unwrap_or_default(),
                     at: Instant::now(),
-                    pictured: self.captured_within(crate::stream::ECHO) || late_echo,
+                    pictured: self.captured_within(crate::stream::ECHO) || late_echo || late_capture_echo,
                 });
             }
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded"
@@ -821,5 +839,28 @@ mod tests {
         }
         assert_eq!(page.arrival(10), None);
         assert!(page.arrival(10 + FRAMES_KEPT as i64 + 4).is_some());
+    }
+
+    #[test]
+    fn a_viewport_pictures_late_first_echo_counts_even_past_echo_then_clears() {
+        let mut page = PageState::new("T");
+        let frame = |number: i64| json!({ "sessionId": number, "data": "" });
+        page.capture_began();
+        page.capture_ended();
+        // Past `ECHO` (250 ms), within `PICTURE_ECHO_MOST` (5 s): the first
+        // post-capture frame still counts as the viewport picture's echo.
+        std::thread::sleep(crate::stream::ECHO + Duration::from_millis(50));
+        page.take("Page.screencastFrame", &frame(1));
+        page.take("Page.screencastFrame", &frame(2));
+        assert!(page.arrival(1).unwrap().pictured);
+        assert!(!page.arrival(2).unwrap().pictured);
+
+        // Past `PICTURE_ECHO_MOST`, even the first frame is no longer an echo.
+        page.capture_began();
+        page.capture_ended();
+        page.captured = page.captured.map(|at| at - crate::stream::PICTURE_ECHO_MOST);
+        page.capture_echo_pending = page.capture_echo_pending.map(|at| at - crate::stream::PICTURE_ECHO_MOST);
+        page.take("Page.screencastFrame", &frame(3));
+        assert!(!page.arrival(3).unwrap().pictured);
     }
 }

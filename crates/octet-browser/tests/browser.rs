@@ -166,11 +166,16 @@ fn main() {
                 waiting_ends_when_it_should,
                 a_script_gives_back_its_value,
                 the_console_keeps_what_the_page_said,
+                downloads_are_listed_as_they_come_in,
+                a_phone_layout_honours_the_viewport_tag,
+            ],
+            // Screenshot + screencast echo tests in a smaller wave so a busy
+            // 17-tab wave on virtualised macOS CI runners does not starve
+            // Chrome's compositor while checking capture echoes.
+            tests![
                 a_picture_is_saved_where_it_is_asked,
                 a_picture_given_up_half_way_leaves_the_tab_as_it_was,
                 a_second_picture_is_refused_while_the_first_is_taken,
-                downloads_are_listed_as_they_come_in,
-                a_phone_layout_honours_the_viewport_tag,
             ],
             // What a person uses a tab with besides going somewhere.
             tests![
