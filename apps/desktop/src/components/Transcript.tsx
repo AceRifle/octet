@@ -9,7 +9,19 @@ import { toggleDictation } from "../lib/dictation";
 import { formatQuote, rangeTouchesThinking } from "../lib/quote";
 import { formatSideQuote } from "../lib/sidequestion";
 import { addToUnsent } from "../lib/unsent";
-import { duration, keepsItsPlace, opensByItself, stabilizeTimeline, timeline, workSteps, workSummary, type Entry } from "../lib/timeline";
+import {
+  duration,
+  keepsItsPlace,
+  opensByItself,
+  stabilizeTimeline,
+  summarizeBurst,
+  timeline,
+  workHeading,
+  workSteps,
+  workSummary,
+  type BurstIcon,
+  type Entry,
+} from "../lib/timeline";
 import { targetLabel } from "../lib/format";
 import { isNarrow } from "../lib/narrow";
 import { atTheComputer, dictationOffered } from "../lib/phone";
@@ -54,7 +66,7 @@ import type { Attachment, ThreadSnapshot } from "../lib/types";
 import { SentAttachments } from "./Attachments";
 import { Markdown, MarkdownLinkProvider, StreamingMarkdown } from "./Markdown";
 import { MarkedText } from "./SlashMark";
-import { Button, Icon, IconButton, Popover, Spinner } from "./ui";
+import { Button, Icon, IconButton, Popover, Spinner, type IconName } from "./ui";
 
 /** How many of the newest items are drawn until the user asks for more. */
 const PAGE = 150;
@@ -991,25 +1003,79 @@ function CopyAnswer({ text }: { text: string }) {
   );
 }
 
+type BurstItem = Extract<Item, { type: "tool" | "thinking" }>;
+
 type WorkSegment =
-  | { kind: "card"; items: Item[]; liveThinking: boolean }
+  | { kind: "burst"; key: string; items: BurstItem[]; liveThinking: boolean }
   | { kind: "other"; item: Item };
 
-/** A turn's work, folded under one quiet line ("Ran 2 commands, read a file · 2m 14s"); the lines that keep their place stay seen. */
+function iconForBurst(icon: BurstIcon): IconName | null {
+  return icon === "thinking" ? null : icon;
+}
+
+/** A turn's work, folded under one quiet line ("Worked for 2m 14s"); the lines that keep their place stay seen. */
 export function WorkGroup({
   entry,
   open,
   onToggle,
   draw,
   liveThinking = "",
+  revealKey = null,
+  defaultBurstsOpen,
 }: {
   entry: Extract<Entry, { kind: "work" }>;
   open: boolean;
   onToggle: () => void;
   draw: (item: Item) => ReactNode;
   liveThinking?: string;
+  /** Item key to reveal (e.g. search jump): expands any burst containing this key. */
+  revealKey?: number | null;
+  /** Optional default open state for bursts (used by tests); defaults to collapsed unless single-burst finished. */
+  defaultBurstsOpen?: boolean;
 }) {
+  const [openBursts, setOpenBursts] = useState<Readonly<Record<string, boolean>>>({});
   const showLiveThinking = entry.live && liveThinking !== "";
+
+  const segments = useMemo(() => {
+    const out: WorkSegment[] = [];
+    for (const inside of entry.items) {
+      if (inside.item.type === "tool" || inside.item.type === "thinking") {
+        const last = out[out.length - 1];
+        if (last?.kind === "burst") {
+          last.items.push(inside.item);
+        } else {
+          out.push({ kind: "burst", key: `burst-${inside.item.key}`, items: [inside.item], liveThinking: false });
+        }
+      } else {
+        out.push({ kind: "other", item: inside.item });
+      }
+    }
+    if (showLiveThinking) {
+      const last = out[out.length - 1];
+      if (last?.kind === "burst") {
+        last.liveThinking = true;
+      } else {
+        out.push({ kind: "burst", key: "burst-live", items: [], liveThinking: true });
+      }
+    }
+    return out;
+  }, [entry.items, showLiveThinking]);
+
+  // Persist a search-revealed burst open so it stays expanded after the highlight clears.
+  useEffect(() => {
+    if (revealKey === null) return;
+    const match = segments.find(
+      (segment) => segment.kind === "burst" && segment.items.some((item) => item.key === revealKey),
+    );
+    if (match?.kind === "burst") {
+      setOpenBursts((prev) => (prev[match.key] ? prev : { ...prev, [match.key]: true }));
+    }
+  }, [revealKey, segments]);
+
+  const toggleBurst = (key: string, current: boolean) => {
+    setOpenBursts((prev) => ({ ...prev, [key]: !current }));
+  };
+
   let body: ReactNode = null;
   if (!open) {
     const shown = entry.items.filter((inside) => keepsItsPlace(inside.item));
@@ -1022,70 +1088,96 @@ export function WorkGroup({
         </div>
       );
     }
-  } else {
-    const segments: WorkSegment[] = [];
-    for (const inside of entry.items) {
-      if (inside.item.type === "tool" || inside.item.type === "thinking") {
-        const last = segments[segments.length - 1];
-        if (last?.kind === "card") {
-          last.items.push(inside.item);
-        } else {
-          segments.push({ kind: "card", items: [inside.item], liveThinking: false });
-        }
-      } else {
-        segments.push({ kind: "other", item: inside.item });
-      }
-    }
-    if (showLiveThinking) {
-      const last = segments[segments.length - 1];
-      if (last?.kind === "card") {
-        last.liveThinking = true;
-      } else {
-        segments.push({ kind: "card", items: [], liveThinking: true });
-      }
-    }
-    if (segments.length > 0) {
-      body = (
-        <div className="work-body">
-          {segments.map((segment) => {
-            if (segment.kind === "other") {
-              return <Fragment key={segment.item.key}>{draw(segment.item)}</Fragment>;
-            }
-            const cardKey = segment.items[0] ? `card-${segment.items[0].key}` : "card-live";
+  } else if (segments.length > 0) {
+    const directSingleBurst = !entry.live && segments.length === 1 && segments[0]!.kind === "burst";
+    body = (
+      <div className="work-body">
+        {segments.map((segment) => {
+          if (segment.kind === "other") {
+            return <Fragment key={segment.item.key}>{draw(segment.item)}</Fragment>;
+          }
+          if (directSingleBurst) {
             return (
-              <div key={cardKey} className="work-card">
+              <div key={segment.key} className="work-card">
                 {segment.items.map((item) => (
                   <Fragment key={item.key}>{draw(item)}</Fragment>
                 ))}
-                {segment.liveThinking && (
-                  <div className="item item-detail item-live-thinking" data-thinking="true">
-                    <div className="detail-head detail-head-static">
-                      <span className="detail-main">
-                        <span className="detail-name live-shine">Thinking</span>
-                        <span className="detail-summary">{lastLine(liveThinking)}</span>
-                      </span>
-                    </div>
-                  </div>
-                )}
               </div>
             );
-          })}
-        </div>
-      );
-    }
+          }
+          if (segment.items.length === 0 && segment.liveThinking) {
+            return (
+              <div key={segment.key} className="work-burst">
+                <div className="work-burst-head work-burst-static" data-thinking="true">
+                  <span className={entry.asks ? "work-burst-label" : "work-burst-label live-shine"}>Thinking</span>
+                  <span className="detail-summary">{lastLine(liveThinking)}</span>
+                </div>
+              </div>
+            );
+          }
+          const hasSensitiveTool = segment.items.some(
+            (item) => item.type === "tool" && (item.server !== undefined || item.secret !== undefined),
+          );
+          const revealed = revealKey !== null && segment.items.some((item) => item.key === revealKey);
+          const burstOpen = revealed || (openBursts[segment.key] ?? defaultBurstsOpen ?? hasSensitiveTool);
+          const summary = summarizeBurst(segment.items, {
+            live: entry.live,
+            liveThinking: segment.liveThinking ? liveThinking : "",
+          });
+          const burstIcon = iconForBurst(summary.icon);
+          return (
+            <div key={segment.key} className="work-burst">
+              <button
+                type="button"
+                className="work-burst-head"
+                aria-expanded={burstOpen}
+                onClick={() => toggleBurst(segment.key, burstOpen)}
+              >
+                {burstIcon !== null && <Icon name={burstIcon} size={14} className="work-burst-icon" />}
+                <span className={summary.running && !entry.asks ? "work-burst-label live-shine" : "work-burst-label"}>
+                  {summary.label}
+                </span>
+                {summary.secondary !== null && <span className="detail-summary">{summary.secondary}</span>}
+                <Icon name={burstOpen ? "down" : "right"} size={12} className="work-burst-chevron" />
+              </button>
+              {burstOpen && (
+                <div className="work-card">
+                  {segment.items.map((item) => (
+                    <Fragment key={item.key}>{draw(item)}</Fragment>
+                  ))}
+                  {segment.liveThinking && (
+                    <div className="item item-detail item-live-thinking" data-thinking="true">
+                      <div className="detail-head detail-head-static">
+                        <span className="detail-main">
+                          <span className="detail-name live-shine">Thinking</span>
+                          <span className="detail-summary">{lastLine(liveThinking)}</span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
   }
   return (
     <div className={`work ${open ? "work-open" : ""}`}>
-      <button type="button" className="work-line" aria-expanded={open} title={workSteps(entry)} onClick={onToggle}>
+      <button
+        type="button"
+        className="work-line"
+        aria-expanded={open}
+        title={entry.live ? workSteps(entry) : workSummary(entry)}
+        onClick={onToggle}
+      >
         {entry.live ? (
-          <>
-            <span className={entry.asks ? "work-line-label" : "work-line-label live-shine"}>
-              <WorkingTimer startedAt={entry.startedAt} />
-            </span>
-            {entry.steps > 0 && <span className="work-line-meta">· {workSteps(entry)}</span>}
-          </>
+          <span className={entry.asks ? "work-line-label" : "work-line-label live-shine"}>
+            <WorkingTimer startedAt={entry.startedAt} />
+          </span>
         ) : (
-          <span className="work-line-label">{workSummary(entry)}</span>
+          <span className="work-line-label">{workHeading(entry)}</span>
         )}
         <Icon name={open ? "down" : "right"} size={13} className="work-chevron" />
       </button>
@@ -1115,6 +1207,7 @@ const MemoWorkEntry = memo(function MemoWorkEntry({
   here,
   change,
   liveThinking,
+  revealKey,
 }: {
   entry: Extract<Entry, { kind: "work" }>;
   open: boolean;
@@ -1127,6 +1220,7 @@ const MemoWorkEntry = memo(function MemoWorkEntry({
   here: boolean;
   change: boolean;
   liveThinking: string;
+  revealKey: number | null;
 }) {
   const onToggle = useCallback(() => onToggleByKey(entry.key, open), [onToggleByKey, entry.key, open]);
   const draw = useCallback(
@@ -1146,7 +1240,16 @@ const MemoWorkEntry = memo(function MemoWorkEntry({
     ),
     [asking, thread, live, topLevel, machine, here, change],
   );
-  return <WorkGroup entry={entry} open={open} onToggle={onToggle} draw={draw} liveThinking={liveThinking} />;
+  return (
+    <WorkGroup
+      entry={entry}
+      open={open}
+      onToggle={onToggle}
+      draw={draw}
+      liveThinking={liveThinking}
+      revealKey={revealKey}
+    />
+  );
 });
 
 export function Transcript({
@@ -1447,25 +1550,38 @@ export function Transcript({
       ? transcript.times[transcript.times.length - 1]!.started
       : null;
   const liveThinking = transcript.streaming === "" ? transcript.thinking : "";
-  /** One item as it is drawn; `outside`: not inside a turn's work (an answer there gets a copy button). */
-  const draw = (item: Item, outside: boolean) => (
-    <ItemView
-      key={item.key}
-      item={item}
-      answer={outside && item.type === "assistant"}
-      asking={item.type === "question" && transcript.asking.some((open) => open.id === item.id)}
-      thread={id}
-      live={busy}
-      topLevel={topLevel}
-      machine={machine}
-      here={here}
-      change={change}
-    />
-  );
+  let newestTurnStart = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const kind = items[i]!.type;
+    if (kind === "user" || kind === "rewound" || kind === "cleared" || kind === "compacted") {
+      newestTurnStart = i;
+      break;
+    }
+  }
+  /** One item as it is drawn; `outside`: not inside a turn's work (an answer there gets a copy button once finished). */
+  const draw = (item: Item, outside: boolean, index: number) => {
+    const inLiveTurn = busy && !compacting && index >= newestTurnStart;
+    return (
+      <ItemView
+        key={item.key}
+        item={item}
+        answer={outside && item.type === "assistant" && !inLiveTurn}
+        asking={item.type === "question" && transcript.asking.some((open) => open.id === item.id)}
+        thread={id}
+        live={busy}
+        topLevel={topLevel}
+        machine={machine}
+        here={here}
+        change={change}
+      />
+    );
+  };
   const drawEntry = (entry: Entry) => {
-    if (entry.kind === "item") return entry.index >= first ? draw(entry.item, true) : null;
+    if (entry.kind === "item") return entry.index >= first ? draw(entry.item, true, entry.index) : null;
     if (entry.items[entry.items.length - 1]!.index < first) return null;
     const open = folds[entry.key] ?? opensByItself(entry);
+    const entryRevealKey =
+      pointed !== null && entry.items.some((inside) => inside.item.key === pointed) ? pointed : null;
     return (
       <MemoWorkEntry
         key={`work-${entry.key}`}
@@ -1480,6 +1596,7 @@ export function Transcript({
         here={here}
         change={change}
         liveThinking={entry.live ? liveThinking : ""}
+        revealKey={entryRevealKey}
       />
     );
   };

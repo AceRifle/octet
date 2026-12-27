@@ -54,7 +54,7 @@ describe("WorkingTimer", () => {
 });
 
 describe("WorkGroup", () => {
-  it("renders action-oriented summary and groups contiguous tool/thought rows inside .work-card when open", () => {
+  it("renders Worked for … on a finished single-burst turn and opens .work-card directly in one click", () => {
     const items: Item[] = [
       { type: "thinking", key: 1, seq: 1, text: "Inspecting the workspace" },
       toolItem({ key: 2, name: "Bash", summary: "npm test", command: "npm test" }),
@@ -75,8 +75,10 @@ describe("WorkGroup", () => {
       }),
     );
 
-    expect(html).toContain('<span class="work-line-label">Ran 2 commands, read a file · 2m 14s</span>');
+    expect(html).toContain('<span class="work-line-label">Worked for 2m 14s</span>');
+    expect(html).toContain('title="Ran 2 commands, read a file · 2m 14s"');
     expect(html).not.toContain("spinner");
+    expect(html).not.toContain("work-burst-head");
     expect(html.match(/class="work-card"/g)).toHaveLength(1);
     expect(html).toContain('data-key="1"');
     expect(html).toContain('data-key="2"');
@@ -84,37 +86,54 @@ describe("WorkGroup", () => {
     expect(html).toContain('data-key="4"');
   });
 
-  it("places non-detail items outside .work-card when open and keeps keepsItsPlace items visible when closed without .work-card", () => {
+  it("folds opening/intermediate messages and bursts when closed (keeping errors visible), and shows collapsed burst rows when open until revealed", () => {
     const items: Item[] = [
-      toolItem({ key: 1, name: "Bash", summary: "ls", command: "ls" }),
-      { type: "error", key: 2, seq: 2, kind: "other", message: "Command timed out" },
-      { type: "assistant", key: 3, seq: 3, text: "Retrying with a smaller step." },
-      toolItem({ key: 4, name: "Read", summary: "README.md" }),
+      { type: "assistant", key: 1, seq: 1, text: "Let me check the files first." },
+      toolItem({ key: 2, name: "Bash", summary: "ls", command: "ls" }),
+      { type: "error", key: 3, seq: 3, kind: "other", message: "Command timed out" },
+      { type: "assistant", key: 4, seq: 4, text: "Retrying with a smaller step." },
+      toolItem({ key: 5, name: "Read", summary: "README.md" }),
     ];
     const entry = workFrom(items, [{ at: 0, started: "2026-01-01T00:00:00.000Z", ended: "2026-01-01T00:00:10.000Z" }]);
 
     const draw = (item: Item) =>
       createElement("div", { className: `drawn-${item.type}`, "data-key": item.key }, item.type);
 
-    const openHtml = renderToStaticMarkup(
-      createElement(WorkGroup, { entry, open: true, onToggle: () => {}, draw }),
-    );
-    expect(openHtml.match(/class="work-card"/g)).toHaveLength(2);
-    expect(openHtml).toContain(
-      '<div class="work-body"><div class="work-card"><div class="drawn-tool" data-key="1">tool</div></div><div class="drawn-error" data-key="2">error</div><div class="drawn-assistant" data-key="3">assistant</div><div class="work-card"><div class="drawn-tool" data-key="4">tool</div></div></div>',
-    );
-
     const closedHtml = renderToStaticMarkup(
       createElement(WorkGroup, { entry, open: false, onToggle: () => {}, draw }),
     );
+    expect(closedHtml).toContain('<span class="work-line-label">Worked for 10s</span>');
     expect(closedHtml).not.toContain("work-card");
-    expect(closedHtml).toContain('data-key="2"');
-    expect(closedHtml).not.toContain('data-key="3"');
+    expect(closedHtml).not.toContain("work-burst-head");
+    expect(closedHtml).toContain('data-key="3"');
     expect(closedHtml).not.toContain('data-key="1"');
+    expect(closedHtml).not.toContain('data-key="2"');
     expect(closedHtml).not.toContain('data-key="4"');
+    expect(closedHtml).not.toContain('data-key="5"');
+
+    const openHtml = renderToStaticMarkup(
+      createElement(WorkGroup, { entry, open: true, onToggle: () => {}, draw }),
+    );
+    expect(openHtml).toContain('data-key="1"');
+    expect(openHtml).toContain('data-key="3"');
+    expect(openHtml).toContain('data-key="4"');
+    expect(openHtml.match(/class="work-burst-head"/g)).toHaveLength(2);
+    expect(openHtml).toContain("Ran a command");
+    expect(openHtml).toContain("Read README.md");
+    expect(openHtml).not.toContain("work-card");
+    expect(openHtml).not.toContain('data-key="2"');
+    expect(openHtml).not.toContain('data-key="5"');
+
+    // revealKey expands only the matching burst's .work-card.
+    const revealedHtml = renderToStaticMarkup(
+      createElement(WorkGroup, { entry, open: true, onToggle: () => {}, draw, revealKey: 5 }),
+    );
+    expect(revealedHtml.match(/class="work-card"/g)).toHaveLength(1);
+    expect(revealedHtml).not.toContain('data-key="2"');
+    expect(revealedHtml).toContain('data-key="5"');
   });
 
-  it("renders live WorkGroup with Working for / Working… and .live-shine (no spinner) and puts liveThinking inside .work-card", () => {
+  it("renders live WorkGroup with Working for / Working… and collapsed .work-burst-head with live summary", () => {
     const items: Item[] = [
       toolItem({ key: 1, name: "Bash", summary: "npm test", command: "npm test", result: null }),
     ];
@@ -133,10 +152,24 @@ describe("WorkGroup", () => {
 
     expect(timedHtml).toContain('class="work-line-label live-shine">Working for ');
     expect(timedHtml).not.toContain("spinner");
-    expect(timedHtml.match(/class="work-card"/g)).toHaveLength(1);
-    expect(timedHtml).toContain("item-live-thinking");
-    expect(timedHtml).toContain('<span class="detail-name live-shine">Thinking</span>');
-    expect(timedHtml).toContain('<span class="detail-summary">Checking the failing assertion</span>');
+    expect(timedHtml).toContain('class="work-burst-head"');
+    expect(timedHtml).toContain('class="work-burst-label live-shine">Running a command</span>');
+    expect(timedHtml).not.toContain("work-card");
+
+    const expandedLiveHtml = renderToStaticMarkup(
+      createElement(WorkGroup, {
+        entry: timedEntry,
+        open: true,
+        onToggle: () => {},
+        liveThinking: "First thought\nChecking the failing assertion",
+        defaultBurstsOpen: true,
+        draw: (item) => (item.type === "tool" ? createElement(Tool, { item, live: true }) : null),
+      }),
+    );
+    expect(expandedLiveHtml.match(/class="work-card"/g)).toHaveLength(1);
+    expect(expandedLiveHtml).toContain("item-live-thinking");
+    expect(expandedLiveHtml).toContain('<span class="detail-name live-shine">Thinking</span>');
+    expect(expandedLiveHtml).toContain('<span class="detail-summary">Checking the failing assertion</span>');
 
     const untimedEntry: WorkEntry = { ...timedEntry, startedAt: null };
     const untimedHtml = renderToStaticMarkup(
@@ -151,7 +184,7 @@ describe("WorkGroup", () => {
     expect(untimedHtml).not.toContain("spinner");
   });
 
-  it("creates a trailing .work-card for liveThinking when the last item is not a card item", () => {
+  it("renders a quiet non-button static live row for trailing liveThinking when the last item is not a burst item", () => {
     const assistant: Item = { type: "assistant", key: 1, seq: 1, text: "Checking one more file." };
     const entry: WorkEntry = {
       kind: "work",
@@ -176,8 +209,9 @@ describe("WorkGroup", () => {
     );
 
     expect(html).toContain(
-      '<div class="work-body"><div class="drawn-assistant" data-key="1"></div><div class="work-card"><div class="item item-detail item-live-thinking" data-thinking="true">',
+      '<div class="work-body"><div class="drawn-assistant" data-key="1"></div><div class="work-burst"><div class="work-burst-head work-burst-static" data-thinking="true"><span class="work-burst-label live-shine">Thinking</span><span class="detail-summary">Planning the edit</span></div></div></div>',
     );
+    expect(html).not.toContain("<button type=\"button\" class=\"work-burst-head\"");
   });
 });
 

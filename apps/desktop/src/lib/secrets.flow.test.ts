@@ -957,8 +957,8 @@ describe("a use in the thread", () => {
       'curl -s -H "Authorization: Bearer $secret(api-token)" https://staging.example.com/api/health',
     );
     expect(uses[1]!.item.type === "tool" && uses[1]!.item.result?.output).toContain("[secret api-token]");
-    // (The finished turn folds its work under its action-oriented work summary, as every finished turn does.)
-    expect(text(await transcriptOf(store.getState().threads.t11!, null, store))).toContain("Ran a command, ran a tool The staging API answers");
+    // (The finished turn folds its work under its clean Worked heading, as every finished turn does.)
+    expect(text(await transcriptOf(store.getState().threads.t11!, null, store))).toContain("Worked The staging API answers");
     nothingLeaks(store, ALL_MADE_UP);
   });
 

@@ -664,6 +664,12 @@ export function browserToolName(name: string): string | null {
   return BROWSER_TOOLS.includes(bare) ? bare : null;
 }
 
+/** The Computer Use tool a tool's name is, by any of the AI programs' namings. */
+export function computerToolName(name: string): string | null {
+  const bare = bareOctetTool(name);
+  return /^computer_[a-z_]+$/i.test(bare) ? bare.toLowerCase() : null;
+}
+
 /** The cross-thread tool a tool's name is, by any of the AI programs' namings. */
 export function threadToolName(name: string): string | null {
   const bare = bareOctetTool(name);
@@ -948,7 +954,7 @@ function toolInputText(input: unknown, summary: string): string | undefined {
   return undefined;
 }
 
-export type ToolCategory = "command" | "read" | "edit" | "search" | "browser" | "agent" | "other";
+export type ToolCategory = "command" | "read" | "edit" | "search" | "browser" | "computer" | "agent" | "other";
 
 /** Broad category of a tool call, used for headlines and work-group summaries. */
 export function toolCategory(item: Pick<Extract<Item, { type: "tool" }>, "name" | "command" | "server" | "secret">): ToolCategory {
@@ -960,12 +966,40 @@ export function toolCategory(item: Pick<Extract<Item, { type: "tool" }>, "name" 
   if (EDIT_TOOLS.has(lower)) return "edit";
   if (SEARCH_TOOLS.has(lower)) return "search";
   if (browserToolName(item.name) !== null) return "browser";
+  if (computerToolName(item.name) !== null) return "computer";
   const threadTool = threadToolName(item.name);
   if (threadTool === "thread_list") return "search";
   if (threadTool === "thread_read" || threadTool === "thread_diff") return "read";
   if (threadTool !== null) return "agent";
   if (AGENT_TOOLS.has(lower) || lower.endsWith("__delegate")) return "agent";
   return "other";
+}
+
+/**
+ * Extract the final path segment (filename) from a tool summary or path string,
+ * returning `null` if empty, too long, contains spaces/newlines, or doesn't look
+ * like a filename/path segment.
+ */
+export function shortFileName(raw: string | undefined): string | null {
+  if (raw === undefined || typeof raw !== "string") return null;
+  let text = raw.trim();
+  if (text === "" || /[\r\n]/.test(text)) return null;
+  if (/^https?:\/\//i.test(text)) return null;
+  if (text.startsWith("{") || text.startsWith("[")) return null;
+  text = text.replace(/\s*(?:…|\.{3})$/, "");
+  text = text.replace(/^["'`]+/, "").replace(/["'`,;)\]}]+$/, "");
+  text = text.replace(/:\d+(?:-\d+)?(?::\d+)?$/, "");
+  if (text === "" || text.endsWith("/") || text.endsWith("\\")) return null;
+  const parts = text.split(/[/\\]/);
+  let segment = (parts[parts.length - 1] ?? "").trim();
+  segment = segment.replace(/^["'`(\[{]+/, "").replace(/["'`,;)\]}…]+$/, "");
+  segment = segment.replace(/:\d+(?:-\d+)?(?::\d+)?$/, "");
+  if (segment === "" || segment === "." || segment === "..") return null;
+  if (segment.length > 48) return null;
+  if (/\s/.test(segment)) return null;
+  if (/[<>:"|?*{}()=]/.test(segment)) return null;
+  if (!/[A-Za-z0-9]/.test(segment)) return null;
+  return segment;
 }
 
 /** Human-readable headline (primary label + optional secondary detail) for a tool row. */

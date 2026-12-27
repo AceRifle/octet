@@ -3,7 +3,15 @@
 // thoughts, what it said between them) folded under one quiet line, "Worked
 // for 2m 14s". Nothing here touches the screen, so it can be tested on its own.
 
-import { toolCategory, type Item, type ToolCategory, type TurnTime } from "./transcript";
+import {
+  firstNonEmptyLine,
+  shortFileName,
+  threadToolName,
+  toolCategory,
+  type Item,
+  type ToolCategory,
+  type TurnTime,
+} from "./transcript";
 
 /** What the AI does on the way to an answer: folded away once the turn is done. */
 const WORK = new Set<Item["type"]>(["tool", "thinking"]);
@@ -31,7 +39,9 @@ export function keepsItsPlace(item: Item): boolean {
     item.type === "cleared" ||
     item.type === "compacted" ||
     item.type === "agent_notice" ||
-    item.type === "user"
+    item.type === "user" ||
+    // A refused/denied remote-server or secret use says why under its line even when work is folded.
+    (item.type === "tool" && (item.server !== undefined || item.secret !== undefined) && item.result?.isError === true)
   );
 }
 
@@ -99,13 +109,20 @@ export function timeline(items: readonly Item[], times: readonly TurnTime[], fac
     if (first === -1) {
       for (let at = from; at < end; at++) entries.push({ kind: "item", item: items[at]!, index: at });
     } else {
-      for (let at = from; at < first; at++) entries.push({ kind: "item", item: items[at]!, index: at });
-      const inside = items.slice(first, last + 1).map((item, offset) => ({ item, index: first + offset }));
+      let workStart = first;
+      for (let at = from; at < first; at++) {
+        if (items[at]!.type === "assistant") {
+          workStart = at;
+          break;
+        }
+      }
+      for (let at = from; at < workStart; at++) entries.push({ kind: "item", item: items[at]!, index: at });
+      const inside = items.slice(workStart, last + 1).map((item, offset) => ({ item, index: workStart + offset }));
       const newest = end === items.length;
       const live = newest && facts.busy && facts.compacting !== true;
       entries.push({
         kind: "work",
-        key: items[first]!.key,
+        key: items[workStart]!.key,
         items: inside,
         steps: inside.filter((entry) => WORK.has(entry.item.type)).length,
         took: tookOfRange(orderedTimes, timeStart, timeEnd, live),
@@ -149,9 +166,9 @@ function tookOfRange(times: readonly TurnTime[], from: number, to: number, live:
   return ended - started;
 }
 
-/** Whether a turn's work is shown open when it is first drawn: while it runs, and when it asks or failed. */
+/** Whether a turn's work is shown open when it is first drawn: while it runs, or when it asks for an OK. */
 export function opensByItself(entry: Extract<Entry, { kind: "work" }>): boolean {
-  return entry.live || entry.asks || entry.failed;
+  return entry.live || entry.asks;
 }
 
 /** `2m 14s`, `45s`, `1h 5m`. */
@@ -176,6 +193,15 @@ export function workSteps(entry: Pick<Extract<Entry, { kind: "work" }>, "steps">
   return `${entry.steps} ${entry.steps === 1 ? "step" : "steps"}`;
 }
 
+/** Clean top heading for a turn's work toggle ("Worked for 3m 42s", "Worked", "Thought for 12s", "Thought", "Working…"). */
+export function workHeading(entry: Pick<Extract<Entry, { kind: "work" }>, "items" | "took" | "live">): string {
+  if (entry.live) return "Working…";
+  const hasDuration = entry.took !== null && entry.took >= 1000;
+  const hasTools = entry.items.some((inside) => inside.item.type === "tool");
+  if (!hasTools) return hasDuration ? `Thought for ${duration(entry.took!)}` : "Thought";
+  return hasDuration ? `Worked for ${duration(entry.took!)}` : "Worked";
+}
+
 /** Action-oriented summary of a turn's work (e.g. "Ran 5 commands, read 2 files · 1m 12s"). */
 export function workSummary(entry: Pick<Extract<Entry, { kind: "work" }>, "items" | "took" | "live" | "steps">): string {
   if (entry.live) return "Working…";
@@ -185,6 +211,7 @@ export function workSummary(entry: Pick<Extract<Entry, { kind: "work" }>, "items
     edit: 0,
     search: 0,
     browser: 0,
+    computer: 0,
     agent: 0,
     other: 0,
   };
@@ -199,6 +226,7 @@ export function workSummary(entry: Pick<Extract<Entry, { kind: "work" }>, "items
   if (counts.edit > 0) phrases.push(counts.edit === 1 ? "edited a file" : `edited ${counts.edit} files`);
   if (counts.search > 0) phrases.push(counts.search === 1 ? "searched" : `ran ${counts.search} searches`);
   if (counts.browser > 0) phrases.push(counts.browser === 1 ? "used the browser" : `used the browser ${counts.browser} times`);
+  if (counts.computer > 0) phrases.push(counts.computer === 1 ? "used Computer Use" : `used Computer Use ${counts.computer} times`);
   if (counts.agent > 0) phrases.push(counts.agent === 1 ? "ran a sub-agent" : `ran ${counts.agent} sub-agents`);
   if (counts.other > 0) phrases.push(counts.other === 1 ? "ran a tool" : `ran ${counts.other} tools`);
 
@@ -209,6 +237,165 @@ export function workSummary(entry: Pick<Extract<Entry, { kind: "work" }>, "items
   const joined = phrases.join(", ");
   const actions = joined[0]!.toUpperCase() + joined.slice(1);
   return hasDuration ? `${actions} · ${duration(entry.took!)}` : actions;
+}
+
+export type BurstIcon = "terminal" | "globe" | "monitor" | "file" | "pencil" | "search" | "agent" | "thinking" | "layers";
+
+export interface BurstSummary {
+  label: string;
+  secondary: string | null;
+  icon: BurstIcon;
+  running: boolean;
+  failed: number;
+}
+
+function lastNonEmptyLine(text: string, maxLen = 140): string | null {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed === "") continue;
+    const chars = Array.from(trimmed);
+    return chars.length > maxLen ? chars.slice(0, maxLen - 1).join("").trimEnd() + "…" : trimmed;
+  }
+  return null;
+}
+
+/** Compact summary for a contiguous burst of tools and/or thoughts inside a turn's work. */
+export function summarizeBurst(
+  items: readonly Extract<Item, { type: "tool" | "thinking" }>[],
+  options: { live: boolean; liveThinking?: string },
+): BurstSummary {
+  type ToolItem = Extract<Item, { type: "tool" }>;
+  type ThinkingItem = Extract<Item, { type: "thinking" }>;
+
+  const tools: ToolItem[] = [];
+  const thoughts: ThinkingItem[] = [];
+  for (const item of items) {
+    if (item.type === "tool") tools.push(item);
+    else thoughts.push(item);
+  }
+
+  const liveThinking = (options.liveThinking ?? "").trim();
+  const hasLiveThinking = options.live && liveThinking !== "";
+
+  if (tools.length === 0) {
+    if (hasLiveThinking) {
+      return {
+        label: "Thinking",
+        secondary: lastNonEmptyLine(options.liveThinking!),
+        icon: "thinking",
+        running: true,
+        failed: 0,
+      };
+    }
+    const lastThought = thoughts[thoughts.length - 1];
+    const first = lastThought ? firstNonEmptyLine(lastThought.text, 140) : "";
+    return {
+      label: "Thought",
+      secondary: first !== "" ? first : null,
+      icon: "thinking",
+      running: false,
+      failed: 0,
+    };
+  }
+
+  const groups = new Map<ToolCategory, { count: number; runningCount: number; single: ToolItem }>();
+  let failed = 0;
+  let anyToolRunning = false;
+  for (const tool of tools) {
+    const category = toolCategory(tool);
+    const isRunning = options.live && tool.result === null;
+    if (isRunning) anyToolRunning = true;
+    if (tool.result?.isError === true) failed++;
+    const existing = groups.get(category);
+    if (existing) {
+      existing.count++;
+      if (isRunning) existing.runningCount++;
+    } else {
+      groups.set(category, { count: 1, runningCount: isRunning ? 1 : 0, single: tool });
+    }
+  }
+
+  const singleCategory = groups.size === 1;
+  const phrases: string[] = [];
+  for (const [category, { count, runningCount, single }] of groups) {
+    switch (category) {
+      case "browser":
+        if (runningCount > 0) phrases.push("using the browser");
+        else if (singleCategory && count > 1) phrases.push(`used the browser ${count} times`);
+        else phrases.push("used the browser");
+        break;
+      case "computer":
+        if (runningCount > 0) phrases.push("using Computer Use");
+        else if (singleCategory && count > 1) phrases.push(`used Computer Use ${count} times`);
+        else phrases.push("used Computer Use");
+        break;
+      case "command":
+        if (runningCount > 0) phrases.push(count === 1 ? "running a command" : `running ${count} commands`);
+        else phrases.push(count === 1 ? "ran a command" : `ran ${count} commands`);
+        break;
+      case "read":
+        if (count === 1) {
+          const file = (single.summary !== single.name ? shortFileName(single.summary) : null) ?? shortFileName(single.inputText);
+          if (single.result?.isError === true) phrases.push(file ? `tried to read ${file}` : "tried to read a file");
+          else if (runningCount > 0) phrases.push(file ? `reading ${file}` : "reading a file");
+          else phrases.push(file ? `read ${file}` : "read a file");
+        } else {
+          phrases.push(runningCount > 0 ? `reading ${count} files` : `read ${count} files`);
+        }
+        break;
+      case "edit":
+        if (count === 1) {
+          const file = (single.summary !== single.name ? shortFileName(single.summary) : null) ?? shortFileName(single.inputText);
+          if (runningCount > 0) phrases.push(file ? `editing ${file}` : "editing a file");
+          else phrases.push(file ? `edited ${file}` : "edited a file");
+        } else {
+          phrases.push(runningCount > 0 ? `editing ${count} files` : `edited ${count} files`);
+        }
+        break;
+      case "search":
+        if (count === 1) phrases.push(runningCount > 0 ? "searching" : "searched");
+        else phrases.push(runningCount > 0 ? `searching (${count})` : `ran ${count} searches`);
+        break;
+      case "agent":
+        if (count === 1) {
+          const lower = single.name.trim().toLowerCase();
+          const isMessage = lower.endsWith("thread_send") || threadToolName(single.name) === "thread_send";
+          if (isMessage) phrases.push(runningCount > 0 ? "messaging agent" : "messaged agent");
+          else phrases.push(runningCount > 0 ? "running a sub-agent" : "ran a sub-agent");
+        } else {
+          phrases.push(runningCount > 0 ? `running ${count} sub-agents` : `ran ${count} sub-agents`);
+        }
+        break;
+      case "other":
+        if (count === 1) phrases.push(runningCount > 0 ? "running a tool" : "ran a tool");
+        else phrases.push(runningCount > 0 ? `running ${count} tools` : `ran ${count} tools`);
+        break;
+    }
+  }
+
+  if (failed > 0) phrases.push(`${failed} failed`);
+  const joined = phrases.join(", ");
+  const label = joined[0]!.toUpperCase() + joined.slice(1);
+  const running = anyToolRunning || hasLiveThinking;
+  const secondary = hasLiveThinking && !anyToolRunning ? lastNonEmptyLine(options.liveThinking!) : null;
+  const icon: BurstIcon = groups.has("browser")
+    ? "globe"
+    : groups.has("computer")
+      ? "monitor"
+      : groups.has("command")
+        ? "terminal"
+        : groups.has("edit")
+          ? "pencil"
+          : groups.has("read")
+            ? "file"
+            : groups.has("search")
+              ? "search"
+              : groups.has("agent")
+                ? "agent"
+                : "layers";
+
+  return { label, secondary, icon, running, failed };
 }
 
 /**

@@ -5,13 +5,15 @@ import {
   keepsItsPlace,
   opensByItself,
   stabilizeTimeline,
+  summarizeBurst,
   timeline,
+  workHeading,
   workLine,
   workSteps,
   workSummary,
   type Entry,
 } from "./timeline";
-import { applyEvents, EMPTY, type Transcript } from "./transcript";
+import { applyEvents, EMPTY, shortFileName, toolCategory, type Item, type Transcript } from "./transcript";
 import type { EventKind, OctetEvent } from "./types";
 
 const OPUS = { provider: "claude", model: "opus", effort: "high" };
@@ -212,7 +214,32 @@ describe("a turn's work", () => {
     expect(after!.items.filter((inside) => keepsItsPlace(inside.item)).map((inside) => inside.item.type)).toEqual(["approval"]);
   });
 
-  it("is open when something in it failed", () => {
+  it("folds leading assistant progress commentary before the first tool while keeping preceding switch/info and final answer outside", () => {
+    const transcript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "fix it" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "info", text: "Using workspace copy." }],
+        [2, { type: "assistant_message", text: "Let me inspect the files first." }],
+        [3, { type: "tool_call", id: "c1", name: "Read", input: { file_path: "a.ts" } }],
+        [4, { type: "tool_result", id: "c1", output: "ok", is_error: false }],
+        [5, { type: "assistant_message", text: "Found it, applying the edit." }],
+        [6, { type: "tool_call", id: "c2", name: "Edit", input: { file_path: "a.ts" } }],
+        [7, { type: "tool_result", id: "c2", output: "ok", is_error: false }],
+        [8, { type: "assistant_message", text: "All fixed." }],
+        [10, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const entries = timeline(transcript.items, transcript.times, IDLE);
+    expect(shape(entries)).toEqual(["user", "info", "work(assistant,tool,assistant,tool)", "assistant"]);
+    const [group] = work(entries);
+    expect(group!.steps).toBe(2);
+    expect(group!.key).toBe(transcript.items[2]!.key);
+    expect(group!.items.filter((inside) => keepsItsPlace(inside.item))).toHaveLength(0);
+  });
+
+  it("stays collapsed when finished even if an intermediate tool failed, while keeping fatal errors visible", () => {
     const failedTool = applyEvents(
       EMPTY,
       at(
@@ -225,7 +252,7 @@ describe("a turn's work", () => {
     );
     const [one] = work(timeline(failedTool.items, failedTool.times, IDLE));
     expect(one!.failed).toBe(true);
-    expect(opensByItself(one!)).toBe(true);
+    expect(opensByItself(one!)).toBe(false);
 
     const failedTurn = applyEvents(
       EMPTY,
@@ -242,6 +269,8 @@ describe("a turn's work", () => {
     // The error is never folded away: it stands after the work, where it happened.
     expect(shape(entries)).toEqual(["user", "work(tool)", "error"]);
     expect(work(entries)[0]!.failed).toBe(true);
+    expect(opensByItself(work(entries)[0]!)).toBe(false);
+    expect(keepsItsPlace(entries[2]!.kind === "item" ? entries[2]!.item : failedTurn.items[0]!)).toBe(true);
   });
 
   it("leaves a conversation without tools as it is", () => {
@@ -414,6 +443,174 @@ describe("workSummary and startedAt", () => {
     const [untimedGroup] = work(timeline(withoutTime.items, withoutTime.times, IDLE));
     expect(untimedGroup!.took).toBeNull();
     expect(workSummary(untimedGroup!)).toBe("Thought");
+  });
+});
+
+describe("workHeading and summarizeBurst", () => {
+  type BurstTool = Extract<Item, { type: "tool" }>;
+  type BurstThought = Extract<Item, { type: "thinking" }>;
+
+  function mkTool(partial: Partial<BurstTool> & { name: string; summary?: string }): BurstTool {
+    return {
+      type: "tool",
+      key: 1,
+      seq: 1,
+      id: "c1",
+      summary: partial.summary ?? partial.name,
+      result: { isError: false, output: "ok" },
+      ...partial,
+    };
+  }
+
+  it("formats workHeading for worked, thought, untimed, and live turns", () => {
+    const done = oneTurn();
+    const [workedTimed] = work(timeline(done.items, done.times, IDLE));
+    expect(workHeading(workedTimed!)).toBe("Worked for 2m 14s");
+
+    const bare = applyEvents(EMPTY, at([0, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }]));
+    const [workedUntimed] = work(timeline(bare.items, bare.times, IDLE));
+    expect(workHeading(workedUntimed!)).toBe("Worked");
+
+    const live = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "go" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [1, { type: "tool_call", id: "c1", name: "Bash", input: { command: "ls" } }],
+      ),
+    );
+    const [working] = work(timeline(live.items, live.times, { busy: true, pending: [] }));
+    expect(workHeading(working!)).toBe("Working…");
+
+    const thoughtTimedTranscript = applyEvents(
+      EMPTY,
+      at(
+        [0, { type: "user_message", text: "think" }],
+        [0, { type: "turn_started", target: OPUS }],
+        [5, { type: "reasoning", text: "Weighing options." }],
+        [12, { type: "turn_completed", stop: "completed" }],
+      ),
+    );
+    const [thoughtTimed] = work(timeline(thoughtTimedTranscript.items, thoughtTimedTranscript.times, IDLE));
+    expect(workHeading(thoughtTimed!)).toBe("Thought for 12s");
+
+    const thoughtUntimedTranscript = applyEvents(EMPTY, at([0, { type: "reasoning", text: "Quick." }]));
+    const [thoughtUntimed] = work(timeline(thoughtUntimedTranscript.items, thoughtUntimedTranscript.times, IDLE));
+    expect(workHeading(thoughtUntimed!)).toBe("Thought");
+  });
+
+  it("classifies computer_* tools and extracts shortFileName cleanly", () => {
+    expect(toolCategory({ name: "computer_screenshot" })).toBe("computer");
+    expect(toolCategory({ name: "mcp__octet__computer_act" })).toBe("computer");
+    expect(toolCategory({ name: "octet.computer_launch" })).toBe("computer");
+    expect(shortFileName("src/lib/timeline.ts:10-20")).toBe("timeline.ts");
+    expect(shortFileName("C:\\tmp\\rtl-form.png …")).toBe("rtl-form.png");
+    expect(shortFileName("bq59qieen.txt")).toBe("bq59qieen.txt");
+    expect(shortFileName("not a file path")).toBeNull();
+    expect(shortFileName('{"file_path":"a.ts"}')).toBeNull();
+    expect(shortFileName("a\nb.ts")).toBeNull();
+    expect(shortFileName("")).toBeNull();
+    expect(shortFileName(undefined)).toBeNull();
+  });
+
+  it("summarizes browser + 10 commands", () => {
+    const burst = [
+      mkTool({ name: "mcp__octet__browser_open", summary: "Opened localhost:3000" }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        mkTool({ key: idx + 2, id: `cmd-${idx}`, name: "Bash", summary: "npm test", command: "npm test" }),
+      ),
+    ];
+    expect(summarizeBurst(burst, { live: false })).toEqual({
+      label: "Used the browser, ran 10 commands",
+      secondary: null,
+      icon: "globe",
+      running: false,
+      failed: 0,
+    });
+  });
+
+  it("summarizes single file read + command", () => {
+    const burst = [
+      mkTool({ name: "Read", summary: "C:\\work\\bq59qieen.txt" }),
+      mkTool({ name: "Bash", summary: "ls", command: "ls" }),
+    ];
+    expect(summarizeBurst(burst, { live: false })).toEqual({
+      label: "Read bq59qieen.txt, ran a command",
+      secondary: null,
+      icon: "terminal",
+      running: false,
+      failed: 0,
+    });
+  });
+
+  it("summarizes command + failed single file read + thread_send", () => {
+    const burst = [
+      mkTool({ name: "Bash", summary: "ls", command: "ls" }),
+      mkTool({ name: "Read", summary: "downloads/rtl-form.png", result: { isError: true, output: "ENOENT" } }),
+      mkTool({ name: "mcp__octet__thread_send", summary: "Messaged thread abcdef12" }),
+    ];
+    expect(summarizeBurst(burst, { live: false })).toEqual({
+      label: "Ran a command, tried to read rtl-form.png, messaged agent, 1 failed",
+      secondary: null,
+      icon: "terminal",
+      running: false,
+      failed: 1,
+    });
+  });
+
+  it("summarizes live running command", () => {
+    const burst = [mkTool({ name: "Bash", summary: "npm test", command: "npm test", result: null })];
+    expect(summarizeBurst(burst, { live: true })).toEqual({
+      label: "Running a command",
+      secondary: null,
+      icon: "terminal",
+      running: true,
+      failed: 0,
+    });
+  });
+
+  it("summarizes Computer Use tools", () => {
+    const single = [mkTool({ name: "mcp__octet__computer_screenshot", summary: "computer_screenshot" })];
+    expect(summarizeBurst(single, { live: false })).toEqual({
+      label: "Used Computer Use",
+      secondary: null,
+      icon: "monitor",
+      running: false,
+      failed: 0,
+    });
+
+    const multiple = [
+      mkTool({ name: "computer_screenshot" }),
+      mkTool({ name: "computer_act" }),
+    ];
+    expect(summarizeBurst(multiple, { live: false })).toEqual({
+      label: "Used Computer Use 2 times",
+      secondary: null,
+      icon: "monitor",
+      running: false,
+      failed: 0,
+    });
+  });
+
+  it("summarizes thinking-only bursts both completed and live", () => {
+    const thought: BurstThought = { type: "thinking", key: 1, seq: 1, text: "First line of reasoning\nSecond line" };
+    expect(summarizeBurst([thought], { live: false })).toEqual({
+      label: "Thought",
+      secondary: "First line of reasoning",
+      icon: "thinking",
+      running: false,
+      failed: 0,
+    });
+
+    expect(
+      summarizeBurst([thought], { live: true, liveThinking: "Earlier thought\nChecking the failing assertion" }),
+    ).toEqual({
+      label: "Thinking",
+      secondary: "Checking the failing assertion",
+      icon: "thinking",
+      running: true,
+      failed: 0,
+    });
   });
 });
 

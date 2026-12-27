@@ -2020,10 +2020,75 @@ button.crumb:hover {
   color: currentColor;
 }
 .work-body {
-  margin-top: 6px;
+  margin-top: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
+}
+.work-body > .item-assistant {
+  margin-top: 0;
+}
+.work-burst {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.work-burst-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 6px;
+  margin-left: -6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+button.work-burst-head:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.work-burst-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.work-burst-static {
+  cursor: default;
+}
+.work-burst-icon {
+  flex: none;
+  opacity: 0.72;
+  color: currentColor;
+}
+.work-burst-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-burst-chevron {
+  flex: none;
+  opacity: 0.65;
+  color: currentColor;
+}
+.work-burst > .work-card {
+  margin-top: 2px;
+}
+@media (max-width: 720px) {
+  .work-line,
+  .work-burst-head {
+    min-height: 36px;
+  }
+  .work-burst-label {
+    white-space: normal;
+  }
 }
 .work-card {
   border: 1px solid var(--border);
