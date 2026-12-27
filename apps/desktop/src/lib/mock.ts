@@ -413,6 +413,9 @@ let settings: Settings = {
   computer_use_remote: false,
   computer_use_mode: "scoped",
   computer_excluded_apps: [],
+  tool_search_api: false,
+  claude_tool_search: false,
+  mcp_tool_gateway: false,
 };
 
 /** The speech models of the preview: a handful from the real list, none of them downloaded, as on a new computer. */
@@ -2407,6 +2410,7 @@ const SERVER_CAPABILITIES = [
   "self_update",
   "port_forward",
   "computer_use",
+  "tool_search",
 ];
 const CONNECT_ADDRESS = "wss://server.tail7c21.ts.net";
 const NOT_JOINED = "This computer has not joined a Connect.";
@@ -2611,6 +2615,9 @@ let serverSettings: Settings = {
   computer_use_remote: false,
   computer_use_mode: "scoped",
   computer_excluded_apps: [],
+  tool_search_api: false,
+  claude_tool_search: false,
+  mcp_tool_gateway: false,
 };
 
 /** What Server remembers for its projects. */
@@ -7629,7 +7636,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", "computer_use", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", "computer_use", "tool_search", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];

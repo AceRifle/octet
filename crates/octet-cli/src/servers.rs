@@ -8,7 +8,7 @@
 //! command writes it itself, through the same library function the app
 //! uses; the values never go through the engine.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1059,6 +1059,740 @@ pub fn launch(paths: &Paths, source: &str, project: Option<&Path>, name: &str) -
     )
 }
 
+// ───────────────────────── the on-demand MCP gateway ─────────────────────────
+
+const GATEWAY_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const GATEWAY_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const GATEWAY_PROBE_LIST_ID: &str = "__octet_gw_probe_list_1";
+
+struct GatewayServer {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    cache_path: PathBuf,
+}
+
+struct ActiveGatewayChild {
+    stdin: Box<dyn Write + Send>,
+    lines_rx: mpsc::Receiver<String>,
+    killer: Box<dyn FnOnce() + Send>,
+    waiter: Box<dyn FnOnce() -> i32 + Send>,
+}
+
+fn shutdown_gateway_child(child: ActiveGatewayChild, grace: Duration) {
+    let ActiveGatewayChild { stdin, lines_rx: _, killer, waiter } = child;
+    drop(stdin);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let _ = waiter();
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(grace).is_err() {
+        killer();
+    }
+    let _ = join.join();
+}
+
+fn gateway_tools_list(servers: &[GatewayServer]) -> Vec<Value> {
+    let search_desc = if servers.is_empty() {
+        "Search tools across configured MCP servers (none configured).".to_string()
+    } else {
+        let names = servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+        format!(
+            "Search tools across configured MCP servers ({names}) and inspect their input schemas before \
+             calling them via mcp_call. Pass query=\"*\" or a server name to browse."
+        )
+    };
+    vec![
+        json!({
+            "name": "mcp_search",
+            "title": "Search MCP tools",
+            "description": search_desc,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords to match against server names, tool names, descriptions, and parameters. Pass \"*\" to list tools."
+                    },
+                    "server": {
+                        "type": "string",
+                        "description": "Optional. Restrict search to one configured MCP server by name."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Optional, 5 when left out (1 to 10). Maximum number of matching tools to return."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Search MCP tools",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "mcp_call",
+            "title": "Call an MCP tool",
+            "description": "Invoke a tool on one of the configured MCP servers discovered via mcp_search.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "Name of the configured MCP server (from `mcp_search`)."
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Exact name of the tool on that server (from `mcp_search`)."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Optional JSON object of arguments matching the tool's `inputSchema`."
+                    }
+                },
+                "required": ["server", "tool"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Call an MCP tool",
+                "destructiveHint": false,
+                "openWorldHint": true
+            }
+        }),
+    ]
+}
+
+fn gateway_error_result(text: impl Into<String>) -> Value {
+    json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
+}
+
+fn gateway_ok_result(text: impl Into<String>) -> Value {
+    json!({ "content": [{ "type": "text", "text": text.into() }], "isError": false })
+}
+
+fn gateway_configured_names(servers: &[GatewayServer]) -> String {
+    if servers.is_empty() {
+        "none".to_string()
+    } else {
+        servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Spawn a server once on cold cache, run `initialize` + `notifications/initialized` + `tools/list`,
+/// persist `CachedTools` atomically, and shut the probe child down cleanly.
+fn probe_server_tools<F>(
+    srv: &GatewayServer,
+    init_params: &Value,
+    handshake_timeout: Duration,
+    eof_kill_grace: Duration,
+    spawner: &mut F,
+) -> Result<CachedTools, String>
+where
+    F: FnMut(&GatewayServer) -> std::io::Result<SpawnedChild>,
+{
+    let child = spawner(srv).map_err(|err| {
+        format!("The tool server {} could not be started ({}): {err}", srv.name, srv.command)
+    })?;
+    let mut active = ActiveGatewayChild {
+        stdin: child.stdin,
+        lines_rx: spawn_line_reader(child.stdout),
+        killer: child.killer,
+        waiter: child.waiter,
+    };
+
+    let outcome = (|| -> Result<CachedTools, String> {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": INTERNAL_INIT_ID,
+            "method": "initialize",
+            "params": init_params,
+        });
+        write_json_line(&mut active.stdin, &init_req)
+            .map_err(|_| format!("The tool server {} stopped before it finished starting.", srv.name))?;
+
+        let deadline = Instant::now() + handshake_timeout;
+        let mut server_info = None;
+        let mut protocol_version = DEFAULT_PROTOCOL_VERSION.to_string();
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!("The tool server {} did not finish starting in time.", srv.name));
+            };
+            match active.lines_rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                        if msg.get("method").is_none()
+                            && msg.get("id").and_then(Value::as_str) == Some(INTERNAL_INIT_ID)
+                        {
+                            if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                                let detail = err["message"].as_str().unwrap_or("initialization failed");
+                                return Err(format!(
+                                    "The tool server {} refused to start: {detail}",
+                                    srv.name
+                                ));
+                            }
+                            if let Some(res) = msg.get("result") {
+                                if let Some(info) = res.get("serverInfo") {
+                                    server_info = Some(info.clone());
+                                }
+                                if let Some(proto) = res.get("protocolVersion").and_then(Value::as_str) {
+                                    if !proto.is_empty() {
+                                        protocol_version = proto.to_string();
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!("The tool server {} did not finish starting in time.", srv.name));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("The tool server {} stopped before it finished starting.", srv.name));
+                }
+            }
+        }
+
+        write_json_line(
+            &mut active.stdin,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+        )
+        .map_err(|_| format!("The tool server {} stopped before listing tools.", srv.name))?;
+
+        write_json_line(
+            &mut active.stdin,
+            &json!({ "jsonrpc": "2.0", "id": GATEWAY_PROBE_LIST_ID, "method": "tools/list", "params": {} }),
+        )
+        .map_err(|_| format!("The tool server {} stopped before listing tools.", srv.name))?;
+
+        let list_deadline = Instant::now() + handshake_timeout;
+        let tools = loop {
+            let Some(remaining) = list_deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!("The tool server {} did not list its tools in time.", srv.name));
+            };
+            match active.lines_rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                        if msg.get("method").is_none()
+                            && msg.get("id").and_then(Value::as_str) == Some(GATEWAY_PROBE_LIST_ID)
+                        {
+                            if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                                let detail = err["message"].as_str().unwrap_or("tools/list failed");
+                                return Err(format!(
+                                    "The tool server {} failed to list tools: {detail}",
+                                    srv.name
+                                ));
+                            }
+                            let tools = msg["result"]["tools"].as_array().cloned().unwrap_or_default();
+                            break tools;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!("The tool server {} did not list its tools in time.", srv.name));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("The tool server {} stopped before listing tools.", srv.name));
+                }
+            }
+        };
+
+        let cached = CachedTools {
+            version: CACHE_VERSION,
+            server_info,
+            protocol_version,
+            tools,
+            cached_at_unix: now_unix(),
+        };
+        let _ = save_cache(&srv.cache_path, &cached);
+        Ok(cached)
+    })();
+
+    shutdown_gateway_child(active, eof_kill_grace);
+    outcome
+}
+
+fn search_gateway_tools(candidates: &[(String, Value)], query: &str, limit: usize) -> Vec<Value> {
+    let limit = limit.clamp(1, 10);
+    let trimmed = query.trim().to_ascii_lowercase();
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let project = |server: &str, tool: &Value| {
+        json!({
+            "server": server,
+            "tool": tool["name"],
+            "description": tool["description"],
+            "inputSchema": tool["inputSchema"],
+        })
+    };
+
+    if trimmed.is_empty() || trimmed == "*" || tokens.is_empty() {
+        return candidates.iter().take(limit).map(|(srv, t)| project(srv, t)).collect();
+    }
+
+    let mut scored: Vec<(u32, usize, &str, &Value)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (server, tool))| {
+            let srv_lower = server.to_ascii_lowercase();
+            let name = tool["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let desc = tool["description"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let segments: Vec<&str> = name.split(['_', '-']).filter(|s| !s.is_empty()).collect();
+            let props: Vec<String> = tool["inputSchema"]["properties"]
+                .as_object()
+                .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+
+            let mut score = 0u32;
+            if name == trimmed
+                || format!("{srv_lower}:{name}") == trimmed
+                || format!("{srv_lower}__{name}") == trimmed
+            {
+                score += 100;
+            } else if name.contains(&trimmed) {
+                score += 40;
+            }
+            for token in &tokens {
+                if srv_lower == *token {
+                    score += 30;
+                } else if srv_lower.contains(token.as_str()) {
+                    score += 12;
+                }
+                if segments.iter().any(|seg| seg == token) {
+                    score += 25;
+                } else if name.contains(token.as_str()) {
+                    score += 15;
+                }
+                if props.iter().any(|p| p.contains(token.as_str())) {
+                    score += 8;
+                }
+                if desc.contains(token.as_str()) {
+                    score += 5;
+                }
+            }
+            (score > 0).then_some((score, idx, server.as_str(), tool))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, srv, tool)| project(srv, tool)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gateway<R, W, F>(
+    servers: &[GatewayServer],
+    handshake_timeout: Duration,
+    call_timeout: Duration,
+    eof_kill_grace: Duration,
+    stdin: R,
+    mut stdout: W,
+    mut spawner: F,
+) -> i32
+where
+    R: Read,
+    W: Write,
+    F: FnMut(&GatewayServer) -> std::io::Result<SpawnedChild>,
+{
+    let mut stdin_reader = BufReader::new(stdin);
+    let mut active: HashMap<String, ActiveGatewayChild> = HashMap::new();
+    let mut saved_init_params: Option<Value> = None;
+    let mut next_req_id: u64 = 1;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match stdin_reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Some(method) = msg.get("method").and_then(Value::as_str) else { continue };
+        let id = msg.get("id").filter(|id| !id.is_null()).cloned();
+        let Some(id) = id else {
+            // Notifications (e.g. notifications/initialized) require no reply.
+            continue;
+        };
+
+        let init_params_for_child = || {
+            saved_init_params.clone().unwrap_or_else(|| {
+                json!({
+                    "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "octet", "version": octet_core::VERSION }
+                })
+            })
+        };
+
+        let reply = match method {
+            "initialize" => {
+                saved_init_params = msg.get("params").cloned();
+                let wanted = msg["params"]["protocolVersion"].as_str().unwrap_or_default();
+                let version = GATEWAY_VERSIONS.iter().find(|v| **v == wanted).unwrap_or(&GATEWAY_VERSIONS[0]);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": octet_backend::MCP_GATEWAY_SERVER,
+                            "title": "Octet MCP Gateway",
+                            "version": octet_core::VERSION,
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": gateway_tools_list(servers) }
+            }),
+            "tools/call" => {
+                let params = &msg["params"];
+                let tool_name = params["name"].as_str().unwrap_or_default();
+                let args = &params["arguments"];
+                let result = match tool_name {
+                    "mcp_search" => {
+                        let query = args["query"].as_str().unwrap_or("");
+                        let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+                        let filter_server = args["server"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+                        let targets: Vec<&GatewayServer> = match filter_server {
+                            Some(wanted) => {
+                                let matched: Vec<&GatewayServer> =
+                                    servers.iter().filter(|s| s.name.eq_ignore_ascii_case(wanted)).collect();
+                                if matched.is_empty() {
+                                    let text = format!(
+                                        "Unknown MCP server `{wanted}`. Configured servers: {}.",
+                                        gateway_configured_names(servers)
+                                    );
+                                    if write_json_line(
+                                        &mut stdout,
+                                        &json!({ "jsonrpc": "2.0", "id": id, "result": gateway_error_result(text) }),
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                matched
+                            }
+                            None => servers.iter().collect(),
+                        };
+
+                        let child_init = init_params_for_child();
+                        let now = now_unix();
+                        let mut candidates: Vec<(String, Value)> = Vec::new();
+                        let mut warnings: Vec<String> = Vec::new();
+                        for srv in &targets {
+                            let cached = match load_cache(&srv.cache_path, now) {
+                                Some(cached) => Ok(cached),
+                                None => probe_server_tools(
+                                    srv,
+                                    &child_init,
+                                    handshake_timeout,
+                                    eof_kill_grace,
+                                    &mut spawner,
+                                ),
+                            };
+                            match cached {
+                                Ok(cached) => {
+                                    for tool in cached.tools {
+                                        candidates.push((srv.name.clone(), tool));
+                                    }
+                                }
+                                Err(err) => warnings.push(err),
+                            }
+                        }
+
+                        if candidates.is_empty() && !warnings.is_empty() {
+                            gateway_error_result(warnings.join("\n"))
+                        } else {
+                            let matches = search_gateway_tools(&candidates, query, limit);
+                            if matches.is_empty() {
+                                let mut text = format!(
+                                    "No MCP tools matched `{}`. Configured servers: {}.",
+                                    query.trim(),
+                                    gateway_configured_names(servers)
+                                );
+                                if !warnings.is_empty() {
+                                    text.push_str("\nWarnings:\n");
+                                    text.push_str(&warnings.join("\n"));
+                                }
+                                gateway_ok_result(text)
+                            } else {
+                                let mut payload = json!({
+                                    "tools": matches,
+                                    "total_available": candidates.len(),
+                                });
+                                if !warnings.is_empty() {
+                                    payload["warnings"] = json!(warnings);
+                                }
+                                let text = serde_json::to_string_pretty(&payload)
+                                    .unwrap_or_else(|_| payload.to_string());
+                                gateway_ok_result(text)
+                            }
+                        }
+                    }
+                    "mcp_call" => {
+                        let server_arg = args["server"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        let tool_arg = args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        let call_args = match args.get("arguments") {
+                            None | Some(Value::Null) => Ok(json!({})),
+                            Some(obj @ Value::Object(_)) => Ok(obj.clone()),
+                            Some(_) => Err("`arguments` must be a JSON object.".to_string()),
+                        };
+                        match (server_arg, tool_arg, call_args) {
+                            (None, _, _) => gateway_error_result(format!(
+                                "Pass the MCP server name as `server`. Configured servers: {}.",
+                                gateway_configured_names(servers)
+                            )),
+                            (_, None, _) => {
+                                gateway_error_result("Pass the tool name on that server as `tool`.")
+                            }
+                            (_, _, Err(err)) => gateway_error_result(err),
+                            (Some(server_name), Some(inner_tool), Ok(inner_args)) => {
+                                let Some(srv) =
+                                    servers.iter().find(|s| s.name.eq_ignore_ascii_case(server_name))
+                                else {
+                                    let text = format!(
+                                        "Unknown MCP server `{server_name}`. Configured servers: {}.",
+                                        gateway_configured_names(servers)
+                                    );
+                                    if write_json_line(
+                                        &mut stdout,
+                                        &json!({ "jsonrpc": "2.0", "id": id, "result": gateway_error_result(text) }),
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                };
+
+                                let key = srv.name.to_ascii_lowercase();
+                                if !active.contains_key(&key) {
+                                    match spawner(srv) {
+                                        Ok(spawned) => {
+                                            let mut child = ActiveGatewayChild {
+                                                stdin: spawned.stdin,
+                                                lines_rx: spawn_line_reader(spawned.stdout),
+                                                killer: spawned.killer,
+                                                waiter: spawned.waiter,
+                                            };
+                                            let mut sink = std::io::sink();
+                                            match handshake_child(
+                                                &srv.name,
+                                                &mut child.stdin,
+                                                &child.lines_rx,
+                                                &mut sink,
+                                                init_params_for_child(),
+                                                handshake_timeout,
+                                            ) {
+                                                Ok(()) => {
+                                                    active.insert(key.clone(), child);
+                                                }
+                                                Err(sentence) => {
+                                                    shutdown_gateway_child(child, eof_kill_grace);
+                                                    if write_json_line(
+                                                        &mut stdout,
+                                                        &json!({ "jsonrpc": "2.0", "id": id, "result": gateway_error_result(sentence) }),
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let text = format!(
+                                                "The tool server {} could not be started ({}): {err}",
+                                                srv.name, srv.command
+                                            );
+                                            if write_json_line(
+                                                &mut stdout,
+                                                &json!({ "jsonrpc": "2.0", "id": id, "result": gateway_error_result(text) }),
+                                            )
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                let req_id = format!("__octet_gw_{next_req_id}");
+                                next_req_id += 1;
+                                let req = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": inner_tool,
+                                        "arguments": inner_args,
+                                    }
+                                });
+
+                                let call_outcome = {
+                                    let child = active.get_mut(&key).expect("inserted above");
+                                    if write_json_line(&mut child.stdin, &req).is_err() {
+                                        Err(format!(
+                                            "The tool server {} stopped before handling `{inner_tool}`.",
+                                            srv.name
+                                        ))
+                                    } else {
+                                        let deadline = Instant::now() + call_timeout;
+                                        loop {
+                                            let Some(remaining) =
+                                                deadline.checked_duration_since(Instant::now())
+                                            else {
+                                                break Err(format!(
+                                                    "The tool server {} did not answer `{inner_tool}` in time.",
+                                                    srv.name
+                                                ));
+                                            };
+                                            match child.lines_rx.recv_timeout(remaining) {
+                                                Ok(child_line) => {
+                                                    let Ok(resp) = serde_json::from_str::<Value>(&child_line)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if resp.get("method").is_none()
+                                                        && resp.get("id").and_then(Value::as_str)
+                                                            == Some(req_id.as_str())
+                                                    {
+                                                        if let Some(err) =
+                                                            resp.get("error").filter(|e| !e.is_null())
+                                                        {
+                                                            let detail = err["message"]
+                                                                .as_str()
+                                                                .unwrap_or("tool call failed");
+                                                            break Ok(gateway_error_result(format!(
+                                                                "{}: {detail}",
+                                                                srv.name
+                                                            )));
+                                                        }
+                                                        if let Some(res) = resp.get("result") {
+                                                            break Ok(res.clone());
+                                                        }
+                                                        break Ok(gateway_error_result(format!(
+                                                            "The tool server {} returned an empty response.",
+                                                            srv.name
+                                                        )));
+                                                    }
+                                                }
+                                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                                    break Err(format!(
+                                                        "The tool server {} did not answer `{inner_tool}` in time.",
+                                                        srv.name
+                                                    ));
+                                                }
+                                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                                    break Err(format!(
+                                                        "The tool server {} stopped while running `{inner_tool}`.",
+                                                        srv.name
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+
+                                match call_outcome {
+                                    Ok(res) => res,
+                                    Err(err_text) => {
+                                        if let Some(dead) = active.remove(&key) {
+                                            shutdown_gateway_child(dead, eof_kill_grace);
+                                        }
+                                        gateway_error_result(err_text)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => gateway_error_result(format!(
+                        "Unknown gateway tool `{other}`. Use `mcp_search` or `mcp_call`."
+                    )),
+                };
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Octet's MCP gateway does not know `{other}`.") }
+            }),
+        };
+
+        if write_json_line(&mut stdout, &reply).is_err() {
+            break;
+        }
+    }
+
+    for (_, child) in active.drain() {
+        shutdown_gateway_child(child, eof_kill_grace);
+    }
+    0
+}
+
+/// `octet __mcp-gateway`: single on-demand stdio MCP server (`octet-mcp`)
+/// multiplexing non-eager user/project stdio tool servers behind `mcp_search`
+/// (cache-first, zero secrets) and `mcp_call` (lazy per-server spawn).
+pub fn gateway(paths: &Paths, project: Option<&Path>, specs: &[String]) -> i32 {
+    let mut servers = Vec::new();
+    let mut seen = HashSet::new();
+    for spec in specs {
+        let Some((source, name)) =
+            spec.split_once(':').filter(|(src, name)| !src.is_empty() && !name.is_empty())
+        else {
+            eprintln!("Skipping malformed gateway server spec `{spec}`.");
+            continue;
+        };
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        match to_launch(paths, source, project, name, &octet_backend::mcp::from_env) {
+            Ok((command, args, env, _eager)) => {
+                let key = cache_key(source, name, &command, &args, &env);
+                let cache_path = cache_file(paths, &key);
+                servers.push(GatewayServer { name: name.to_string(), command, args, env, cache_path });
+            }
+            Err(sentence) => {
+                eprintln!("{sentence}");
+            }
+        }
+    }
+    run_gateway(
+        &servers,
+        HANDSHAKE_TIMEOUT,
+        GATEWAY_CALL_TIMEOUT,
+        EOF_KILL_GRACE,
+        std::io::stdin(),
+        std::io::stdout(),
+        |srv| spawn_real_child(&srv.command, &srv.args, &srv.env),
+    )
+}
+
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
@@ -1520,5 +2254,175 @@ mod launcher_tests {
         assert!(!use_lazy_proxy(lazy.3, Some("0")));
         assert!(use_lazy_proxy(lazy.3, None));
         assert!(use_lazy_proxy(lazy.3, Some("1")));
+    }
+
+    #[test]
+    fn gateway_lists_only_search_and_call_and_serves_warm_cache_without_spawning() {
+        let (paths, _) = scratch("gw-warm");
+        let env: BTreeMap<String, String> =
+            [("GITHUB_SECRET".to_string(), "ghp_super_s3cret_value".to_string())].into();
+        let key_notes = cache_key("user", "notes", "fake-notes", &[], &env);
+        let cache_notes = cache_file(&paths, &key_notes);
+        save_cache(
+            &cache_notes,
+            &CachedTools {
+                version: CACHE_VERSION,
+                server_info: Some(json!({ "name": "notes", "version": "1.0" })),
+                protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
+                tools: vec![
+                    json!({
+                        "name": "create_note",
+                        "description": "Save a markdown note",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "title": { "type": "string" }, "body": { "type": "string" } },
+                            "required": ["title"]
+                        }
+                    }),
+                    json!({
+                        "name": "list_notes",
+                        "description": "List saved notes",
+                        "inputSchema": { "type": "object", "properties": {} }
+                    }),
+                ],
+                cached_at_unix: now_unix(),
+            },
+        )
+        .unwrap();
+
+        let servers = vec![GatewayServer {
+            name: "notes".into(),
+            command: "fake-notes".into(),
+            args: vec![],
+            env,
+            cache_path: cache_notes.clone(),
+        }];
+
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mcp_search","arguments":{"query":"markdown"}}}"#,
+            "\n",
+        );
+        let mut out = Vec::new();
+        let code = run_gateway(
+            &servers,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            std::io::Cursor::new(input.as_bytes().to_vec()),
+            &mut out,
+            |_srv| panic!("warm-cache mcp_search must never spawn any child process"),
+        );
+        assert_eq!(code, 0);
+
+        let msgs = parse_lines(&out);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["result"]["serverInfo"]["name"], "octet-mcp");
+
+        let tools = msgs[1]["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names, vec!["mcp_search", "mcp_call"]);
+        assert!(tools[0]["description"].as_str().unwrap().contains("notes"));
+
+        assert_eq!(msgs[2]["result"]["isError"], false);
+        let text = msgs[2]["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["tools"][0]["server"], "notes");
+        assert_eq!(parsed["tools"][0]["tool"], "create_note");
+        assert!(parsed["tools"][0]["inputSchema"]["properties"].get("body").is_some());
+    }
+
+    #[test]
+    fn gateway_cold_search_caches_without_secrets_and_mcp_call_reuses_and_shuts_down_children() {
+        let (paths, _) = scratch("gw-cold-call");
+        let env: BTreeMap<String, String> =
+            [("API_TOKEN".to_string(), "gw-secret-token-xyz".to_string())].into();
+        let key = cache_key("user", "notes", "fake-mcp", &[], &env);
+        let cache_path = cache_file(&paths, &key);
+        let marker = paths.root().join("gw-starts.log");
+        let spawns = Arc::new(AtomicU64::new(0));
+        let exited = Arc::new(AtomicU64::new(0));
+
+        let servers = vec![GatewayServer {
+            name: "notes".into(),
+            command: "fake-mcp".into(),
+            args: vec![],
+            env,
+            cache_path: cache_path.clone(),
+        }];
+
+        // 1) Cold mcp_search spawns once, writes cache with zero secrets, shuts probe child down.
+        // 2) Second mcp_search hits warm cache with ZERO additional spawns.
+        // 3) Two mcp_call invocations spawn the server once and reuse it for the second call.
+        // 4) Unknown server in mcp_call returns isError: true.
+        // 5) On stdin EOF, the live child exits cleanly (exited == spawns).
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp_search","arguments":{"query":"greet"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mcp_search","arguments":{"query":"*"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mcp_call","arguments":{"server":"notes","tool":"greet","arguments":{"who":"Alice"}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mcp_call","arguments":{"server":"notes","tool":"greet","arguments":{"who":"Bob"}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mcp_call","arguments":{"server":"unknown","tool":"greet"}}}"#,
+            "\n",
+        );
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut out = Vec::new();
+        let code = run_gateway(
+            &servers,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            std::io::Cursor::new(input.as_bytes().to_vec()),
+            &mut out,
+            |_srv| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                let spawned = spawn_fake_mcp_server(marker.clone(), Arc::clone(&received), 0)?;
+                let orig_waiter = spawned.waiter;
+                let exited_ref = Arc::clone(&exited);
+                Ok(SpawnedChild {
+                    stdin: spawned.stdin,
+                    stdout: spawned.stdout,
+                    killer: spawned.killer,
+                    waiter: Box::new(move || {
+                        let c = orig_waiter();
+                        exited_ref.fetch_add(1, Ordering::SeqCst);
+                        c
+                    }),
+                })
+            },
+        );
+        assert_eq!(code, 0);
+        // Exactly 2 spawns total: 1 cold probe for mcp_search (then closed), 1 lazy spawn for mcp_call (reused for 2nd call).
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "expected 1 cold probe + 1 lazy mcp_call spawn");
+        assert_eq!(exited.load(Ordering::SeqCst), 2, "all spawned children must terminate on EOF");
+
+        // Cache file exists and contains zero secret values or env keys.
+        let raw_cache = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(raw_cache.contains("\"greet\""), "{raw_cache}");
+        assert!(
+            !raw_cache.contains("API_TOKEN") && !raw_cache.contains("gw-secret-token-xyz"),
+            "{raw_cache}"
+        );
+
+        let msgs = parse_lines(&out);
+        assert_eq!(msgs.len(), 6);
+        assert_eq!(msgs[1]["result"]["isError"], false);
+        assert!(msgs[1]["result"]["content"][0]["text"].as_str().unwrap().contains("greet"));
+        assert_eq!(msgs[2]["result"]["isError"], false);
+        assert_eq!(msgs[3]["result"]["content"][0]["text"], "hello, Alice!");
+        assert_eq!(msgs[4]["result"]["content"][0]["text"], "hello, Bob!");
+        assert_eq!(msgs[5]["result"]["isError"], true);
+        assert!(msgs[5]["result"]["content"][0]["text"].as_str().unwrap().contains("Unknown MCP server"));
     }
 }

@@ -73,7 +73,7 @@ pub const RULES_NAME: &str = "rules";
 /// from the built-in default. Machine-specific settings (paths, local trust,
 /// autostart, background stay-on, Connect access level, local speech model)
 /// stay with their machine.
-pub const SETTINGS: [&str; 40] = [
+pub const SETTINGS: [&str; 43] = [
     "failover",
     "failover_return_to_primary",
     "notifications",
@@ -114,6 +114,9 @@ pub const SETTINGS: [&str; 40] = [
     "side_question_target",
     "favorite_models",
     "resize_images",
+    "tool_search_api",
+    "claude_tool_search",
+    "mcp_tool_gateway",
 ];
 
 /// The most a skill's files may hold together, and a file of text (the

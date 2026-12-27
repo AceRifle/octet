@@ -33,6 +33,17 @@ import { ENTER_STEERS_ABOUT, ENTER_STEERS_TITLE } from "./queue";
 import { ADD_SECRET, SECRETS, SECTION_ABOUT as SECRETS_ABOUT, SECTION_TITLE as SECRETS_TITLE } from "./secrets";
 import { COMPUTER_CAP } from "./computer";
 import type { SettingsTab } from "./store";
+import {
+  CLAUDE_TOOL_SEARCH_ABOUT,
+  CLAUDE_TOOL_SEARCH_TITLE,
+  MCP_TOOL_GATEWAY_ABOUT,
+  MCP_TOOL_GATEWAY_TITLE,
+  TOOL_SEARCH,
+  TOOL_SEARCH_API_ABOUT,
+  TOOL_SEARCH_API_TITLE,
+  TOOL_SEARCH_HEADING,
+  TOOL_SEARCH_HEADING_ABOUT,
+} from "./toolsearch";
 import { WRITTEN_ABOUT, WRITTEN_TEXTS, WRITTEN_TITLE } from "./written";
 
 /** The sections of Settings, in their order (the command palette lists them too). */
@@ -336,6 +347,31 @@ export const TOOLS = table("tools", {
   projectAsks: {
     title: "This project wants to start programs of its own. Allow?",
     about: "Nothing from it is started until you allow it; allow it only for a project you trust.",
+  },
+  experimentalOnDemand: {
+    title: TOOL_SEARCH_HEADING,
+    about: TOOL_SEARCH_HEADING_ABOUT,
+    heading: true,
+    needs: TOOL_SEARCH,
+    words: "experimental lazy deferred tool search mcp context tokens on demand",
+  },
+  toolSearchApi: {
+    title: TOOL_SEARCH_API_TITLE,
+    about: TOOL_SEARCH_API_ABOUT,
+    needs: TOOL_SEARCH,
+    words: "experimental lazy deferred tool search api anthropic openai defer_loading context tokens",
+  },
+  claudeToolSearch: {
+    title: CLAUDE_TOOL_SEARCH_TITLE,
+    about: CLAUDE_TOOL_SEARCH_ABOUT,
+    needs: TOOL_SEARCH,
+    words: "experimental claude code ENABLE_TOOL_SEARCH lazy deferred mcp context tokens",
+  },
+  mcpToolGateway: {
+    title: MCP_TOOL_GATEWAY_TITLE,
+    about: MCP_TOOL_GATEWAY_ABOUT,
+    needs: TOOL_SEARCH,
+    words: "experimental codex acp antigravity cursor opencode gateway lazy deferred mcp context tokens",
   },
 });
 

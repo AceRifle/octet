@@ -581,8 +581,12 @@ impl CodexBackend {
             Some(Kept::Shared(thread) | Kept::Own(thread)) => Some(thread),
             None => None,
         };
-        let (handed, left_out) =
-            crate::mcp::hand_over(&config.mcp_servers, config.mcp_launcher.as_ref(), &crate::mcp::from_env);
+        let (handed, left_out) = crate::mcp::hand_over_with_gateway(
+            &config.mcp_servers,
+            config.mcp_launcher.as_ref(),
+            config.mcp_tool_gateway,
+            &crate::mcp::from_env,
+        );
         for text in left_out {
             let _ = out.send(BackendOut::Event(EventKind::Info { text }));
         }
@@ -1419,6 +1423,53 @@ mod tests {
     }
 
     #[test]
+    fn gateway_mode_folds_non_eager_stdio_into_octet_mcp_and_keeps_eager_and_http_direct() {
+        use crate::mcp::testing::{servers, ENV_SECRET, HEADER_SECRET_VALUE};
+        use crate::{McpLauncher, McpServer, McpSource, McpTransport};
+
+        let launcher = McpLauncher {
+            command: "/opt/octet/octet".into(),
+            home: "/home/me/.octet".into(),
+            project_dir: "/work/app".into(),
+        };
+        let mut list = servers();
+        list.push(McpServer {
+            name: "live".into(),
+            source: McpSource::User,
+            transport: McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "live-server".into()],
+                env: [("LIVE_KEY".to_string(), ENV_SECRET.to_string())].into(),
+            },
+            eager: true,
+        });
+        let (handed, left_out) = crate::mcp::hand_over_with_gateway(&list, Some(&launcher), true, &|_| None);
+        assert!(left_out.is_empty(), "{left_out:?}");
+
+        let (overrides, secrets) = server_overrides(&handed);
+        assert_eq!(
+            overrides,
+            [
+                "-c",
+                r#"mcp_servers.docs.url="https://example.com/mcp""#,
+                "-c",
+                r#"mcp_servers.docs.env_http_headers={ "Authorization" = "OCTET_MCP_SECRET_TOKEN_0" }"#,
+                "-c",
+                r#"mcp_servers.live.command="/opt/octet/octet""#,
+                "-c",
+                r#"mcp_servers.live.args=["__mcp-run","--home","/home/me/.octet","--source","user","live"]"#,
+                "-c",
+                r#"mcp_servers.octet-mcp.command="/opt/octet/octet""#,
+                "-c",
+                r#"mcp_servers.octet-mcp.args=["__mcp-gateway","--home","/home/me/.octet","--server","user:notes"]"#,
+            ]
+        );
+        assert_eq!(secrets, [("OCTET_MCP_SECRET_TOKEN_0".to_string(), HEADER_SECRET_VALUE.to_string())]);
+        let joined = overrides.join(" ");
+        assert!(!joined.contains(ENV_SECRET) && !joined.contains("LIVE_KEY"), "{joined}");
+    }
+
+    #[test]
     fn a_question_about_a_users_tool_is_the_users_to_answer() {
         let shared = Mutex::new(Shared::default());
         let ask = |server: &str| {
@@ -1686,6 +1737,9 @@ mod tests {
             omit_entrypoint: false,
             auto_compact_percent: None,
             fast_steer: false,
+            tool_search_api: false,
+            claude_tool_search: false,
+            mcp_tool_gateway: false,
         };
         assert!(thread_settings(&config).get("developerInstructions").is_none());
 
@@ -1848,6 +1902,9 @@ mod tests {
             omit_entrypoint: false,
             auto_compact_percent: None,
             fast_steer: false,
+            tool_search_api: false,
+            claude_tool_search: false,
+            mcp_tool_gateway: false,
         };
         assert!(thread_settings(&config).get("config").is_none());
         config.target.options.insert("extended_context".into(), json!(true));

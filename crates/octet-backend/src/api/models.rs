@@ -61,6 +61,18 @@ pub fn takes_effort(wire: Wire, model: &str) -> bool {
     }
 }
 
+/// Whether an Anthropic model supports native Tool Search (`defer_loading`
+/// with `tool_search_tool_bm25_20251119`): Claude 4.5 and newer (including
+/// 4.6+, 5+, Fable, Mythos), excluding older Claude 2.x / 3.x / 4.0 / 4.1.
+pub fn supports_anthropic_tool_search(model: &str) -> bool {
+    let id = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let old = id.starts_with("claude-3")
+        || id.starts_with("claude-2")
+        || ["-4-0", "-4-1", "-4-2025"].iter().any(|generation| id.contains(generation))
+        || id.ends_with("-4");
+    id.starts_with("claude") && !old
+}
+
 fn efforts(wire: Wire, model: &str) -> Vec<String> {
     if takes_effort(wire, model) {
         EFFORTS.iter().map(|level| level.to_string()).collect()
@@ -271,6 +283,40 @@ mod tests {
             "kimi-k2-turbo-preview",
         ] {
             assert!(!takes_effort(Wire::OpenAi, model), "{model}");
+        }
+    }
+
+    #[test]
+    fn anthropic_tool_search_support_follows_model_generation() {
+        for model in [
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-0",
+            "anthropic/claude-sonnet-4-5",
+        ] {
+            assert!(supports_anthropic_tool_search(model), "{model}");
+        }
+        for model in [
+            "claude-2.1",
+            "claude-3-haiku-20240307",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-7-sonnet-latest",
+            "claude-sonnet-4",
+            "claude-sonnet-4-0",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-1",
+            "gpt-5",
+            "gemini-2.5-pro",
+            "grok-4",
+        ] {
+            assert!(!supports_anthropic_tool_search(model), "{model}");
         }
     }
 

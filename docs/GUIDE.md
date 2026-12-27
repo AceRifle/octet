@@ -1853,8 +1853,8 @@ or an address on the web.
   octet mcp add docs --url https://example.com/mcp --header Authorization=...
   ```
 
-  A name can have letters, digits, `-` and `_`, 40 at most; `octet` is
-  taken. Adding one under a name that exists replaces it.
+  A name can have letters, digits, `-` and `_`, 40 at most; `octet` and
+  `octet-mcp` are taken. Adding one under a name that exists replaces it.
 - **A project's** are in the file `.mcp.json` in the project folder (the
   format Claude Code uses, so existing files work). A project's entry wins
   over yours of the same name. That file makes Octet start programs the
@@ -1863,10 +1863,12 @@ or an address on the web.
   project*, or `octet mcp trust` in its folder). The yes is for the project
   folder: later changes to its `.mcp.json` are not asked about again.
 - **Start on demand, or right away.** Stdio tool servers start lazily on
-  demand when a thread calls one of their tools, caching their tool list
-  (without any secrets) so the AI knows what is available without keeping
-  idle servers running. Switch on *Start right away* (`eager`) for a
-  server that should launch as soon as a thread starts.
+  demand when a thread calls one of their tools — for both vendor CLIs and
+  API-key threads — caching their tool list (without any secrets) so the AI
+  knows what is available without keeping idle servers running. Switch on
+  *Start right away* (`eager`) for a server that should launch as soon as a
+  thread starts. Computer Use tools are also omitted from threads
+  automatically while Computer Use is switched off.
 - **Switch one off** with its switch in the app, or
   `octet mcp disable <name>` (`enable` brings it back).
 - **Test one** with *Test*, or `octet mcp test <name>`: Octet starts it,
@@ -1923,6 +1925,27 @@ there.
   carries on without it.
 - Switching a server on or off, or allowing a project, reaches a thread
   when its AI program is next started, not in the middle of its work.
+
+**Experimental — on-demand tool loading.** Three opt-in switches under
+*Settings → Tool servers* (all off by default, marked experimental) reduce
+the number of tool definitions loaded into each prompt up front:
+
+- **Load tools on demand for API-key accounts** (`tool_search_api`): uses
+  Anthropic's native Tool Search (`defer_loading`) on supported Claude
+  models, falling back automatically to loading all tools up front if a
+  model or proxy refuses it. On OpenAI-compatible APIs it offers two small
+  search-and-call tools (`octet_find_tools` and `octet_call_tool`) so
+  secondary and MCP tools stay out of the prompt until needed, without
+  breaking prompt caching or approval cards.
+- **Always defer MCP tools in Claude Code** (`claude_tool_search`): passes
+  `ENABLE_TOOL_SEARCH=true` to Claude Code so MCP tool schemas load on
+  demand from the start rather than only above Claude Code's 10% threshold.
+- **On-demand tool gateway for other AI programs** (`mcp_tool_gateway`):
+  for Codex, Antigravity, Cursor, OpenCode, and other non-Claude CLIs,
+  switches Octet's own tools to on-demand search and folds non-eager stdio
+  tool servers into a single `octet-mcp` gateway (`mcp_search` /
+  `mcp_call`). Eager servers, servers on the web, and Claude Code stay
+  direct.
 
 None of this has been tried with the real programs or real keys yet.
 

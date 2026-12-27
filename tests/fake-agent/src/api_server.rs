@@ -36,6 +36,14 @@
 //! |             | answered `Browser said: …`                               |
 //! | `[ask <json>]` | calls Octet's own tool `ask` with that input (as the  |
 //! |             | cue above); its result is answered `Tool said: …`        |
+//! | `[tool-search-reject]` | (Anthropic) fails with 400 when `tools` uses  |
+//! |             | `tool_search_tool_bm25_20251119` or `defer_loading`      |
+//! | `[tool-search-anthropic:<tool>:<text>]` | (Anthropic) streams a        |
+//! |             | `server_tool_use` + `tool_search_tool_result` +          |
+//! |             | `tool_use` for `<tool>` with `{ "text": "<text>" }`      |
+//! | `[find-tools:<query>]` | calls `octet_find_tools` with `query`         |
+//! | `[call-deferred:<tool>:<text>]` | calls `octet_call_tool` for `<tool>` |
+//! |             | with `arguments: { "text": "<text>" }`                   |
 //!
 //! A request that carries tool results is answered with `<Tool> said: …`
 //! (or `… failed: …`); one without any tools is a request for a summary and
@@ -302,6 +310,7 @@ fn one_shot(body: &Value) -> bool {
 enum Plan {
     Say { text: String, slow: bool, prompt_tokens: u64 },
     Call(Vec<(String, Value)>),
+    ToolSearchAnthropic { tool: String, text: String },
     Fail(u16, Value),
 }
 
@@ -366,6 +375,20 @@ fn plan(wire: Wire, body: &Value, key: &str) -> Plan {
 
     let (_, message) = standing(&end.user_text);
     let message = newest_message(message).trim();
+    if wire == Wire::Anthropic
+        && message.contains("[tool-search-reject]")
+        && body["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["type"] == "tool_search_tool_bm25_20251119" || tool["defer_loading"] == true)
+        })
+    {
+        return Plan::Fail(
+            400,
+            json!({ "type": "error", "error": { "type": "invalid_request_error",
+                "message": "defer_loading is not supported for this model" } }),
+        );
+    }
     if let Some((agent, model, task)) = delegate_request(message) {
         let mut arguments = json!({ "prompt": task });
         if !agent.is_empty() {
@@ -413,6 +436,22 @@ fn plan(wire: Wire, body: &Value, key: &str) -> Plan {
         }
         found
     };
+    if wire == Wire::Anthropic {
+        if let Some((tool, text)) =
+            marked("[tool-search-anthropic:").first().and_then(|call| call.split_once(':'))
+        {
+            return Plan::ToolSearchAnthropic { tool: tool.trim().to_string(), text: text.to_string() };
+        }
+    }
+    if let Some(query) = marked("[find-tools:").first() {
+        return Plan::Call(vec![("octet_find_tools".into(), json!({ "query": query.trim() }))]);
+    }
+    if let Some((tool, text)) = marked("[call-deferred:").first().and_then(|call| call.split_once(':')) {
+        return Plan::Call(vec![(
+            "octet_call_tool".into(),
+            json!({ "name": tool.trim(), "arguments": { "text": text } }),
+        )]);
+    }
     let writes = marked("[write:");
     if !writes.is_empty() {
         return Plan::Call(
@@ -507,6 +546,10 @@ fn chat(mut stream: &TcpStream, wire: Wire, request: &Request) -> std::io::Resul
         }
         _ => Vec::new(),
     };
+    let tool_search_anthropic = match &plan {
+        Plan::ToolSearchAnthropic { tool, text } => Some((tool.clone(), text.clone())),
+        _ => None,
+    };
     let calls: Vec<(String, String, Value)> = match plan {
         Plan::Call(calls) => calls
             .into_iter()
@@ -528,6 +571,55 @@ fn chat(mut stream: &TcpStream, wire: Wire, request: &Request) -> std::io::Resul
                     "content": [], "model": body["model"], "stop_reason": null,
                     "usage": { "input_tokens": prompt_tokens, "output_tokens": 1 } } }),
             )?;
+            if let Some((tool, text)) = tool_search_anthropic {
+                let search_id = "srvtoolu_fake_1";
+                send(
+                    "content_block_start",
+                    json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "server_tool_use", "id": search_id,
+                            "name": "tool_search_tool_bm25", "input": {} } }),
+                )?;
+                let query_json = json!({ "query": tool, "limit": 5 }).to_string();
+                let (first, second) = halves(&query_json);
+                for half in [first, second] {
+                    send(
+                        "content_block_delta",
+                        json!({ "type": "content_block_delta", "index": 0,
+                            "delta": { "type": "input_json_delta", "partial_json": half } }),
+                    )?;
+                }
+                send("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }))?;
+                send(
+                    "content_block_start",
+                    json!({ "type": "content_block_start", "index": 1,
+                        "content_block": { "type": "tool_search_tool_result", "tool_use_id": search_id,
+                            "content": { "type": "tool_search_tool_search_result",
+                                "tool_references": [{ "type": "tool_reference", "tool_name": tool }] } } }),
+                )?;
+                send("content_block_stop", json!({ "type": "content_block_stop", "index": 1 }))?;
+                let call_id = format!("fakecall_{}", CALLS.fetch_add(1, Ordering::Relaxed));
+                send(
+                    "content_block_start",
+                    json!({ "type": "content_block_start", "index": 2,
+                        "content_block": { "type": "tool_use", "id": call_id, "name": tool, "input": {} } }),
+                )?;
+                let input_json = json!({ "text": text }).to_string();
+                let (first, second) = halves(&input_json);
+                for half in [first, second] {
+                    send(
+                        "content_block_delta",
+                        json!({ "type": "content_block_delta", "index": 2,
+                            "delta": { "type": "input_json_delta", "partial_json": half } }),
+                    )?;
+                }
+                send("content_block_stop", json!({ "type": "content_block_stop", "index": 2 }))?;
+                send(
+                    "message_delta",
+                    json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null },
+                        "usage": { "output_tokens": 7 } }),
+                )?;
+                return send("message_stop", json!({ "type": "message_stop" }));
+            }
             let mut index = 0;
             if !pieces.is_empty() {
                 send(

@@ -317,7 +317,10 @@ pub struct Welcome {
 ///   sandboxed desktop backends (`Settings::computer_use`,
 ///   `Request::ComputerStatus` and the rest, `Notification::ComputerState`,
 ///   `ComputerFrame`, `ComputerAlert`)
-pub const CAPABILITIES: [&str; 66] = [
+/// - `tool_search`: opt-in experimental on-demand tool loading settings, synced
+///   across Connect with per-machine override support (`Settings::tool_search_api`,
+///   `Settings::claude_tool_search`, `Settings::mcp_tool_gateway`)
+pub const CAPABILITIES: [&str; 67] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -384,6 +387,7 @@ pub const CAPABILITIES: [&str; 66] = [
     "remote_delegate",
     "voice_cleanup",
     "computer_use",
+    "tool_search",
 ];
 
 /// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
@@ -4008,6 +4012,23 @@ pub struct Settings {
     /// (capability `computer_use`). Strictly per-machine, never shared across Connect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computer_excluded_apps: Vec<String>,
+    /// Load non-core Octet tools and user MCP tools on demand for API-key
+    /// accounts (native Anthropic `defer_loading` on Anthropic API; built-in
+    /// `octet_find_tools` / `octet_call_tool` on OpenAI-compatible APIs).
+    /// Experimental, off by default, shared across Connect (capability `tool_search`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_search_api: bool,
+    /// Set `ENABLE_TOOL_SEARCH=true` for Claude Code sessions so MCP tools
+    /// defer immediately rather than waiting for the 10% context threshold.
+    /// Experimental, off by default, shared across Connect (capability `tool_search`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claude_tool_search: bool,
+    /// Defer non-core Octet tools (`octet __mcp --deferred`) and non-eager
+    /// stdio user MCP servers (`octet __mcp-gateway` under server name
+    /// `octet-mcp`) for non-Claude, non-API CLIs (Codex and ACP CLIs).
+    /// Experimental, off by default, shared across Connect (capability `tool_search`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mcp_tool_gateway: bool,
 }
 
 /// How file diffs are laid out in the app (`Settings::diff_layout`).
@@ -4227,6 +4248,9 @@ impl Default for Settings {
             computer_use_remote: false,
             computer_use_mode: ComputerMode::Scoped,
             computer_excluded_apps: Vec::new(),
+            tool_search_api: false,
+            claude_tool_search: false,
+            mcp_tool_gateway: false,
         }
     }
 }
@@ -6328,6 +6352,19 @@ pub struct RunnerConfig {
     /// (capability `hard_queue`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub helpers_busy: bool,
+    /// Whether Computer Use is enabled on this machine (`Settings::computer_use`),
+    /// so toggling it restarts idle backends on the next turn.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub computer_use: bool,
+    /// On-demand tool loading for API-key accounts (`Settings::tool_search_api`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_search_api: bool,
+    /// Immediate MCP tool search in Claude Code (`Settings::claude_tool_search`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claude_tool_search: bool,
+    /// On-demand tool gateway for Codex and ACP CLIs (`Settings::mcp_tool_gateway`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mcp_tool_gateway: bool,
 }
 
 /// The part of an account a runner needs.
@@ -7704,7 +7741,8 @@ mod tests {
                 "notify_user",
                 "remote_delegate",
                 "voice_cleanup",
-                "computer_use"
+                "computer_use",
+                "tool_search"
             ])
         );
 
@@ -10288,5 +10326,64 @@ mod tests {
             let back: Notification = serde_json::from_value(serialized.clone()).unwrap();
             assert_eq!(written(&back), serialized);
         }
+    }
+
+    #[test]
+    fn tool_search_settings_and_runner_config_serde_defaults_and_round_trip() {
+        let settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert!(!settings.tool_search_api);
+        assert!(!settings.claude_tool_search);
+        assert!(!settings.mcp_tool_gateway);
+
+        let serialized = serde_json::to_value(&settings).unwrap();
+        for key in ["tool_search_api", "claude_tool_search", "mcp_tool_gateway"] {
+            assert!(serialized.get(key).is_none(), "{key} should be omitted when false");
+        }
+
+        let enabled = Settings {
+            tool_search_api: true,
+            claude_tool_search: true,
+            mcp_tool_gateway: true,
+            ..Settings::default()
+        };
+        let serialized_enabled = serde_json::to_value(&enabled).unwrap();
+        for key in ["tool_search_api", "claude_tool_search", "mcp_tool_gateway"] {
+            assert_eq!(serialized_enabled[key], json!(true), "{key}");
+        }
+        let round_trip: Settings = serde_json::from_value(serialized_enabled).unwrap();
+        assert!(round_trip.tool_search_api);
+        assert!(round_trip.claude_tool_search);
+        assert!(round_trip.mcp_tool_gateway);
+
+        let runner: RunnerConfig = serde_json::from_value(json!({
+            "thread": "t1",
+            "project_dir": "/work/app",
+            "target": { "provider": "codex", "model": "gpt-5" }
+        }))
+        .unwrap();
+        assert!(!runner.computer_use);
+        assert!(!runner.tool_search_api);
+        assert!(!runner.claude_tool_search);
+        assert!(!runner.mcp_tool_gateway);
+
+        let serialized_runner = serde_json::to_value(&runner).unwrap();
+        for key in ["computer_use", "tool_search_api", "claude_tool_search", "mcp_tool_gateway"] {
+            assert!(serialized_runner.get(key).is_none(), "{key} should be omitted when false");
+        }
+
+        let mut runner_enabled = runner;
+        runner_enabled.computer_use = true;
+        runner_enabled.tool_search_api = true;
+        runner_enabled.claude_tool_search = true;
+        runner_enabled.mcp_tool_gateway = true;
+        let serialized_runner_enabled = serde_json::to_value(&runner_enabled).unwrap();
+        for key in ["computer_use", "tool_search_api", "claude_tool_search", "mcp_tool_gateway"] {
+            assert_eq!(serialized_runner_enabled[key], json!(true), "{key}");
+        }
+        let runner_round_trip: RunnerConfig = serde_json::from_value(serialized_runner_enabled).unwrap();
+        assert!(runner_round_trip.computer_use);
+        assert!(runner_round_trip.tool_search_api);
+        assert!(runner_round_trip.claude_tool_search);
+        assert!(runner_round_trip.mcp_tool_gateway);
     }
 }

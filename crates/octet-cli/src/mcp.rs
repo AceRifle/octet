@@ -81,7 +81,8 @@ pub(crate) struct RunningTarget {
 pub(crate) type Running = Arc<Mutex<HashMap<String, RunningTarget>>>;
 
 /// `delegate` says whether the tool for starting sub-agents is offered.
-pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> {
+/// `deferred` advertises only core Octet tools plus `tool_search` and `tool_call`.
+pub async fn serve(paths: &Paths, thread: String, delegate: bool, deferred: bool) -> Result<()> {
     let (out, mut outgoing) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -111,21 +112,8 @@ pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> 
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let mut tools = vec![skill_tool(paths, &thread).await];
-                if delegate {
-                    tools.push(delegate_tool(paths, &thread).await);
-                }
-                tools.extend(browser_tools());
-                if has_servers(paths, &thread).await {
-                    tools.extend(server_tools());
-                }
-                // Always: a secret added while the program runs must be
-                // usable, and its list of tools is fixed when it starts.
-                tools.extend(secret_tools());
-                tools.push(ask_tool());
-                tools.push(notify_user_tool());
-                tools.extend(crate::mcp_threads::thread_tools(thread_is_read_only(paths, &thread).await));
-                tools.extend(computer_tools());
+                let (core_tools, deferred_tools) = full_tools(paths, &thread, delegate).await;
+                let tools = build_tool_list(core_tools, deferred_tools, deferred);
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => {
@@ -151,6 +139,258 @@ pub async fn serve(paths: &Paths, thread: String, delegate: bool) -> Result<()> 
     let left: Vec<RunningTarget> = lock(&running).drain().map(|(_, target)| target).collect();
     stop(paths, left).await;
     Ok(())
+}
+
+/// Whether Computer Use is enabled in the engine's settings.
+async fn computer_use_enabled(paths: &Paths) -> bool {
+    let found = async {
+        let (client, _) = octet_engine::connect(paths).await?;
+        anyhow::Ok(client.settings().await?.computer_use)
+    };
+    found.await.unwrap_or(false)
+}
+
+/// Partition Octet's own tools for this thread into always-eager `core_tools`
+/// (`skill`, `ask`, `notify_user`) and on-demand `deferred_tools`.
+async fn full_tools(paths: &Paths, thread: &str, delegate: bool) -> (Vec<Value>, Vec<Value>) {
+    let core_tools = vec![skill_tool(paths, thread).await, ask_tool(), notify_user_tool()];
+    let mut deferred_tools = Vec::new();
+    if delegate {
+        deferred_tools.push(delegate_tool(paths, thread).await);
+    }
+    deferred_tools.extend(browser_tools());
+    if has_servers(paths, thread).await {
+        deferred_tools.extend(server_tools());
+    }
+    // Always: a secret added while the program runs must be
+    // usable, and its list of tools is fixed when it starts.
+    deferred_tools.extend(secret_tools());
+    deferred_tools.extend(crate::mcp_threads::thread_tools(thread_is_read_only(paths, thread).await));
+    if computer_use_enabled(paths).await {
+        deferred_tools.extend(computer_tools());
+    }
+    (core_tools, deferred_tools)
+}
+
+/// Assemble the `tools/list` response for either eager (`deferred == false`) or
+/// deferred (`deferred == true`) mode.
+fn build_tool_list(core_tools: Vec<Value>, deferred_tools: Vec<Value>, deferred: bool) -> Vec<Value> {
+    if deferred {
+        let mut tools = core_tools;
+        tools.push(tool_search_tool(&deferred_tools));
+        tools.push(tool_call_tool());
+        return tools;
+    }
+    // Preserve exact existing order: `skill`, optional `delegate`, `browser_*`,
+    // optional `server_*`, `secret_*`, `ask`, `notify_user`, `thread_*`, optional `computer_*`.
+    let mut core_iter = core_tools.into_iter();
+    let mut tools = Vec::new();
+    if let Some(skill) = core_iter.next() {
+        tools.push(skill);
+    }
+    let rest_core: Vec<Value> = core_iter.collect();
+    let mut inserted_core = false;
+    for tool in deferred_tools {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if !inserted_core
+            && (octet_backend::THREAD_TOOLS.contains(&name) || octet_backend::COMPUTER_TOOLS.contains(&name))
+        {
+            tools.extend(rest_core.iter().cloned());
+            inserted_core = true;
+        }
+        tools.push(tool);
+    }
+    if !inserted_core {
+        tools.extend(rest_core);
+    }
+    tools
+}
+
+fn deferred_categories_summary(deferred_tools: &[Value]) -> String {
+    let names: Vec<&str> = deferred_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    let mut parts = Vec::new();
+    if names.contains(&octet_backend::DELEGATE_TOOL) {
+        parts.push("delegate".to_string());
+    }
+    let browser_count = names.iter().filter(|n| octet_backend::BROWSER_TOOLS.contains(n)).count();
+    if browser_count > 0 {
+        parts.push(format!("browser ({browser_count})"));
+    }
+    let thread_count = names.iter().filter(|n| octet_backend::THREAD_TOOLS.contains(n)).count();
+    if thread_count > 0 {
+        parts.push(format!("threads ({thread_count})"));
+    }
+    let secret_count = names.iter().filter(|n| octet_backend::SECRET_TOOLS.contains(n)).count();
+    if secret_count > 0 {
+        parts.push(format!("secrets ({secret_count})"));
+    }
+    let server_count = names.iter().filter(|n| octet_backend::SERVER_TOOLS.contains(n)).count();
+    if server_count > 0 {
+        parts.push(format!("servers ({server_count})"));
+    }
+    let computer_count = names.iter().filter(|n| octet_backend::COMPUTER_TOOLS.contains(n)).count();
+    if computer_count > 0 {
+        parts.push(format!("computer ({computer_count})"));
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn tool_search_tool(deferred_tools: &[Value]) -> Value {
+    let categories = deferred_categories_summary(deferred_tools);
+    json!({
+        "name": octet_backend::TOOL_SEARCH_TOOL,
+        "title": "Search Octet tools",
+        "description": format!(
+            "Search Octet's deferred tools ({categories}) and inspect their full input schemas before \
+             calling them via `tool_call`. Pass `query: \"*\"` to list all available deferred Octet tools."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords to match against Octet tool names, descriptions, and parameters. Pass \"*\" to list all."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "Optional, 5 when left out (1 to 10). Maximum number of matching tools to return."
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Search Octet tools",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn tool_call_tool() -> Value {
+    json!({
+        "name": octet_backend::TOOL_CALL_TOOL,
+        "title": "Call an Octet tool",
+        "description": "Invoke one of Octet's own deferred tools discovered via `tool_search`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Exact name of the Octet tool to invoke (from `tool_search`)."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "Optional JSON object of arguments matching the tool's `inputSchema`."
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Call an Octet tool",
+            "destructiveHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
+fn is_direct_octet_tool(name: &str) -> bool {
+    name == octet_backend::SKILL_TOOL
+        || name == octet_backend::DELEGATE_TOOL
+        || name == octet_backend::ASK_TOOL
+        || name == octet_backend::NOTIFY_USER_TOOL
+        || octet_backend::BROWSER_TOOLS.contains(&name)
+        || octet_backend::COMPUTER_TOOLS.contains(&name)
+        || octet_backend::SERVER_TOOLS.contains(&name)
+        || octet_backend::SECRET_TOOLS.contains(&name)
+        || octet_backend::THREAD_TOOLS.contains(&name)
+}
+
+fn search_deferred_tools(deferred_tools: &[Value], query: &str, limit: usize) -> Vec<Value> {
+    let limit = limit.clamp(1, 10);
+    let trimmed = query.trim().to_ascii_lowercase();
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let project = |tool: &Value| {
+        json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "inputSchema": tool["inputSchema"],
+        })
+    };
+
+    if trimmed.is_empty() || trimmed == "*" || tokens.is_empty() {
+        return deferred_tools.iter().take(limit).map(project).collect();
+    }
+
+    let mut scored: Vec<(u32, usize, &Value)> = deferred_tools
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tool)| {
+            let name = tool["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let desc = tool["description"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let segments: Vec<&str> = name.split('_').filter(|s| !s.is_empty()).collect();
+            let props: Vec<String> = tool["inputSchema"]["properties"]
+                .as_object()
+                .map(|m| m.keys().map(|k| k.to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+
+            let mut score = 0u32;
+            if name == trimmed {
+                score += 100;
+            } else if name.contains(&trimmed) {
+                score += 40;
+            }
+            for token in &tokens {
+                if segments.iter().any(|seg| seg == token) {
+                    score += 25;
+                } else if name.contains(token.as_str()) {
+                    score += 15;
+                }
+                if props.iter().any(|p| p.contains(token.as_str())) {
+                    score += 8;
+                }
+                if desc.contains(token.as_str()) {
+                    score += 5;
+                }
+            }
+            (score > 0).then_some((score, idx, tool))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, tool)| project(tool)).collect()
+}
+
+fn parse_tool_call_args(arguments: &Value) -> Result<(String, Value)> {
+    let Some(name) = arguments["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!("Pass the Octet tool name as `name`.");
+    };
+    if name == octet_backend::TOOL_SEARCH_TOOL || name == octet_backend::TOOL_CALL_TOOL {
+        bail!("`tool_call` cannot invoke `{name}` recursively.");
+    }
+    if !is_direct_octet_tool(name) {
+        bail!("Octet has no tool called `{name}`.");
+    }
+    let inner_args = match arguments.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(obj @ Value::Object(_)) => obj.clone(),
+        Some(_) => bail!("`arguments` must be a JSON object."),
+    };
+    Ok((name.to_string(), inner_args))
 }
 
 pub(crate) fn lock(running: &Running) -> std::sync::MutexGuard<'_, HashMap<String, RunningTarget>> {
@@ -985,106 +1225,142 @@ async fn call(
     out: &Out,
 ) -> Value {
     let outcome = async {
-        let arguments = &params["arguments"];
-        let text = |name: &str| {
-            arguments[name].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
-        };
-        if params["name"] == octet_backend::SKILL_TOOL {
-            return Ok((load_skill(paths, thread, text("name")).await?, false));
-        }
-        if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::BROWSER_TOOLS.contains(name))
-        {
-            // The engine decides, asks the user when that is needed, and
-            // does it: this only passes the call on, as it came.
-            let (client, _) = octet_engine::connect(paths).await?;
-            return client.browser_tool(thread, tool, arguments.clone()).await;
-        }
-        if let Some(tool) =
-            params["name"].as_str().filter(|name| octet_backend::COMPUTER_TOOLS.contains(name))
-        {
-            // The engine enforces opt-in, exclusions, per-app approval, lock
-            // ownership, and untrusted output wrapping: this only passes the
-            // call on, as it came.
-            let (client, _) = octet_engine::connect(paths).await?;
-            return client.computer_tool(thread, tool, arguments.clone()).await;
-        }
-        if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::SERVER_TOOLS.contains(name))
-        {
-            // The engine asks the person and uses the key itself: this only
-            // passes the call on, as it came.
-            let (client, _) = octet_engine::connect(paths).await?;
-            return client.server_tool(thread, tool, arguments.clone()).await;
-        }
-        if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::SECRET_TOOLS.contains(name))
-        {
-            // The engine asks the person, runs the command with the values
-            // and cleans what it printed: this only passes the call on.
-            let (client, _) = octet_engine::connect(paths).await?;
-            return client.secret_tool(thread, tool, arguments.clone()).await;
-        }
-        if params["name"] == octet_backend::ASK_TOOL {
-            // The engine checks the questions, shows them and gives the
-            // answer back: this only passes the call on, as it came.
-            let (client, _) = octet_engine::connect(paths).await?;
-            return client.ask_tool(thread, arguments.clone()).await;
-        }
-        if params["name"] == octet_backend::NOTIFY_USER_TOOL {
-            let Some(message) = text("message") else {
-                bail!("A notification needs a message: pass it as `message`.");
-            };
-            let title = text("title");
-            let urgent = arguments["urgent"].as_bool().unwrap_or(false);
-            let (client, _) = octet_engine::connect(paths).await?;
-            client.notify_user(thread, title.as_deref(), &message, urgent).await?;
-            return Ok(("Notification sent to the user.".into(), false));
-        }
-        if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::THREAD_TOOLS.contains(name))
-        {
-            return crate::mcp_threads::call_thread_tool(paths, thread, tool, params, id, running, out).await;
-        }
-        if params["name"] != octet_backend::DELEGATE_TOOL {
-            bail!("Octet has no tool called {}.", params["name"]);
-        }
-        if !delegate {
-            bail!("This thread cannot start sub-agents.");
-        }
-        let Some(prompt) = text("prompt") else { bail!("A sub-agent needs a task: pass it as `prompt`.") };
-        let progress = params["_meta"]["progressToken"].clone();
-
-        if let Some(wanted_machine) = text("machine") {
-            if let Some(remote) = crate::reach::connect_machine(paths, &wanted_machine, false).await? {
-                return delegate_remote(
-                    paths,
-                    thread,
-                    remote,
-                    text("agent"),
-                    text("model"),
-                    text("effort"),
-                    text("project_dir"),
-                    &prompt,
-                    id,
-                    &progress,
-                    running,
-                    out,
-                )
-                .await;
+        if params["name"] == octet_backend::TOOL_SEARCH_TOOL {
+            let arguments = &params["arguments"];
+            let query = arguments["query"].as_str().unwrap_or("");
+            let limit = arguments["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+            let (_, deferred_tools) = full_tools(paths, thread, delegate).await;
+            let matches = search_deferred_tools(&deferred_tools, query, limit);
+            if matches.is_empty() {
+                let categories = deferred_categories_summary(&deferred_tools);
+                return Ok((
+                    format!(
+                        "No deferred Octet tools matched `{}`. Available categories: {categories}.",
+                        query.trim()
+                    ),
+                    false,
+                ));
             }
+            let body = serde_json::to_string_pretty(&json!({
+                "tools": matches,
+                "total_deferred": deferred_tools.len(),
+            }))?;
+            return Ok((body, false));
         }
-
-        let (client, mut notifications) = octet_engine::connect(paths).await?;
-        let child =
-            client.delegate(thread, text("agent"), text("model"), text("effort"), &prompt).await?.meta.id;
-        let key = id.to_string();
-        lock(running).insert(key.clone(), RunningTarget { thread: child.clone(), machine: None });
-        let report = watch(paths, client, &mut notifications, &child, &progress, out).await;
-        lock(running).remove(&key);
-        report
+        if params["name"] == octet_backend::TOOL_CALL_TOOL {
+            let (target_name, target_args) = parse_tool_call_args(&params["arguments"])?;
+            let forwarded = json!({
+                "name": target_name,
+                "arguments": target_args,
+                "_meta": params["_meta"],
+            });
+            return call_direct(paths, thread, delegate, &forwarded, id, running, out).await;
+        }
+        call_direct(paths, thread, delegate, params, id, running, out).await
     };
     let (text, failed) = match outcome.await {
         Ok(report) => report,
         Err(err) => (format!("{err:#}"), true),
     };
     json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
+}
+
+async fn call_direct(
+    paths: &Paths,
+    thread: &str,
+    delegate: bool,
+    params: &Value,
+    id: &Value,
+    running: &Running,
+    out: &Out,
+) -> Result<(String, bool)> {
+    let arguments = &params["arguments"];
+    let text = |name: &str| {
+        arguments[name].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+    };
+    if params["name"] == octet_backend::SKILL_TOOL {
+        return Ok((load_skill(paths, thread, text("name")).await?, false));
+    }
+    if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::BROWSER_TOOLS.contains(name)) {
+        // The engine decides, asks the user when that is needed, and
+        // does it: this only passes the call on, as it came.
+        let (client, _) = octet_engine::connect(paths).await?;
+        return client.browser_tool(thread, tool, arguments.clone()).await;
+    }
+    if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::COMPUTER_TOOLS.contains(name)) {
+        // The engine enforces opt-in, exclusions, per-app approval, lock
+        // ownership, and untrusted output wrapping: this only passes the
+        // call on, as it came.
+        let (client, _) = octet_engine::connect(paths).await?;
+        return client.computer_tool(thread, tool, arguments.clone()).await;
+    }
+    if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::SERVER_TOOLS.contains(name)) {
+        // The engine asks the person and uses the key itself: this only
+        // passes the call on, as it came.
+        let (client, _) = octet_engine::connect(paths).await?;
+        return client.server_tool(thread, tool, arguments.clone()).await;
+    }
+    if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::SECRET_TOOLS.contains(name)) {
+        // The engine asks the person, runs the command with the values
+        // and cleans what it printed: this only passes the call on.
+        let (client, _) = octet_engine::connect(paths).await?;
+        return client.secret_tool(thread, tool, arguments.clone()).await;
+    }
+    if params["name"] == octet_backend::ASK_TOOL {
+        // The engine checks the questions, shows them and gives the
+        // answer back: this only passes the call on, as it came.
+        let (client, _) = octet_engine::connect(paths).await?;
+        return client.ask_tool(thread, arguments.clone()).await;
+    }
+    if params["name"] == octet_backend::NOTIFY_USER_TOOL {
+        let Some(message) = text("message") else {
+            bail!("A notification needs a message: pass it as `message`.");
+        };
+        let title = text("title");
+        let urgent = arguments["urgent"].as_bool().unwrap_or(false);
+        let (client, _) = octet_engine::connect(paths).await?;
+        client.notify_user(thread, title.as_deref(), &message, urgent).await?;
+        return Ok(("Notification sent to the user.".into(), false));
+    }
+    if let Some(tool) = params["name"].as_str().filter(|name| octet_backend::THREAD_TOOLS.contains(name)) {
+        return crate::mcp_threads::call_thread_tool(paths, thread, tool, params, id, running, out).await;
+    }
+    if params["name"] != octet_backend::DELEGATE_TOOL {
+        bail!("Octet has no tool called {}.", params["name"]);
+    }
+    if !delegate {
+        bail!("This thread cannot start sub-agents.");
+    }
+    let Some(prompt) = text("prompt") else { bail!("A sub-agent needs a task: pass it as `prompt`.") };
+    let progress = params["_meta"]["progressToken"].clone();
+
+    if let Some(wanted_machine) = text("machine") {
+        if let Some(remote) = crate::reach::connect_machine(paths, &wanted_machine, false).await? {
+            return delegate_remote(
+                paths,
+                thread,
+                remote,
+                text("agent"),
+                text("model"),
+                text("effort"),
+                text("project_dir"),
+                &prompt,
+                id,
+                &progress,
+                running,
+                out,
+            )
+            .await;
+        }
+    }
+
+    let (client, mut notifications) = octet_engine::connect(paths).await?;
+    let child = client.delegate(thread, text("agent"), text("model"), text("effort"), &prompt).await?.meta.id;
+    let key = id.to_string();
+    lock(running).insert(key.clone(), RunningTarget { thread: child.clone(), machine: None });
+    let report = watch(paths, client, &mut notifications, &child, &progress, out).await;
+    lock(running).remove(&key);
+    report
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2317,5 +2593,90 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("security-reviewer: Reviews changes for vulnerabilities"), "{err}");
+    }
+
+    #[test]
+    fn deferred_tool_list_shape_search_and_tool_call_validation() {
+        let core = vec![
+            json!({ "name": octet_backend::SKILL_TOOL, "description": "Load a skill", "inputSchema": { "type": "object" } }),
+            ask_tool(),
+            notify_user_tool(),
+        ];
+        let mut deferred = vec![delegate_tool_schema("Start a sub-agent".into())];
+        deferred.extend(browser_tools());
+        deferred.extend(secret_tools());
+        deferred.extend(crate::mcp_threads::thread_tools(false));
+        // Note: computer_tools omitted (simulating computer_use == false) and server_tools omitted.
+
+        // 1. Deferred mode advertises ONLY skill, ask, notify_user, tool_search, tool_call.
+        let deferred_list = build_tool_list(core.clone(), deferred.clone(), true);
+        let deferred_names: Vec<&str> = deferred_list.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            deferred_names,
+            vec![
+                octet_backend::SKILL_TOOL,
+                octet_backend::ASK_TOOL,
+                octet_backend::NOTIFY_USER_TOOL,
+                octet_backend::TOOL_SEARCH_TOOL,
+                octet_backend::TOOL_CALL_TOOL,
+            ]
+        );
+        let search_desc = deferred_list[3]["description"].as_str().unwrap();
+        assert!(search_desc.contains("delegate"), "{search_desc}");
+        assert!(search_desc.contains("browser (9)"), "{search_desc}");
+        assert!(search_desc.contains("threads (6)"), "{search_desc}");
+        assert!(search_desc.contains("secrets (2)"), "{search_desc}");
+        assert!(!search_desc.contains("servers"), "{search_desc}");
+        assert!(!search_desc.contains("computer"), "{search_desc}");
+
+        // 2. Eager mode preserves exact existing order and omits computer_* when absent.
+        let eager_list = build_tool_list(core, deferred.clone(), false);
+        let eager_names: Vec<&str> = eager_list.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(eager_names[0], "skill");
+        assert_eq!(eager_names[1], "delegate");
+        assert_eq!(eager_names[2], "browser_open");
+        let ask_pos = eager_names.iter().position(|n| *n == "ask").unwrap();
+        let notify_pos = eager_names.iter().position(|n| *n == "notify_user").unwrap();
+        let secret_run_pos = eager_names.iter().position(|n| *n == "secret_run").unwrap();
+        let thread_list_pos = eager_names.iter().position(|n| *n == "thread_list").unwrap();
+        assert!(secret_run_pos < ask_pos && ask_pos + 1 == notify_pos && notify_pos < thread_list_pos);
+        assert!(!eager_names.iter().any(|n| n.starts_with("computer_")));
+
+        // 3. Keyword search ranks exact/segment matches first and supports "*" listing.
+        let exact = search_deferred_tools(&deferred, "browser_snapshot", 5);
+        assert_eq!(exact[0]["name"], "browser_snapshot");
+        assert!(exact[0]["inputSchema"]["properties"].get("screenshot").is_some());
+
+        let prop_match = search_deferred_tools(&deferred, "timeout_secs", 5);
+        assert!(prop_match.iter().any(|t| t["name"] == "secret_run"), "{prop_match:?}");
+
+        let wildcard = search_deferred_tools(&deferred, "*", 4);
+        assert_eq!(wildcard.len(), 4);
+        assert_eq!(wildcard[0]["name"], "delegate");
+
+        let capped = search_deferred_tools(&deferred, "*", 50);
+        assert_eq!(capped.len(), 10);
+
+        // 4. tool_call argument validation & strict scoping to Octet's own tools.
+        let (name, args) = parse_tool_call_args(&json!({ "name": "browser_tabs" })).unwrap();
+        assert_eq!(name, "browser_tabs");
+        assert_eq!(args, json!({}));
+
+        let (name, args) = parse_tool_call_args(
+            &json!({ "name": "browser_open", "arguments": { "url": "http://localhost:3000" } }),
+        )
+        .unwrap();
+        assert_eq!(name, "browser_open");
+        assert_eq!(args, json!({ "url": "http://localhost:3000" }));
+
+        assert!(parse_tool_call_args(&json!({})).is_err());
+        assert!(parse_tool_call_args(&json!({ "name": "   " })).is_err());
+        assert!(parse_tool_call_args(&json!({ "name": "tool_search" })).is_err());
+        assert!(parse_tool_call_args(&json!({ "name": "tool_call" })).is_err());
+        assert!(parse_tool_call_args(&json!({ "name": "mcp_call" })).is_err());
+        assert!(parse_tool_call_args(&json!({ "name": "unknown_tool" })).is_err());
+        assert!(
+            parse_tool_call_args(&json!({ "name": "browser_open", "arguments": "not-an-object" })).is_err()
+        );
     }
 }

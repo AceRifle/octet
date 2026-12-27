@@ -235,6 +235,9 @@ enum Command {
         /// runner only ever started this for threads that may delegate.
         #[arg(long, action = clap::ArgAction::Set)]
         delegate: Option<bool>,
+        /// Defer non-core Octet tools behind `tool_search` and `tool_call`.
+        #[arg(long)]
+        deferred: bool,
     },
     /// One of your own tool servers, started for the AI's program
     /// (started automatically).
@@ -250,6 +253,19 @@ enum Command {
         #[arg(long)]
         home: Option<PathBuf>,
         name: String,
+    },
+    /// On-demand gateway for non-eager stdio user tool servers (started automatically).
+    #[command(name = "__mcp-gateway", hide = true)]
+    McpGateway {
+        /// Octet's home folder, when it is not the default one.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// The project folder, when any gateway server comes from a project's `.mcp.json`.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Servers to expose, each formatted as `user:<name>` or `project:<name>`.
+        #[arg(long = "server")]
+        servers: Vec<String>,
     },
     /// Octet Connect itself, on the computer it runs on (started by
     /// `octet connect start`).
@@ -457,6 +473,7 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
         Command::Confined { .. } => Some("__confined"),
         Command::ToolServer { .. } => Some("__mcp"),
         Command::RunToolServer { .. } => Some("__mcp-run"),
+        Command::McpGateway { .. } => Some("__mcp-gateway"),
         Command::HubProcess => Some("__hub"),
         Command::LinkProcess => Some("__link"),
         Command::Transcribe { .. } => Some("__transcribe"),
@@ -511,6 +528,11 @@ fn dispatch(paths: &Paths, cli: Cli) -> Result<Outcome> {
         Some(Command::StatusLine { file }) => {
             let taken = octet_backend::agy_status::take(&file, std::io::stdin().lock()).is_ok();
             Ok(Outcome::Exit(u8::from(!taken)))
+        }
+        Some(Command::McpGateway { home, project, servers }) => {
+            let paths = home.map_or_else(|| paths.clone(), Paths::at);
+            let code = servers::gateway(&paths, project.as_deref(), &servers).clamp(0, 255) as u8;
+            Ok(Outcome::Exit(code))
         }
         // The sound comes in on the input and the text goes out on the
         // output; nothing else is written there, and no engine is involved.
@@ -649,9 +671,9 @@ fn command_future(
             }
             Ok(Outcome::Exit(0))
         }),
-        Some(Command::ToolServer { thread, home, delegate }) => Box::pin(async move {
+        Some(Command::ToolServer { thread, home, delegate, deferred }) => Box::pin(async move {
             let paths = home.map_or_else(|| paths.clone(), Paths::at);
-            done(mcp::serve(&paths, thread, delegate.unwrap_or(true)).await)
+            done(mcp::serve(&paths, thread, delegate.unwrap_or(true), deferred).await)
         }),
         Some(Command::RunToolServer { source, project, home, name }) => Box::pin(async move {
             let paths = home.map_or_else(|| paths.clone(), Paths::at);
@@ -694,6 +716,7 @@ fn command_future(
             | Command::Transcribe { .. }
             | Command::GuardHook { .. }
             | Command::StatusLine { .. }
+            | Command::McpGateway { .. }
             | Command::Confined { .. },
         ) => unreachable!(),
     }

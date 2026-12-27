@@ -93,6 +93,9 @@ const SWITCHES: Record<string, string> = {
   side_question_target: "your default model for side questions",
   favorite_models: "your favorite models",
   resize_images: "the switch “Resize large pasted images”",
+  tool_search_api: "the switch “Load tools on demand for API-key accounts”",
+  claude_tool_search: "the switch “Always defer MCP tools in Claude Code”",
+  mcp_tool_gateway: "the switch “On-demand tool gateway for other AI programs”",
 };
 
 /** Every shared setting name and its plain-language label, for per-machine override controls. */

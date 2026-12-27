@@ -17,6 +17,9 @@ pub struct ToolDef {
     pub description: String,
     /// JSON schema of the tool's input.
     pub schema: Value,
+    /// When `true` and native Anthropic tool search is active, the tool is
+    /// advertised with `"defer_loading": true`.
+    pub deferred: bool,
 }
 
 /// One request to the model.
@@ -26,6 +29,8 @@ pub struct Ask<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
     pub tools: &'a [ToolDef],
+    /// Whether to enable Anthropic's native BM25 tool search for deferred tools.
+    pub anthropic_tool_search: bool,
 }
 
 /// A piece of the answer, as it streams in.
@@ -46,6 +51,8 @@ pub enum Stop {
     Length,
     /// The service declined to answer.
     Refused,
+    /// Anthropic paused the turn while server-side tools finish.
+    PauseTurn,
 }
 
 /// A whole answer, once its stream has ended.

@@ -7,6 +7,8 @@ import { folderName } from "../lib/format";
 import { serverInput, serverSource, type Pair, type ServerKind } from "../lib/mcp";
 import { LOCAL_ONLY, LOCAL_ONLY_ABOUT, offersLocalSwitch, takesPart, TOOL_SERVERS_SEALED } from "../lib/shared";
 import {
+  can,
+  changeSettings,
   loadToolServers,
   removeToolServer,
   saveToolServer,
@@ -18,9 +20,18 @@ import {
   useStore,
 } from "../lib/store";
 import { atTheComputer, TOOL_SERVERS_ON_A_COMPUTER } from "../lib/phone";
+import {
+  CLAUDE_TOOL_SEARCH_TITLE,
+  claudeToolSearchOn,
+  MCP_TOOL_GATEWAY_TITLE,
+  mcpToolGatewayOn,
+  TOOL_SEARCH,
+  TOOL_SEARCH_API_TITLE,
+  toolSearchApiOn,
+} from "../lib/toolsearch";
 import type { McpServerInfo } from "../lib/types";
 import { Button, Dialog, Icon, IconButton, Spinner, Switch } from "./ui";
-import { MarkedBox, RowText } from "./SettingRow";
+import { MarkedBox, Row, RowText, SubHead } from "./SettingRow";
 import { SectionTitle, toolServersProject } from "./SettingsSearch";
 import { settingTarget, thingTarget, TOOLS } from "../lib/settingstexts";
 
@@ -345,6 +356,7 @@ function ServerDialog({
 export function ToolServers() {
   const settings = useStore((state) => state.settings);
   const connect = useStore((state) => state.connect);
+  const hasToolSearch = useStore((state) => can(state, TOOL_SEARCH));
   /** The project of the thread on screen: its own tool servers are listed too. */
   // (A thread's own empty folder is no project with servers of its own.)
   const project = useStore(toolServersProject);
@@ -473,6 +485,35 @@ export function ToolServers() {
               : "Only your own tool servers are shown. Open a thread to also see the ones its project brings. "}
             A tool server that is switched off is not offered to any AI. New conversations pick up a change.
           </p>
+        </>
+      )}
+
+      {hasToolSearch && (
+        <>
+          <SubHead text={TOOLS.experimentalOnDemand} />
+          <div className="card">
+            <Row text={TOOLS.toolSearchApi}>
+              <Switch
+                label={TOOL_SEARCH_API_TITLE}
+                checked={toolSearchApiOn(settings)}
+                onChange={(tool_search_api) => changeSettings({ tool_search_api })}
+              />
+            </Row>
+            <Row text={TOOLS.claudeToolSearch}>
+              <Switch
+                label={CLAUDE_TOOL_SEARCH_TITLE}
+                checked={claudeToolSearchOn(settings)}
+                onChange={(claude_tool_search) => changeSettings({ claude_tool_search })}
+              />
+            </Row>
+            <Row text={TOOLS.mcpToolGateway}>
+              <Switch
+                label={MCP_TOOL_GATEWAY_TITLE}
+                checked={mcpToolGatewayOn(settings)}
+                onChange={(mcp_tool_gateway) => changeSettings({ mcp_tool_gateway })}
+              />
+            </Row>
+          </div>
         </>
       )}
 

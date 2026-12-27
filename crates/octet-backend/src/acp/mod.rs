@@ -494,8 +494,12 @@ impl AcpBackend {
         let mut connection =
             connect(spec, config.profile_dir.as_deref(), &config.cwd, config.temp_root.as_deref()).await?;
         let http = connection.capability(&["mcpCapabilities", "http"]);
-        let (handed, left_out) =
-            crate::mcp::hand_over(&config.mcp_servers, config.mcp_launcher.as_ref(), &crate::mcp::from_env);
+        let (handed, left_out) = crate::mcp::hand_over_with_gateway(
+            &config.mcp_servers,
+            config.mcp_launcher.as_ref(),
+            config.mcp_tool_gateway,
+            &crate::mcp::from_env,
+        );
         for text in left_out {
             let _ = out.send(BackendOut::Event(EventKind::Info { text }));
         }
@@ -1270,6 +1274,60 @@ mod tests {
             web_left_out("docs", "Cursor"),
             "The tool server docs is on the web, which Cursor cannot connect to; it carries on without it."
         );
+    }
+
+    #[test]
+    fn acp_gateway_mode_folds_non_eager_stdio_into_octet_mcp_and_keeps_eager_and_http_direct() {
+        use crate::mcp::testing::{servers, ENV_SECRET, HEADER_SECRET_VALUE};
+        use crate::{McpLauncher, McpServer, McpSource, McpTransport};
+
+        let launcher = McpLauncher {
+            command: "/opt/octet/octet".into(),
+            home: "/home/me/.octet".into(),
+            project_dir: "/work/app".into(),
+        };
+        let mut list = servers();
+        list.push(McpServer {
+            name: "live".into(),
+            source: McpSource::User,
+            transport: McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "live-server".into()],
+                env: [("LIVE_KEY".to_string(), ENV_SECRET.to_string())].into(),
+            },
+            eager: true,
+        });
+        let (handed, left_out) = crate::mcp::hand_over_with_gateway(&list, Some(&launcher), true, &|_| None);
+        assert!(left_out.is_empty(), "{left_out:?}");
+
+        let rendered = mcp_servers(&crate::provider::CURSOR, None, &handed, true);
+        assert_eq!(
+            rendered,
+            json!([
+                {
+                    "type": "http",
+                    "name": "docs",
+                    "url": "https://example.com/mcp",
+                    "headers": [{ "name": "Authorization", "value": HEADER_SECRET_VALUE }]
+                },
+                {
+                    "name": "live",
+                    "command": "/opt/octet/octet",
+                    "args": ["__mcp-run", "--home", "/home/me/.octet", "--source", "user", "live"],
+                    "env": []
+                },
+                {
+                    "name": "octet-mcp",
+                    "command": "/opt/octet/octet",
+                    "args": ["__mcp-gateway", "--home", "/home/me/.octet", "--server", "user:notes"],
+                    "env": []
+                }
+            ])
+        );
+        let text = rendered.to_string();
+        assert!(!text.contains(ENV_SECRET) && !text.contains("LIVE_KEY"), "{text}");
+        assert!(!crate::is_own_tool("mcp__octet-mcp__mcp_call"));
+        assert!(!crate::is_own_tool("mcp_call (octet-mcp MCP Server)"));
     }
 
     #[test]

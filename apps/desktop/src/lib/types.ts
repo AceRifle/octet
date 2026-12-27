@@ -550,6 +550,12 @@ export interface Settings {
   computer_use_mode?: ComputerMode;
   /** App names or executables excluded from Computer Use on this computer (capability `computer_use`). Per machine, never shared. */
   computer_excluded_apps?: string[];
+  /** Experimental: load tools on demand for API-key accounts (capability `tool_search`). Opt-in (`false` by default). Shared. */
+  tool_search_api?: boolean;
+  /** Experimental: always defer MCP tools in Claude Code via `ENABLE_TOOL_SEARCH=true` (capability `tool_search`). Opt-in (`false` by default). Shared. */
+  claude_tool_search?: boolean;
+  /** Experimental: on-demand tool gateway for Codex and ACP AI programs (capability `tool_search`). Opt-in (`false` by default). Shared. */
+  mcp_tool_gateway?: boolean;
 }
 
 /** Local paths split into existing files and existing folders. */

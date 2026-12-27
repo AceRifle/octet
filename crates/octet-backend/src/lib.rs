@@ -166,6 +166,12 @@ pub struct SessionConfig {
     pub auto_compact_percent: Option<u8>,
     /// Interrupt running tools immediately when steering a Claude Code turn.
     pub fast_steer: bool,
+    /// On-demand tool loading for API-key accounts (`Settings::tool_search_api`).
+    pub tool_search_api: bool,
+    /// Immediate MCP tool search in Claude Code (`Settings::claude_tool_search`).
+    pub claude_tool_search: bool,
+    /// On-demand tool gateway for Codex and ACP CLIs (`Settings::mcp_tool_gateway`).
+    pub mcp_tool_gateway: bool,
 }
 
 /// A conversation of the program's own, picked up as a new one.
@@ -231,6 +237,14 @@ impl std::fmt::Debug for ApiAccess {
 
 /// The name Octet's tool server goes by in every vendor CLI.
 pub const TOOL_SERVER: &str = "octet";
+/// The tool that searches Octet's own deferred tools (`octet __mcp --deferred`).
+pub const TOOL_SEARCH_TOOL: &str = "tool_search";
+/// The tool that invokes one of Octet's own deferred tools (`octet __mcp --deferred`).
+pub const TOOL_CALL_TOOL: &str = "tool_call";
+/// The separate MCP server name used for the on-demand user MCP stdio gateway
+/// (`octet __mcp-gateway`). Never recognized by [`is_own_tool`], so vendor CLIs
+/// enforce their normal user-MCP permission prompts.
+pub const MCP_GATEWAY_SERVER: &str = "octet-mcp";
 /// The tool that starts a sub-agent.
 pub const DELEGATE_TOOL: &str = "delegate";
 /// The tool that hands the AI a skill's instructions.
@@ -313,6 +327,8 @@ pub fn is_own_tool(name: &str) -> bool {
     };
     bare == DELEGATE_TOOL
         || bare == SKILL_TOOL
+        || bare == TOOL_SEARCH_TOOL
+        || bare == TOOL_CALL_TOOL
         || BROWSER_TOOLS.contains(&bare)
         || SERVER_TOOLS.contains(&bare)
         || SECRET_TOOLS.contains(&bare)
@@ -819,6 +835,34 @@ mod tests {
             }
         }
         assert!(!is_own_tool("mcp__octet__computer_unknown"));
+    }
+
+    #[test]
+    fn tool_search_and_call_are_octets_own_only_under_octet_never_gateway() {
+        for tool in [TOOL_SEARCH_TOOL, TOOL_CALL_TOOL] {
+            for name in [
+                format!("mcp__octet__{tool}"),
+                format!("{tool} (octet MCP Server)"),
+                format!("Run mcp_octet_{tool}"),
+                format!("Run mcp_octet_{tool}?"),
+            ] {
+                assert!(is_own_tool(&name), "{name}");
+            }
+        }
+        for name in [
+            "mcp__octet-mcp__mcp_search",
+            "mcp__octet-mcp__mcp_call",
+            "mcp_search (octet-mcp MCP Server)",
+            "mcp_call (octet-mcp MCP Server)",
+            "Run mcp_octet-mcp_mcp_search",
+            "Run mcp_octet-mcp_mcp_call?",
+            "mcp__octet-mcp__tool_search",
+            "mcp__octet-mcp__tool_call",
+            "tool_search",
+            "tool_call",
+        ] {
+            assert!(!is_own_tool(name), "{name}");
+        }
     }
 
     #[test]

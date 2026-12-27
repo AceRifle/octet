@@ -12,11 +12,12 @@ use tokio::sync::oneshot;
 
 use super::mcp::McpClient;
 use super::policy::{decide, Access, Reach, Verdict};
+use super::search;
 use super::session::{Message, Session, ToolCall};
 use super::tools::{self, Outcome};
 use super::wire::{self, Ask, Failure, Piece, Reply, Stop, ToolDef};
 use super::{command, compact, http, models, redact, system_prompt, told_note, told_now, Cancel, Shared};
-use crate::provider::ApiSpec;
+use crate::provider::{ApiSpec, Wire};
 use crate::{BackendOut, McpTransport, OutTx, SessionConfig, TOOL_SERVER};
 
 /// What parts a tool server's name from the name of one of its tools, as
@@ -86,6 +87,11 @@ struct Setup {
     key: String,
     system: String,
     tools: Vec<ToolDef>,
+    /// Deferred tools withheld from `tools` for OpenAI-compatible client-side
+    /// tool search (`octet_find_tools` / `octet_call_tool`). Empty otherwise.
+    deferred_tools: Vec<ToolDef>,
+    /// Whether native Anthropic BM25 tool search (`defer_loading`) is active.
+    anthropic_tool_search: bool,
     window: Option<u64>,
 }
 
@@ -249,12 +255,22 @@ impl Worker {
                 }
             }
         }
+        let mut system = system_prompt(&self.config);
+        let (tools, deferred_tools, anthropic_tool_search) = prepare_tools(
+            self.spec.wire,
+            &self.config.target.model,
+            self.config.tool_search_api,
+            tools,
+            &mut system,
+        );
         Ok(Setup {
             client,
             base,
             key: access.key.clone(),
-            system: system_prompt(&self.config),
+            system,
             tools,
+            deferred_tools,
+            anthropic_tool_search,
             window: models::context_window(&self.config.target.model),
         })
     }
@@ -324,9 +340,18 @@ impl Worker {
                 }
             };
             let McpTransport::Stdio { command, args, env } = &filled.transport else { continue };
-            let started = tokio::select! {
-                started = McpClient::start_user(&name, command, args, env, SERVER_START) => started,
-                _ = cancel.cancelled() => return,
+            let started = match (!server.eager, self.config.mcp_launcher.as_ref()) {
+                (true, Some(launcher)) => {
+                    let launcher_args = launcher.args(&server);
+                    tokio::select! {
+                        started = McpClient::start_for(&name, &launcher.command, &launcher_args, SERVER_START) => started,
+                        _ = cancel.cancelled() => return,
+                    }
+                }
+                _ => tokio::select! {
+                    started = McpClient::start_user(&name, command, args, env, SERVER_START) => started,
+                    _ = cancel.cancelled() => return,
+                },
             };
             match started {
                 Ok(client) => self.servers.push((name, client)),
@@ -380,6 +405,8 @@ impl Worker {
         let mut retried_thinking = false;
         let mut shortened = false;
         let mut without_pictures = false;
+        let mut without_tool_search = false;
+        let mut pause_turns = 0u8;
         loop {
             if cancel.is_cancelled() {
                 return Err(Halt::Interrupted);
@@ -402,8 +429,28 @@ impl Worker {
                 }
             }
 
-            let reply = match self.ask(&setup, cancel, &mut noticed_busy).await {
+            let reply = match self
+                .ask(&setup, cancel, &mut noticed_busy, setup.anthropic_tool_search && !without_tool_search)
+                .await
+            {
                 Ok(reply) => reply,
+                // Model or proxy rejected native Anthropic `defer_loading`:
+                // fall back once to sending all tools upfront.
+                Err(Halt::Failed(Failure::Invalid { ref detail, .. }))
+                    if setup.anthropic_tool_search
+                        && !without_tool_search
+                        && looks_like_tool_search_rejection(detail) =>
+                {
+                    without_tool_search = true;
+                    self.emit(EventKind::Info {
+                        text: format!(
+                            "{} does not support on-demand tool search for this model; loading all tools \
+                             upfront instead.",
+                            self.spec.name
+                        ),
+                    });
+                    continue;
+                }
                 // A request the service will not take, in a conversation
                 // with pictures: a model that cannot see, a picture too
                 // large for it, too many of them. They stay in the kept
@@ -460,6 +507,10 @@ impl Worker {
                     self.spec.name
                 ))));
             }
+            if reply.stop == Stop::PauseTurn && calls.is_empty() && pause_turns < 4 {
+                pause_turns += 1;
+                continue;
+            }
             if calls.is_empty() {
                 if reply.stop == Stop::Length {
                     self.emit(EventKind::Info {
@@ -486,7 +537,7 @@ impl Worker {
                         name: call.name.clone(),
                         input: call.input.clone(),
                     });
-                    let outcome = self.run_tool(call, cancel).await;
+                    let outcome = self.run_tool(call, &setup.deferred_tools, cancel).await;
                     self.emit(EventKind::ToolResult {
                         id: call.id.clone(),
                         output: outcome.output.clone(),
@@ -505,7 +556,13 @@ impl Worker {
     }
 
     /// One request to the model, tried again while the service is busy.
-    async fn ask(&mut self, setup: &Setup, cancel: &Cancel, noticed_busy: &mut bool) -> Result<Reply, Halt> {
+    async fn ask(
+        &mut self,
+        setup: &Setup,
+        cancel: &Cancel,
+        noticed_busy: &mut bool,
+        anthropic_tool_search: bool,
+    ) -> Result<Reply, Halt> {
         let name = self.spec.name;
         for attempt in 1..=ATTEMPTS {
             let ask = Ask {
@@ -514,6 +571,7 @@ impl Worker {
                 system: &setup.system,
                 messages: &self.session.messages,
                 tools: &setup.tools,
+                anthropic_tool_search,
             };
             let outgoing = wire::outgoing(self.spec.wire, &setup.base, &setup.key, &ask);
             let mut said = String::new();
@@ -689,7 +747,29 @@ impl Worker {
         decision
     }
 
-    async fn run_tool(&mut self, call: &ToolCall, cancel: &Cancel) -> Outcome {
+    async fn run_tool(&mut self, call: &ToolCall, deferred_tools: &[ToolDef], cancel: &Cancel) -> Outcome {
+        if call.name == search::FIND_TOOLS {
+            let query = call.input.get("query").and_then(serde_json::Value::as_str).unwrap_or_default();
+            let limit = call
+                .input
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(search::DEFAULT_LIMIT);
+            return Outcome::ok(search::format_search_result(deferred_tools, query, limit));
+        }
+        if call.name == search::CALL_TOOL {
+            let (target_name, arguments) = match parse_call_tool(&call.input, deferred_tools) {
+                Ok(parsed) => parsed,
+                Err(problem) => return Outcome::error(problem),
+            };
+            let inner = ToolCall { id: call.id.clone(), name: target_name, input: arguments, extra: None };
+            return self.run_inner_tool(&inner, cancel).await;
+        }
+        self.run_inner_tool(call, cancel).await
+    }
+
+    async fn run_inner_tool(&mut self, call: &ToolCall, cancel: &Cancel) -> Outcome {
         if !tools::is_builtin(&call.name) {
             // A tool of one of the user's own servers does whatever that
             // server does, so it is treated as a command is: asked about
@@ -804,9 +884,191 @@ fn pictures_not_taken(service: &str, said: &str) -> String {
     )
 }
 
+/// Partition or mark tools according to `Settings::tool_search_api`.
+/// Returns `(advertised_tools, deferred_catalog_for_openai, anthropic_tool_search)`.
+fn prepare_tools(
+    wire: Wire,
+    model: &str,
+    tool_search_api: bool,
+    mut tools: Vec<ToolDef>,
+    system: &mut String,
+) -> (Vec<ToolDef>, Vec<ToolDef>, bool) {
+    if !tool_search_api {
+        return (tools, Vec::new(), false);
+    }
+    match wire {
+        Wire::Anthropic => {
+            if !models::supports_anthropic_tool_search(model) {
+                return (tools, Vec::new(), false);
+            }
+            for tool in &mut tools {
+                tool.deferred = !search::is_core_tool(&tool.name);
+            }
+            let active = tools.iter().any(|tool| tool.deferred);
+            (tools, Vec::new(), active)
+        }
+        Wire::OpenAi => {
+            let (mut core, deferred): (Vec<ToolDef>, Vec<ToolDef>) =
+                tools.into_iter().partition(|tool| search::is_core_tool(&tool.name));
+            if deferred.is_empty() {
+                return (core, Vec::new(), false);
+            }
+            core.extend(search::meta_tool_defs(&deferred));
+            if let Some(hint) = search::system_hint(&deferred) {
+                if !system.is_empty() {
+                    system.push_str("\n\n");
+                }
+                system.push_str(&hint);
+            }
+            (core, deferred, false)
+        }
+    }
+}
+
+/// Whether an HTTP 400/422 error detail looks like a rejection of Anthropic's
+/// native `defer_loading` / tool-search fields.
+fn looks_like_tool_search_rejection(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    ["defer_loading", "tool_search", "tool_reference", "advanced-tool-use"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Validate and unwrap an `octet_call_tool` invocation into `(target_name, arguments)`.
+fn parse_call_tool(
+    input: &serde_json::Value,
+    deferred_tools: &[ToolDef],
+) -> Result<(String, serde_json::Value), String> {
+    let name = input
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "Give `name`: the exact tool name from `octet_find_tools`.".to_string())?;
+    let arguments = match input.get("arguments") {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(value @ serde_json::Value::Object(_)) => value.clone(),
+        Some(_) => return Err("`arguments` must be a JSON object.".into()),
+    };
+    if search::is_meta_tool(name) || !deferred_tools.iter().any(|tool| tool.name == name) {
+        return Err(format!(
+            "There is no deferred tool called `{name}`. Use `{}` first to find available tools.",
+            search::FIND_TOOLS
+        ));
+    }
+    Ok((name.to_string(), arguments))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn sample_tool(name: &str) -> ToolDef {
+        ToolDef {
+            name: name.into(),
+            description: format!("Description for {name}"),
+            schema: json!({ "type": "object", "properties": {} }),
+            deferred: false,
+        }
+    }
+
+    #[test]
+    fn tool_search_rejection_detector_matches_expected_phrases() {
+        assert!(looks_like_tool_search_rejection("tools.1.defer_loading: Extra inputs are not permitted"));
+        assert!(looks_like_tool_search_rejection("Unknown tool type: tool_search_tool_bm25_20251119"));
+        assert!(looks_like_tool_search_rejection("Unsupported block type tool_reference"));
+        assert!(looks_like_tool_search_rejection("Beta header advanced-tool-use is required"));
+        assert!(!looks_like_tool_search_rejection("this model does not support image input"));
+        assert!(!looks_like_tool_search_rejection("invalid_request_error"));
+    }
+
+    #[test]
+    fn prepare_tools_handles_anthropic_and_openai_modes() {
+        let base_tools = vec![
+            sample_tool("read_file"),
+            sample_tool(crate::SKILL_TOOL),
+            sample_tool(crate::ASK_TOOL),
+            sample_tool(crate::NOTIFY_USER_TOOL),
+            sample_tool("browser_open"),
+            sample_tool("notes__echo"),
+        ];
+
+        // Off by default: untouched.
+        let mut sys = "Base".to_string();
+        let (tools, deferred, active) =
+            prepare_tools(Wire::Anthropic, "claude-opus-5-5", false, base_tools.clone(), &mut sys);
+        assert_eq!(tools.len(), 6);
+        assert!(tools.iter().all(|t| !t.deferred));
+        assert!(deferred.is_empty());
+        assert!(!active);
+        assert_eq!(sys, "Base");
+
+        // Anthropic on supported model: keeps all tools, marks only non-core deferred.
+        let mut sys = "Base".to_string();
+        let (tools, deferred, active) =
+            prepare_tools(Wire::Anthropic, "claude-opus-5-5", true, base_tools.clone(), &mut sys);
+        assert!(active);
+        assert!(deferred.is_empty());
+        assert_eq!(sys, "Base");
+        let deferred_names: Vec<&str> =
+            tools.iter().filter(|t| t.deferred).map(|t| t.name.as_str()).collect();
+        assert_eq!(deferred_names, ["browser_open", "notes__echo"]);
+
+        // Anthropic on older model: leaves everything non-deferred.
+        let mut sys = "Base".to_string();
+        let (tools, deferred, active) =
+            prepare_tools(Wire::Anthropic, "claude-3-7-sonnet-latest", true, base_tools.clone(), &mut sys);
+        assert!(!active);
+        assert!(deferred.is_empty());
+        assert!(tools.iter().all(|t| !t.deferred));
+
+        // OpenAI-compatible: keeps core + meta-tools, moves non-core to deferred_tools, appends hint.
+        let mut sys = "Base".to_string();
+        let (tools, deferred, active) =
+            prepare_tools(Wire::OpenAi, "gpt-5", true, base_tools.clone(), &mut sys);
+        assert!(!active);
+        let advertised: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            advertised,
+            ["read_file", "skill", "ask", "notify_user", search::FIND_TOOLS, search::CALL_TOOL]
+        );
+        let deferred_names: Vec<&str> = deferred.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(deferred_names, ["browser_open", "notes__echo"]);
+        assert!(sys.contains("browser, notes"), "{sys}");
+        assert!(sys.contains(search::FIND_TOOLS), "{sys}");
+    }
+
+    #[test]
+    fn parse_call_tool_validates_name_arguments_and_membership() {
+        let deferred = vec![sample_tool("notes__echo"), sample_tool("browser_open")];
+
+        let (name, args) =
+            parse_call_tool(&json!({ "name": "notes__echo", "arguments": { "text": "hi" } }), &deferred)
+                .unwrap();
+        assert_eq!(name, "notes__echo");
+        assert_eq!(args, json!({ "text": "hi" }));
+
+        let (name, args) = parse_call_tool(&json!({ "name": "browser_open" }), &deferred).unwrap();
+        assert_eq!(name, "browser_open");
+        assert_eq!(args, json!({}));
+
+        let (_, args) =
+            parse_call_tool(&json!({ "name": "browser_open", "arguments": null }), &deferred).unwrap();
+        assert_eq!(args, json!({}));
+
+        assert!(parse_call_tool(&json!({}), &deferred).unwrap_err().contains("Give `name`"));
+        assert!(parse_call_tool(&json!({ "name": "   " }), &deferred).unwrap_err().contains("Give `name`"));
+        assert!(parse_call_tool(&json!({ "name": "notes__echo", "arguments": "nope" }), &deferred)
+            .unwrap_err()
+            .contains("JSON object"));
+        assert!(parse_call_tool(&json!({ "name": "read_file" }), &deferred)
+            .unwrap_err()
+            .contains("no deferred tool called `read_file`"));
+        assert!(parse_call_tool(&json!({ "name": search::CALL_TOOL }), &deferred)
+            .unwrap_err()
+            .contains("no deferred tool"));
+    }
 
     #[test]
     fn a_service_still_busy_after_the_tries_is_overloaded_or_offline() {

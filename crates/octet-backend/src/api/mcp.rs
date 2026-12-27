@@ -41,9 +41,20 @@ pub struct McpClient {
 impl McpClient {
     /// Start Octet's own server, shake hands and ask which tools it offers.
     pub async fn start(name: &str, command: &PathBuf, args: &[String]) -> Result<Self> {
+        Self::start_for(name, command, args, SETUP_TIMEOUT).await
+    }
+
+    /// Start a stdio server with a caller-supplied setup timeout (used for
+    /// Octet's own server and the `octet __mcp-run` lazy launcher).
+    pub async fn start_for(
+        name: &str,
+        command: &PathBuf,
+        args: &[String],
+        patience: Duration,
+    ) -> Result<Self> {
         let mut cmd = Command::new(command);
         cmd.args(args);
-        Self::run(name, cmd, SETUP_TIMEOUT).await
+        Self::run(name, cmd, patience).await
     }
 
     /// Start a tool server of the user's. It is their program, not a
@@ -139,6 +150,7 @@ impl McpClient {
                         schema @ Value::Object(_) => schema.clone(),
                         _ => json!({ "type": "object", "properties": {} }),
                     },
+                    deferred: false,
                 })
             })
             .collect();

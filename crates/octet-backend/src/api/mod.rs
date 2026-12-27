@@ -15,6 +15,7 @@ pub(crate) mod mcp;
 pub mod models;
 mod openai;
 pub(crate) mod policy;
+mod search;
 mod session;
 pub(crate) mod spend;
 mod sse;
@@ -87,7 +88,7 @@ async fn ask_plainly(
     system: &str,
     messages: &[session::Message],
 ) -> Result<wire::Reply, wire::Failure> {
-    let ask = wire::Ask { model, effort: None, system, messages, tools: &[] };
+    let ask = wire::Ask { model, effort: None, system, messages, tools: &[], anthropic_tool_search: false };
     let outgoing = wire::outgoing(spec.wire, base, key, &ask);
     http::stream(client, spec.wire, spec.name, outgoing, |_| {}).await
 }
@@ -413,6 +414,9 @@ mod tests {
             omit_entrypoint: false,
             auto_compact_percent: None,
             fast_steer: false,
+            tool_search_api: false,
+            claude_tool_search: false,
+            mcp_tool_gateway: false,
         }
     }
 

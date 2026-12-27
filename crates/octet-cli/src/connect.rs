@@ -2261,6 +2261,9 @@ fn setting_words(name: &str) -> String {
         "side_question_target" => "your default model for side questions".to_string(),
         "favorite_models" => "your favorite models".to_string(),
         "resize_images" => "whether large pasted images are resized".to_string(),
+        "tool_search_api" => "whether API-key accounts load tools on demand".to_string(),
+        "claude_tool_search" => "whether Claude Code always defers MCP tools".to_string(),
+        "mcp_tool_gateway" => "whether other AI programs use the on-demand tool gateway".to_string(),
         _ => "a setting this Octet does not know yet".to_string(),
     }
 }

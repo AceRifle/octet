@@ -371,6 +371,7 @@ mod tests {
             name: "read_file".into(),
             description: "Read".into(),
             schema: json!({"type":"object"}),
+            deferred: false,
         }];
         let ask = Ask {
             model: "gpt-5",
@@ -378,6 +379,7 @@ mod tests {
             system: "You are Octet.",
             messages: &history,
             tools: &tools,
+            anthropic_tool_search: false,
         };
         let body = body(&ask);
         assert_eq!(body["stream_options"]["include_usage"], true);
@@ -404,6 +406,7 @@ mod tests {
             system: "",
             messages: &history,
             tools: &[],
+            anthropic_tool_search: false,
         });
         assert!(plain.get("reasoning_effort").is_none());
     }

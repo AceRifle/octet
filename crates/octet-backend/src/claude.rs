@@ -432,12 +432,14 @@ pub(crate) fn guard_settings(guard: &crate::Guard) -> Value {
 
 /// The settings file Octet hands Claude Code on every thread start
 /// (`--settings`): keeps conversations for 10 years, syncs
-/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, enables `ultracode` when requested, and
-/// includes the command guard hook when the guard is on.
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, enables `ultracode` and
+/// `ENABLE_TOOL_SEARCH` when requested, and includes the command guard hook
+/// when the guard is on.
 pub(crate) fn thread_settings(
     guard: Option<&crate::Guard>,
     auto_compact_window: u64,
     ultracode: bool,
+    tool_search: bool,
 ) -> Value {
     let mut settings = json!({
         "cleanupPeriodDays": CLEANUP_PERIOD_DAYS,
@@ -445,6 +447,9 @@ pub(crate) fn thread_settings(
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": auto_compact_window.to_string(),
         },
     });
+    if tool_search {
+        settings["env"]["ENABLE_TOOL_SEARCH"] = json!("true");
+    }
     if ultracode {
         settings["ultracode"] = json!(true);
     }
@@ -580,7 +585,12 @@ impl ClaudeBackend {
         let file = config.state_dir.join("claude-settings.json");
         octet_core::paths::write_private(
             &file,
-            &serde_json::to_vec_pretty(&thread_settings(guard, initial_window, ultracode))?,
+            &serde_json::to_vec_pretty(&thread_settings(
+                guard,
+                initial_window,
+                ultracode,
+                config.claude_tool_search,
+            ))?,
         )
         .with_context(|| format!("cannot write {}", file.display()))?;
         cmd.arg("--settings").arg(&file);
@@ -1950,7 +1960,7 @@ mod tests {
         assert_eq!(CLAUDE_ENTRYPOINT, "octet");
         assert_eq!(CLEANUP_PERIOD_DAYS, 3650);
 
-        let plain = thread_settings(None, 1_000_000, false);
+        let plain = thread_settings(None, 1_000_000, false, false);
         assert_eq!(
             plain,
             json!({
@@ -1959,7 +1969,7 @@ mod tests {
             })
         );
 
-        let ultra = thread_settings(None, 833_000, true);
+        let ultra = thread_settings(None, 833_000, true, false);
         assert_eq!(
             ultra,
             json!({
@@ -1971,7 +1981,7 @@ mod tests {
 
         let guard =
             crate::Guard { program: "/opt/octet/octet".into(), switch: "/home/leo/.octet/guard-off".into() };
-        let guarded = thread_settings(Some(&guard), 1_000_000, false);
+        let guarded = thread_settings(Some(&guard), 1_000_000, false, false);
         assert_eq!(guarded["cleanupPeriodDays"], json!(3650));
         assert_eq!(guarded["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], json!("1000000"));
         assert_eq!(guarded["hooks"], guard_settings(&guard)["hooks"]);
@@ -3119,5 +3129,51 @@ mod tests {
         assert_eq!(u3.input_tokens, 350);
         assert_eq!(u3.output_tokens, 65);
         assert!((u3.cost_usd.unwrap() - 0.12).abs() < 1e-9, "steered cost delta: {:?}", u3.cost_usd);
+    }
+
+    #[test]
+    fn thread_settings_enables_tool_search_only_when_requested_and_translate_ignores_server_tool_blocks() {
+        let off = thread_settings(None, 1_000_000, false, false);
+        assert!(off["env"].get("ENABLE_TOOL_SEARCH").is_none());
+
+        let on = thread_settings(None, 1_000_000, false, true);
+        assert_eq!(on["env"]["ENABLE_TOOL_SEARCH"], json!("true"));
+        assert_eq!(on["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], json!("1000000"));
+
+        let shared = Mutex::new(Shared::default());
+        let frame = json!({
+            "type": "assistant",
+            "uuid": "u-ts-1",
+            "message": {
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_1",
+                        "name": "tool_search_tool_bm25",
+                        "input": { "query": "browser" }
+                    },
+                    {
+                        "type": "tool_search_tool_result",
+                        "tool_use_id": "srvtoolu_1",
+                        "content": {
+                            "type": "tool_search_tool_search_result",
+                            "tool_references": [
+                                { "type": "tool_reference", "tool_name": "mcp__octet__browser_open" }
+                            ]
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": "Found the browser tool."
+                    }
+                ]
+            }
+        });
+        let events = translate(&frame, &shared);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            EventKind::AssistantMessage { text } => assert_eq!(text, "Found the browser tool."),
+            other => panic!("expected AssistantMessage, got {other:?}"),
+        }
     }
 }

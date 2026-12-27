@@ -264,6 +264,10 @@ struct BackendKey {
     mcp_trusted: bool,
     extra_dirs: Vec<std::path::PathBuf>,
     omit_entrypoint: bool,
+    computer_use: bool,
+    tool_search_api: bool,
+    claude_tool_search: bool,
+    mcp_tool_gateway: bool,
 }
 
 impl BackendKey {
@@ -279,6 +283,10 @@ impl BackendKey {
             mcp_trusted: config.mcp_trusted,
             extra_dirs: config.extra_dirs.clone(),
             omit_entrypoint: config.omit_entrypoint,
+            computer_use: config.computer_use,
+            tool_search_api: config.tool_search_api,
+            claude_tool_search: config.claude_tool_search,
+            mcp_tool_gateway: config.mcp_tool_gateway,
         }
     }
 }
@@ -1114,6 +1122,9 @@ impl Runner {
         let api = self.api_access(config).await;
         let confine = if api.is_some() { self.confine(config).await } else { None };
         let mcp_servers = self.mcp_servers(config).await;
+        let deferred = config.mcp_tool_gateway
+            && config.target.provider != octet_backend::provider::CLAUDE.id
+            && !octet_backend::provider::is_api(&config.target.provider);
         let (tx, rx) = mpsc::unbounded_channel();
         let backend = Box::pin(octet_backend::spawn(
             SessionConfig {
@@ -1123,7 +1134,7 @@ impl Runner {
                 resume: Some(resume.clone()),
                 profile_dir: config.account.as_ref().and_then(|account| account.profile_dir.clone()),
                 read_only: config.read_only,
-                tools: Some(self.tool_server(config.delegate)),
+                tools: Some(self.tool_server(config.delegate, deferred)),
                 api,
                 state_dir: self.paths.thread_dir(&self.thread),
                 temp_root: Some(self.paths.program_temp_dir()),
@@ -1141,6 +1152,9 @@ impl Runner {
                 omit_entrypoint: config.omit_entrypoint,
                 auto_compact_percent: config.auto_compact_percent,
                 fast_steer: config.fast_steer,
+                tool_search_api: config.tool_search_api,
+                claude_tool_search: config.claude_tool_search,
+                mcp_tool_gateway: config.mcp_tool_gateway,
             },
             tx,
         ))
@@ -1584,18 +1598,24 @@ impl Runner {
     /// says whether starting sub-agents is among them. (It is always said
     /// one way or the other: a tool server started without it was started
     /// by a runner from before skills, which only ever meant "yes".)
-    fn tool_server(&self, delegate: bool) -> ToolServer {
+    /// When `deferred` is true, appends `--deferred` so non-core Octet tools
+    /// are loaded on demand via `tool_search` / `tool_call`.
+    fn tool_server(&self, delegate: bool, deferred: bool) -> ToolServer {
+        let mut args = vec![
+            "__mcp".into(),
+            "--thread".into(),
+            self.thread.clone(),
+            "--home".into(),
+            self.paths.root().to_string_lossy().into_owned(),
+            "--delegate".into(),
+            delegate.to_string(),
+        ];
+        if deferred {
+            args.push("--deferred".into());
+        }
         ToolServer {
             command: octet_core::proc::current_binary(&self.paths),
-            args: vec![
-                "__mcp".into(),
-                "--thread".into(),
-                self.thread.clone(),
-                "--home".into(),
-                self.paths.root().to_string_lossy().into_owned(),
-                "--delegate".into(),
-                delegate.to_string(),
-            ],
+            args,
             config_file: self.paths.thread_dir(&self.thread).join("tools.json"),
         }
     }
@@ -2155,6 +2175,9 @@ impl Runner {
             let api = self.api_access(&config).await;
             let confine = if api.is_some() { self.confine(&config).await } else { None };
             let mcp_servers = self.mcp_servers(&config).await;
+            let deferred = config.mcp_tool_gateway
+                && config.target.provider != octet_backend::provider::CLAUDE.id
+                && !octet_backend::provider::is_api(&config.target.provider);
             let (tx, rx) = mpsc::unbounded_channel();
             let backend = match Box::pin(octet_backend::spawn(
                 SessionConfig {
@@ -2164,7 +2187,7 @@ impl Runner {
                     resume: resume.clone(),
                     profile_dir: config.account.as_ref().and_then(|account| account.profile_dir.clone()),
                     read_only: config.read_only,
-                    tools: Some(self.tool_server(config.delegate)),
+                    tools: Some(self.tool_server(config.delegate, deferred)),
                     api,
                     state_dir: self.paths.thread_dir(&self.thread),
                     temp_root: Some(self.paths.program_temp_dir()),
@@ -2182,6 +2205,9 @@ impl Runner {
                     omit_entrypoint: config.omit_entrypoint,
                     auto_compact_percent: config.auto_compact_percent,
                     fast_steer: config.fast_steer,
+                    tool_search_api: config.tool_search_api,
+                    claude_tool_search: config.claude_tool_search,
+                    mcp_tool_gateway: config.mcp_tool_gateway,
                 },
                 tx,
             ))
@@ -2862,6 +2888,10 @@ mod tests {
             auto_compact_percent: None,
             fast_steer: false,
             helpers_busy: true,
+            computer_use: false,
+            tool_search_api: false,
+            claude_tool_search: false,
+            mcp_tool_gateway: false,
         };
         let _ = runner.on_command(RunnerCommand::Configure(Box::new(config))).await;
         assert!(runner.helpers_busy);
@@ -3038,6 +3068,51 @@ mod tests {
             runner.turn.is_none(),
             "human steer must interrupt an active turn when live backend cannot inject"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backend_key_detects_computer_use_and_tool_search_changes() {
+        let base: RunnerConfig = serde_json::from_value(serde_json::json!({
+            "thread": "t1",
+            "project_dir": "/work/app",
+            "target": { "provider": "codex", "model": "gpt-5" }
+        }))
+        .unwrap();
+        let base_key = BackendKey::of(&base);
+
+        let mut with_computer = base.clone();
+        with_computer.computer_use = true;
+        assert!(BackendKey::of(&with_computer) != base_key);
+
+        let mut with_api = base.clone();
+        with_api.tool_search_api = true;
+        assert!(BackendKey::of(&with_api) != base_key);
+
+        let mut with_claude = base.clone();
+        with_claude.claude_tool_search = true;
+        assert!(BackendKey::of(&with_claude) != base_key);
+
+        let mut with_gateway = base.clone();
+        with_gateway.mcp_tool_gateway = true;
+        assert!(BackendKey::of(&with_gateway) != base_key);
+    }
+
+    #[test]
+    fn tool_server_appends_deferred_flag_only_when_requested() {
+        let root = std::env::temp_dir().join(format!("octet-runner-ts-{}", octet_core::new_id()));
+        let paths = Paths::at(&root);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let runner = Runner::open(&paths, "t-ts", tx).unwrap();
+
+        let plain = runner.tool_server(true, false);
+        assert!(!plain.args.iter().any(|arg| arg == "--deferred"), "{:?}", plain.args);
+        assert_eq!(plain.args.last().map(String::as_str), Some("true"));
+
+        let deferred = runner.tool_server(false, true);
+        assert_eq!(deferred.args.last().map(String::as_str), Some("--deferred"));
+        assert!(deferred.args.contains(&"false".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

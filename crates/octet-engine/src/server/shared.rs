@@ -776,6 +776,9 @@ fn setting_value(settings: &Settings, name: &str) -> Option<Value> {
         "side_question_target" => json!(settings.side_question_target),
         "favorite_models" => json!(settings.favorite_models),
         "resize_images" => json!(settings.resize_images),
+        "tool_search_api" => json!(settings.tool_search_api),
+        "claude_tool_search" => json!(settings.claude_tool_search),
+        "mcp_tool_gateway" => json!(settings.mcp_tool_gateway),
         _ => return None,
     })
 }
@@ -894,6 +897,15 @@ fn set_setting(settings: &mut Settings, name: &str, content: Option<&Value>) -> 
         }
         "resize_images" => {
             settings.resize_images = take(name, content, built_in.resize_images)?;
+        }
+        "tool_search_api" => {
+            settings.tool_search_api = take(name, content, built_in.tool_search_api)?;
+        }
+        "claude_tool_search" => {
+            settings.claude_tool_search = take(name, content, built_in.claude_tool_search)?;
+        }
+        "mcp_tool_gateway" => {
+            settings.mcp_tool_gateway = take(name, content, built_in.mcp_tool_gateway)?;
         }
         // Everything else stays with its machine, whatever arrives.
         _ => bail!("`{name}` is not a setting that is shared between your machines."),
@@ -1608,6 +1620,9 @@ mod tests {
         set_setting(&mut settings, "voice_language", Some(&json!("sv"))).unwrap();
         set_setting(&mut settings, "voice_languages", Some(&json!(["en", "sv"]))).unwrap();
         set_setting(&mut settings, "voice_cleanup", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "tool_search_api", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "claude_tool_search", Some(&json!(true))).unwrap();
+        set_setting(&mut settings, "mcp_tool_gateway", Some(&json!(true))).unwrap();
         set_setting(&mut settings, "finish_sound", Some(&json!(false))).unwrap();
         set_setting(&mut settings, "enter_steers", Some(&json!(true))).unwrap();
         set_setting(&mut settings, "shortcuts", Some(&json!({ "new_thread": "Alt+N", "dictation": null })))
@@ -1634,6 +1649,12 @@ mod tests {
         assert_eq!(setting_item(&settings, "voice_languages"), Some(json!(["en", "sv"])));
         assert!(settings.voice_cleanup);
         assert_eq!(setting_item(&settings, "voice_cleanup"), Some(json!(true)));
+        assert!(settings.tool_search_api);
+        assert_eq!(setting_item(&settings, "tool_search_api"), Some(json!(true)));
+        assert!(settings.claude_tool_search);
+        assert_eq!(setting_item(&settings, "claude_tool_search"), Some(json!(true)));
+        assert!(settings.mcp_tool_gateway);
+        assert_eq!(setting_item(&settings, "mcp_tool_gateway"), Some(json!(true)));
         assert!(settings.removed_builtins.skills.contains("tdd"));
         assert_eq!(setting_item(&settings, "failover"), Some(json!(true)));
         assert_eq!(setting_item(&settings, "notifications"), Some(json!(false)));
@@ -1703,6 +1724,9 @@ mod tests {
             ("show_archived", json!("yes")),
             ("search_archived", json!("yes")),
             ("keep_awake_on_ac_only", json!("yes")),
+            ("tool_search_api", json!("yes")),
+            ("claude_tool_search", json!(1)),
+            ("mcp_tool_gateway", Value::Null),
         ] {
             let refused = set_setting(&mut settings, name, Some(&wrong)).unwrap_err().to_string();
             assert!(refused.contains("came in a form"), "{name} {wrong}: {refused}");

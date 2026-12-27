@@ -16,7 +16,7 @@ use anyhow::{anyhow, Result};
 use tokio::process::Command;
 
 use crate::api::mcp::McpClient;
-use crate::TOOL_SERVER;
+use crate::{MCP_GATEWAY_SERVER, TOOL_SERVER};
 
 /// Where a tool server is written down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +113,11 @@ pub fn name_problem(name: &str) -> Option<String> {
     }
     if name.eq_ignore_ascii_case(TOOL_SERVER) {
         return Some("The name octet is taken by Octet's own tools. Choose another.".into());
+    }
+    if name.eq_ignore_ascii_case(MCP_GATEWAY_SERVER) {
+        return Some(
+            "The name octet-mcp is reserved by Octet's on-demand tool gateway. Choose another.".into(),
+        );
     }
     None
 }
@@ -220,6 +225,25 @@ impl McpLauncher {
         args.push(server.name.clone());
         args
     }
+
+    /// The arguments that start the on-demand stdio user MCP gateway
+    /// (`octet __mcp-gateway`) for `servers`. Carries only `--home`,
+    /// optional `--project` (when any server is a project server), and
+    /// `--server <source>:<name>` pairs — never commands, args, env keys/values,
+    /// URLs, or headers.
+    pub fn gateway_args(&self, servers: &[&McpServer]) -> Vec<String> {
+        let mut args =
+            vec!["__mcp-gateway".to_string(), "--home".into(), self.home.to_string_lossy().into_owned()];
+        if servers.iter().any(|server| server.source == McpSource::Project) {
+            args.push("--project".into());
+            args.push(self.project_dir.to_string_lossy().into_owned());
+        }
+        for server in servers {
+            args.push("--server".into());
+            args.push(format!("{}:{}", server.source.as_str(), server.name));
+        }
+        args
+    }
 }
 
 /// A tool server of the user's as a vendor's program is handed it.
@@ -255,6 +279,57 @@ pub(crate) fn hand_over(
                 Ok(McpTransport::Stdio { .. }) => {}
                 Err(variable) => left_out.push(missing_variable(&name, &variable)),
             },
+        }
+    }
+    (handed, left_out)
+}
+
+/// Like [`hand_over`], but when `gateway` is true folds non-eager stdio
+/// servers into a single [`MCP_GATEWAY_SERVER`] (`octet-mcp`) entry started
+/// via `octet __mcp-gateway`. Eager stdio servers and HTTP servers stay direct.
+pub(crate) fn hand_over_with_gateway(
+    servers: &[McpServer],
+    launcher: Option<&McpLauncher>,
+    gateway: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<Handed>, Vec<String>) {
+    if !gateway {
+        return hand_over(servers, launcher, lookup);
+    }
+    let (mut handed, mut left_out) = (Vec::new(), Vec::new());
+    let mut deferred_stdio = Vec::new();
+    for server in servers {
+        let name = server.name.clone();
+        match &server.transport {
+            McpTransport::Stdio { .. } if server.eager => match launcher {
+                Some(launcher) => handed.push(Handed::Program {
+                    name,
+                    command: launcher.command.clone(),
+                    args: launcher.args(server),
+                }),
+                None => left_out.push(format!("The tool server {name} could not be handed over.")),
+            },
+            McpTransport::Stdio { .. } => {
+                if launcher.is_some() {
+                    deferred_stdio.push(server);
+                } else {
+                    left_out.push(format!("The tool server {name} could not be handed over."));
+                }
+            }
+            McpTransport::Http { .. } => match server.expanded(lookup).map(|filled| filled.transport) {
+                Ok(McpTransport::Http { url, headers }) => handed.push(Handed::Web { name, url, headers }),
+                Ok(McpTransport::Stdio { .. }) => {}
+                Err(variable) => left_out.push(missing_variable(&name, &variable)),
+            },
+        }
+    }
+    if !deferred_stdio.is_empty() {
+        if let Some(launcher) = launcher {
+            handed.push(Handed::Program {
+                name: MCP_GATEWAY_SERVER.into(),
+                command: launcher.command.clone(),
+                args: launcher.gateway_args(&deferred_stdio),
+            });
         }
     }
     (handed, left_out)
@@ -428,9 +503,24 @@ mod tests {
         for fine in ["github", "my-db_2", "A"] {
             assert_eq!(name_problem(fine), None, "{fine}");
         }
-        for bad in ["", "octet", "Octet", "has space", "dot.ted", "a/b", "ü", &"x".repeat(41)] {
+        for bad in [
+            "",
+            "octet",
+            "Octet",
+            "octet-mcp",
+            "Octet-MCP",
+            "has space",
+            "dot.ted",
+            "a/b",
+            "ü",
+            &"x".repeat(41),
+        ] {
             assert!(name_problem(bad).is_some(), "{bad}");
         }
+        assert_eq!(
+            name_problem("octet-mcp").as_deref(),
+            Some("The name octet-mcp is reserved by Octet's on-demand tool gateway. Choose another.")
+        );
     }
 
     #[test]
@@ -570,6 +660,152 @@ mod tests {
             [
                 "The tool server notes could not be handed over.".to_string(),
                 missing_variable("docs", "MISSING")
+            ]
+        );
+    }
+
+    #[test]
+    fn gateway_args_includes_project_only_when_needed_and_never_leaks_secrets() {
+        let launcher = McpLauncher {
+            command: "/bin/octet".into(),
+            home: "/home/me/.octet".into(),
+            project_dir: "/work/app".into(),
+        };
+        let user_srv = stdio("npx", &["--token", "arg-s3cret"], &[("TOKEN", "env-s3cret")]);
+        let mut proj_srv = user_srv.clone();
+        proj_srv.name = "db".into();
+        proj_srv.source = McpSource::Project;
+
+        let user_only = launcher.gateway_args(&[&user_srv]);
+        assert_eq!(user_only, ["__mcp-gateway", "--home", "/home/me/.octet", "--server", "user:notes"]);
+        assert!(!user_only.iter().any(|arg| arg.contains("s3cret") || arg.contains("TOKEN") || arg == "npx"));
+
+        let with_project = launcher.gateway_args(&[&user_srv, &proj_srv]);
+        assert_eq!(
+            with_project,
+            [
+                "__mcp-gateway",
+                "--home",
+                "/home/me/.octet",
+                "--project",
+                "/work/app",
+                "--server",
+                "user:notes",
+                "--server",
+                "project:db",
+            ]
+        );
+        assert!(!with_project.iter().any(|arg| arg.contains("s3cret") || arg.contains("TOKEN")));
+    }
+
+    #[test]
+    fn hand_over_with_gateway_folds_non_eager_stdio_and_keeps_eager_and_http_direct() {
+        let launcher = McpLauncher {
+            command: "/bin/octet".into(),
+            home: "/home/me/.octet".into(),
+            project_dir: "/work/app".into(),
+        };
+        let args = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+
+        let deferred_user = stdio("npx", &["--secret", "arg-s3cret"], &[("TOKEN", "env-s3cret")]);
+        let mut deferred_proj = deferred_user.clone();
+        deferred_proj.name = "db".into();
+        deferred_proj.source = McpSource::Project;
+
+        let mut eager_user = deferred_user.clone();
+        eager_user.name = "live".into();
+        eager_user.eager = true;
+
+        let web = |header: &str| McpServer {
+            name: "docs".into(),
+            source: McpSource::User,
+            transport: McpTransport::Http {
+                url: "https://${HOST}/mcp".into(),
+                headers: [("Authorization".to_string(), header.to_string())].into(),
+            },
+            eager: false,
+        };
+
+        // Gateway off: delegates to hand_over directly (no octet-mcp).
+        let (off_handed, off_left) = hand_over_with_gateway(
+            &[deferred_user.clone(), eager_user.clone(), web("Bearer ${TOKEN}")],
+            Some(&launcher),
+            false,
+            &lookup,
+        );
+        let (plain_handed, plain_left) = hand_over(
+            &[deferred_user.clone(), eager_user.clone(), web("Bearer ${TOKEN}")],
+            Some(&launcher),
+            &lookup,
+        );
+        assert!(off_handed == plain_handed && off_left == plain_left);
+
+        // Gateway on with mixed eager + non-eager stdio + http.
+        let (handed, left_out) = hand_over_with_gateway(
+            &[deferred_user.clone(), eager_user.clone(), deferred_proj.clone(), web("Bearer ${TOKEN}")],
+            Some(&launcher),
+            true,
+            &lookup,
+        );
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(
+            handed
+                == [
+                    Handed::Program {
+                        name: "live".into(),
+                        command: "/bin/octet".into(),
+                        args: args(&["__mcp-run", "--home", "/home/me/.octet", "--source", "user", "live"]),
+                    },
+                    Handed::Web {
+                        name: "docs".into(),
+                        url: "https://example.com/mcp".into(),
+                        headers: [("Authorization".to_string(), "Bearer s3cret".to_string())].into(),
+                    },
+                    Handed::Program {
+                        name: MCP_GATEWAY_SERVER.into(),
+                        command: "/bin/octet".into(),
+                        args: args(&[
+                            "__mcp-gateway",
+                            "--home",
+                            "/home/me/.octet",
+                            "--project",
+                            "/work/app",
+                            "--server",
+                            "user:notes",
+                            "--server",
+                            "project:db",
+                        ]),
+                    },
+                ]
+        );
+
+        // Zero non-eager stdio emits no octet-mcp.
+        let (no_gateway, left_out) = hand_over_with_gateway(
+            &[eager_user.clone(), web("Bearer ${TOKEN}")],
+            Some(&launcher),
+            true,
+            &lookup,
+        );
+        assert!(left_out.is_empty());
+        assert_eq!(no_gateway.len(), 2);
+        assert!(no_gateway
+            .iter()
+            .all(|h| !matches!(h, Handed::Program { name, .. } if name == MCP_GATEWAY_SERVER)));
+
+        // Missing launcher + missing variable on http: all reported cleanly in left_out.
+        let (handed, left_out) = hand_over_with_gateway(
+            &[deferred_user, eager_user, web("Bearer ${MISSING}")],
+            None,
+            true,
+            &lookup,
+        );
+        assert!(handed.is_empty());
+        assert_eq!(
+            left_out,
+            [
+                "The tool server notes could not be handed over.".to_string(),
+                "The tool server live could not be handed over.".to_string(),
+                missing_variable("docs", "MISSING"),
             ]
         );
     }

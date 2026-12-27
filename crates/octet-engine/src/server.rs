@@ -2607,6 +2607,10 @@ impl Engine {
             auto_compact_percent: self.settings.auto_compact_for(&meta.target.provider),
             fast_steer: self.settings.fast_steer,
             helpers_busy: self.has_busy_children(thread),
+            computer_use: self.settings.computer_use,
+            tool_search_api: self.settings.tool_search_api,
+            claude_tool_search: self.settings.claude_tool_search,
+            mcp_tool_gateway: self.settings.mcp_tool_gateway,
         };
         self.codex_given(thread, &config);
         Some(config)
