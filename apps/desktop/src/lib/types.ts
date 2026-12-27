@@ -542,6 +542,14 @@ export interface Settings {
   resize_images?: boolean;
   /** Clean up dictated grammar, punctuation and technical terms with a small model (capability `voice_cleanup`). Shared. Missing: off. */
   voice_cleanup?: boolean;
+  /** Allow AI threads to control approved desktop windows on this computer (capability `computer_use`). Opt-in (`false` by default). Per machine, never shared. */
+  computer_use?: boolean;
+  /** Allow Computer Use actions to be triggered or steered remotely over Octet Connect on this computer (capability `computer_use`). Opt-in (`false` by default). Per machine, never shared. */
+  computer_use_remote?: boolean;
+  /** Desktop confinement mode used for Computer Use on this computer (capability `computer_use`). Per machine, never shared. */
+  computer_use_mode?: ComputerMode;
+  /** App names or executables excluded from Computer Use on this computer (capability `computer_use`). Per machine, never shared. */
+  computer_excluded_apps?: string[];
 }
 
 /** Local paths split into existing files and existing folders. */
@@ -1406,7 +1414,134 @@ export type Request =
   /** Check whether a newer signed Octet release is out for that computer (capability `self_update`). Answers with `octet_update`. */
   | { octet_update_check: { now?: boolean } }
   /** Download, verify, install side-by-side and hand over to the newest signed Octet release on that computer (capability `self_update`). Answers with `octet_update`. */
-  | { octet_update: Record<string, never> };
+  | { octet_update: Record<string, never> }
+  // Desktop Computer Use (capability `computer_use`).
+  /** Whether Computer Use is enabled and ready on this computer (`computer_status`). */
+  | { computer_status: Record<string, never> }
+  /** Desktop windows visible on this computer (`computer_windows`). */
+  | { computer_windows: { thread?: string | null; include_virtual?: boolean } }
+  /** Current Computer Use state for `thread` (`computer_state`). */
+  | { computer_state: { thread: string } }
+  /** Start receiving live preview frames for `thread`'s Computer Use session (`computer_frame`). */
+  | { computer_follow: { thread: string; window?: string | null; width: number; height: number } }
+  /** Stop receiving live preview frames for `thread`'s Computer Use session. */
+  | { computer_unfollow: { thread: string } }
+  /** Acknowledge receipt of a Computer Use preview frame (`seq`) so the next frame may be sent. */
+  | { computer_frame_ack: { thread: string; seq: number } }
+  /** Control a thread's Computer Use session (take over, hand back, pause, emergency stop, or revoke approved apps). */
+  | { computer_control: { thread: string; control: ComputerControlAction } }
+  /** Send direct pointer or keyboard input to a window while taking over a Computer Use session. Never logged. */
+  | { computer_input: { thread: string; window: string; input: ComputerInput } }
+  /** Start, stop, or inspect a sandboxed desktop backend on this computer. */
+  | { computer_sandbox: { sandbox: ComputerSandboxAction } }
+  /** One of the AI's Computer Use tools, asked by Octet's local tool server while the thread's turn runs. */
+  | { computer_tool: { thread: string; name: string; input?: unknown } };
+
+// ───────────────────────── desktop computer use (`proto.rs`: ComputerStatus, ComputerState, …) ─────────────────────────
+
+/** How Computer Use isolates desktop windows on this computer (`Settings::computer_use_mode`). */
+export type ComputerMode = "scoped" | "virtual_desktop" | "sandbox";
+
+/** Who currently holds control of a thread's Computer Use session. */
+export type ComputerHolder = "idle" | "ai" | "user" | "paused";
+
+/** Bounding rectangle of a desktop window in screen coordinates. */
+export interface ComputerRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Metadata for a single desktop window visible to Computer Use. */
+export interface ComputerWindow {
+  id: string;
+  app: string;
+  exe: string;
+  title: string;
+  pid: number;
+  bounds: ComputerRect;
+  focused: boolean;
+  minimized: boolean;
+  virtual_desktop: boolean;
+  approved: boolean;
+  sentinel?: string | null;
+}
+
+/** Readiness and active status of Computer Use on this computer. */
+export interface ComputerStatus {
+  enabled: boolean;
+  remote_allowed: boolean;
+  mode: ComputerMode;
+  os: string;
+  accessibility_ready: boolean;
+  screen_capture_ready: boolean;
+  input_ready: boolean;
+  virtual_desktop_ready: boolean;
+  sandbox_backends: string[];
+  missing_tools: string[];
+  permissions_hint?: string | null;
+  active_thread?: string | null;
+  active_app?: string | null;
+  sandbox_active: boolean;
+  sandbox_backend?: string | null;
+  sandbox_display?: string | null;
+  sandbox_note: string;
+}
+
+/** Live Computer Use state for one thread. */
+export interface ComputerState {
+  enabled: boolean;
+  mode: ComputerMode;
+  holder: ComputerHolder;
+  active_window?: ComputerWindow | null;
+  approved_apps: string[];
+  lock_owner?: string | null;
+  lock_owner_title?: string | null;
+  last_action?: string | null;
+  paused_reason?: string | null;
+  sandbox_active: boolean;
+  sandbox_backend?: string | null;
+  sandbox_display?: string | null;
+  note?: string | null;
+}
+
+/** High-visibility alert payload emitted while Computer Use is actively controlling a window (or has stopped). */
+export interface ComputerAlert {
+  active: boolean;
+  thread?: string | null;
+  app?: string | null;
+  message?: string | null;
+}
+
+/** User control action for a thread's Computer Use session (`computer_control`). */
+export type ComputerControlAction =
+  | { action: "take_over" }
+  | { action: "hand_back" }
+  | { action: "pause" }
+  | { action: "emergency_stop" }
+  | { action: "revoke_app"; app: string }
+  | { action: "revoke_all" };
+
+/** Direct pointer or keyboard input forwarded to a window during takeover (`computer_input`). */
+export type ComputerInput =
+  | { kind: "click"; x: number; y: number; button?: string; count?: number }
+  | { kind: "move"; x: number; y: number }
+  | { kind: "scroll"; x: number; y: number; dx: number; dy: number }
+  | { kind: "type"; text: string }
+  | { kind: "key"; key: string; modifiers?: string[] };
+
+/** Lifecycle action for an optional sandboxed desktop backend (`computer_sandbox`). */
+export type ComputerSandboxAction =
+  | {
+      action: "start";
+      backend: string;
+      project_dir?: string | null;
+      network?: boolean;
+      read_only_project?: boolean;
+    }
+  | { action: "stop" }
+  | { action: "status" };
 
 // ───────────────────────── a thread's browser (`proto.rs`: BrowserTab, BrowserState, …) ─────────────────────────
 
@@ -1617,6 +1752,7 @@ export type Capability =
   | "clear"
   | "synced_app_settings"
   | "hard_queue"
+  | "computer_use"
   | "mirror";
 
 /** The `info` line written right after every `cleared` event (`octet-core`: `event::CLEARED_TEXT`). */
@@ -1916,7 +2052,15 @@ export type Response =
   /** The subscriptions' programs on that computer (`provider_versions`). */
   | { provider_versions: { found?: ProviderVersion[] } }
   /** Octet's own update status on that computer (`octet_update_check`, `octet_update`). */
-  | { octet_update: OctetUpdateStatus };
+  | { octet_update: OctetUpdateStatus }
+  /** Whether Computer Use is enabled and ready on this computer (`computer_status`, `computer_sandbox`). */
+  | { computer_status: ComputerStatus }
+  /** Desktop windows visible on this computer (`computer_windows`). */
+  | { computer_windows: { windows: ComputerWindow[] } }
+  /** Current Computer Use state for a thread (`computer_state`, `computer_control`, `computer_follow`). */
+  | { computer_state: ComputerState }
+  /** Answer from one of the AI's Computer Use tools (`computer_tool`). */
+  | { computer_tool: { text: string; error?: boolean } };
 
 /** What a computer's Octet self-updater is doing right now (`proto.rs`: OctetUpdatePhase). */
 export type OctetUpdatePhase = "idle" | "checking" | "updating" | "restarting";
@@ -2347,7 +2491,23 @@ export type Notification =
   /** A thread's unsent draft changed or was cleared (capability `draft_sync`, to every window). */
   | { thread_draft: { thread: string; draft?: ThreadDraft | null } }
   /** A delegated sub-agent never started or stayed silent for the watchdog limit. */
-  | { helper_silent: { parent: string; child: string; title: string; silent_secs: number; started: boolean } };
+  | { helper_silent: { parent: string; child: string; title: string; silent_secs: number; started: boolean } }
+  /** A thread's Computer Use state changed (capability `computer_use`). */
+  | { computer_state: { thread: string; state: ComputerState } }
+  /** A live preview frame for a thread's Computer Use session (`computer_follow`, acknowledged with `computer_frame_ack`). */
+  | {
+      computer_frame: {
+        thread: string;
+        seq: number;
+        width: number;
+        height: number;
+        window: string;
+        mime: string;
+        data: string;
+      };
+    }
+  /** High-visibility indicator that Computer Use is actively controlling a window on this computer (or has stopped). */
+  | { computer_alert: ComputerAlert };
 
 // ───────────────────────── Octet Connect (see `src-tauri/src/connect.rs`) ─────────────────────────
 

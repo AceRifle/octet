@@ -14,7 +14,10 @@ use octet_core::model::{
     Account, Attachment, CommandInfo as SlashName, Isolation, ModelInfo, PermissionMode, Profile,
     ProviderCatalog, Target, ThreadMeta, ThreadStatus, MAX_ATTACHMENTS,
 };
-use octet_core::proto::{Defaults, DiffView, Notification, Proposal, Settings, ThreadSnapshot};
+use octet_core::proto::{
+    ComputerControlAction, ComputerSandboxAction, ComputerState, ComputerStatus, Defaults, DiffView,
+    Notification, Proposal, Settings, ThreadSnapshot,
+};
 use octet_engine::{Client, NewThread};
 use tokio::sync::mpsc;
 
@@ -99,6 +102,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     command("clear", "", "Start a new conversation here: the AI forgets what was said"),
     command("attach", "<file> | clear", "Send a file or a picture along with your next message"),
     command("mcp", "", "Your tool servers and whether the AI is offered them"),
+    command("computer", "[status | on | off | stop]", "Desktop Computer Use status and emergency stop"),
     command("skills", "", "The skills the AI can use here; switch them on or off"),
     command("remember", "<text>", "Remember something about this project for later"),
     command("memory", "", "Show what is remembered about this project"),
@@ -181,6 +185,8 @@ pub struct App {
     side_results: Option<mpsc::UnboundedReceiver<Side>>,
     /// The conversation of every thread opened in this window.
     pub views: HashMap<String, Transcript>,
+    /// Latest live Computer Use state received per thread.
+    pub computer_states: HashMap<String, ComputerState>,
     /// Unsent typed drafts per thread (or `"__new__"` for the new thread).
     drafts: HashMap<String, String>,
     /// Threads that finished or asked something while not on screen.
@@ -231,6 +237,7 @@ impl App {
             side,
             side_results: Some(side_results),
             views: HashMap::new(),
+            computer_states: HashMap::new(),
             drafts: HashMap::new(),
             unread: HashSet::new(),
             input: Input::default(),
@@ -582,6 +589,7 @@ impl App {
     fn remove_thread(&mut self, id: &str) {
         self.threads.retain(|thread| thread.meta.id != id);
         self.views.remove(id);
+        self.computer_states.remove(id);
         self.drafts.remove(id);
         self.unread.remove(id);
         if self.current.as_deref() == Some(id) {
@@ -817,6 +825,26 @@ impl App {
             Notification::HelperSilent { .. } => {}
             // Port forwarding notifications are consumed by the local forwarder.
             Notification::PortData { .. } | Notification::PortClosed { .. } => {}
+            // Live Computer Use state and alerts.
+            Notification::ComputerState { thread, state } => {
+                self.computer_states.insert(thread, state);
+            }
+            Notification::ComputerFrame { .. } => {}
+            Notification::ComputerAlert { active, app, message, .. } => {
+                if let Some(hint) = computer_alert_notice(active, app.as_deref(), message.as_deref()) {
+                    self.notice = Some(Notice {
+                        text: hint,
+                        error: false,
+                        until: Instant::now() + ALERT_SHOWN,
+                    });
+                } else if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.text.starts_with("Computer Use active"))
+                {
+                    self.notice = None;
+                }
+            }
         }
     }
 
@@ -1416,6 +1444,7 @@ impl App {
             }
             "attach" => self.attach_command(rest).await?,
             "mcp" => self.open_mcp_menu().await?,
+            "computer" => self.computer_command(rest).await?,
             "skills" => self.open_skills_menu(None).await?,
             "remember" => {
                 if rest.is_empty() {
@@ -1499,6 +1528,53 @@ impl App {
         let file = Attachment::of(path);
         self.say(format!("Attached {}. It goes with your next message.", file.name));
         self.attached.push(file);
+        Ok(())
+    }
+
+    /// `/computer [status | on | off | stop]`: inspect, toggle, or emergency-stop Computer Use.
+    async fn computer_command(&mut self, rest: &str) -> Result<()> {
+        match rest.trim().to_ascii_lowercase().as_str() {
+            "" | "status" => {
+                let status = self.client.computer_status().await?;
+                self.say(computer_status_line(&status));
+            }
+            "on" => {
+                let mut settings = self.settings.clone();
+                settings.computer_use = true;
+                self.settings = self.client.set_settings(settings).await?;
+                self.say(
+                    "Computer Use is now on. Octet still asks per app; use /computer stop to halt anytime.",
+                );
+            }
+            "off" => {
+                let mut settings = self.settings.clone();
+                settings.computer_use = false;
+                self.settings = self.client.set_settings(settings).await?;
+                self.say("Computer Use is now off.");
+            }
+            "stop" => {
+                let status = self.client.computer_status().await?;
+                let target_thread = status.active_thread.clone().or_else(|| self.current.clone());
+                let mut stopped_thread = false;
+                if let Some(tid) = target_thread {
+                    self.client.computer_control(&tid, ComputerControlAction::EmergencyStop).await?;
+                    stopped_thread = true;
+                }
+                let mut stopped_sandbox = false;
+                if status.sandbox_active && status.enabled {
+                    self.client.computer_sandbox(ComputerSandboxAction::Stop).await?;
+                    stopped_sandbox = true;
+                }
+                let msg = match (stopped_thread, stopped_sandbox) {
+                    (true, true) => "Stopped Computer Use control and shut down the active sandbox.",
+                    (true, false) => "Stopped Computer Use control.",
+                    (false, true) => "Stopped the active Computer Use sandbox.",
+                    (false, false) => "No active Computer Use control or sandbox was running.",
+                };
+                self.say(msg);
+            }
+            _ => bail!("Use /computer [status | on | off | stop]"),
+        }
         Ok(())
     }
 
@@ -2172,6 +2248,42 @@ fn parse_command<'a>(text: &'a str, typed_out: &[SlashName]) -> Parsed<'a> {
     }
 }
 
+/// One-line summary of Computer Use status for the TUI notice bar.
+fn computer_status_line(status: &ComputerStatus) -> String {
+    let state = if status.enabled { "on" } else { "off" };
+    let mode = crate::computer::mode_name(status.mode);
+    let active = match (&status.active_thread, &status.active_app) {
+        (Some(tid), Some(app)) => format!("active: {app} ({})", short_id(tid)),
+        (Some(tid), None) => format!("active: thread {}", short_id(tid)),
+        (None, _) => "idle".to_string(),
+    };
+    let sandbox = if status.sandbox_active {
+        format!("sandbox: {}", status.sandbox_backend.as_deref().unwrap_or("active"))
+    } else {
+        "sandbox: stopped".to_string()
+    };
+    format!("Computer Use: {state} · mode: {mode} · {active} · {sandbox}")
+}
+
+/// Brief TUI status hint produced from a `Notification::ComputerAlert`.
+fn computer_alert_notice(active: bool, app: Option<&str>, message: Option<&str>) -> Option<String> {
+    let app = app.map(str::trim).filter(|s| !s.is_empty());
+    let message = message.map(str::trim).filter(|s| !s.is_empty());
+    if active {
+        Some(match (app, message) {
+            (Some(app), Some(msg)) => format!("Computer Use active ({app}): {msg} · /computer stop"),
+            (Some(app), None) => format!("Computer Use active ({app}) · /computer stop"),
+            (None, Some(msg)) => format!("Computer Use active: {msg} · /computer stop"),
+            (None, None) => "Computer Use active · /computer stop".to_string(),
+        })
+    } else {
+        message.map(|msg| match app {
+            Some(app) => format!("Computer Use ({app}): {msg}"),
+            None => format!("Computer Use: {msg}"),
+        })
+    }
+}
+
 /// Where a thread works, in a sentence.
 fn where_it_works(meta: &ThreadMeta) -> String {
     match (&meta.workspace, meta.isolation) {
@@ -2278,6 +2390,11 @@ mod tests {
         assert_eq!(parse_command("/etc/hosts looks wrong"), Parsed::Message);
         assert_eq!(parse_command("/usr is read-only under /usr/lib"), Parsed::Message);
         assert_eq!(parse_command("/compact"), Parsed::Command("compact", ""));
+        assert_eq!(parse_command("/computer"), Parsed::Command("computer", ""));
+        assert_eq!(parse_command("/computer status"), Parsed::Command("computer", "status"));
+        assert_eq!(parse_command("/computer on"), Parsed::Command("computer", "on"));
+        assert_eq!(parse_command("/computer off"), Parsed::Command("computer", "off"));
+        assert_eq!(parse_command("/computer stop"), Parsed::Command("computer", "stop"));
         assert_eq!(parse_command("/remember we use pnpm"), Parsed::Command("remember", "we use pnpm"));
 
         // A skill or a command of the user's is a message for the AI; one
@@ -2358,5 +2475,34 @@ mod tests {
         // Switch back to new thread.
         switch_draft(&mut drafts, &mut input, Some("t-b"), None);
         assert_eq!(input.text(), "draft for new");
+    }
+
+    #[test]
+    fn formats_computer_status_and_alert_hints() {
+        let off = ComputerStatus::default();
+        assert_eq!(computer_status_line(&off), "Computer Use: off · mode: scoped · idle · sandbox: stopped");
+        let active = ComputerStatus {
+            enabled: true,
+            mode: octet_core::proto::ComputerMode::VirtualDesktop,
+            active_thread: Some("thread-abcdef12".into()),
+            active_app: Some("calculator".into()),
+            sandbox_active: true,
+            sandbox_backend: Some("virtual_desktop".into()),
+            ..ComputerStatus::default()
+        };
+        assert_eq!(
+            computer_status_line(&active),
+            "Computer Use: on · mode: virtual-desktop · active: calculator (abcdef12) · sandbox: virtual_desktop"
+        );
+
+        assert_eq!(
+            computer_alert_notice(true, Some("calculator"), Some("Clicked e1 in calculator")),
+            Some("Computer Use active (calculator): Clicked e1 in calculator · /computer stop".into())
+        );
+        assert_eq!(
+            computer_alert_notice(false, Some("calculator"), Some("Paused because Escape was pressed.")),
+            Some("Computer Use (calculator): Paused because Escape was pressed.".into())
+        );
+        assert_eq!(computer_alert_notice(false, None, None), None);
     }
 }

@@ -31,6 +31,7 @@ import {
 } from "./selfupdate";
 import { ENTER_STEERS_ABOUT, ENTER_STEERS_TITLE } from "./queue";
 import { ADD_SECRET, SECRETS, SECTION_ABOUT as SECRETS_ABOUT, SECTION_TITLE as SECRETS_TITLE } from "./secrets";
+import { COMPUTER_CAP } from "./computer";
 import type { SettingsTab } from "./store";
 import { WRITTEN_ABOUT, WRITTEN_TEXTS, WRITTEN_TITLE } from "./written";
 
@@ -45,6 +46,7 @@ export const SECTIONS: { id: SettingsTab; label: string; icon: IconName }[] = [
   { id: "skills", label: "Skills and rules", icon: "book" },
   { id: "tools", label: "Tool servers", icon: "plug" },
   { id: "secrets", label: SECRETS_TITLE, icon: "key-round" },
+  { id: "computer", label: "Computer Use", icon: "monitor" },
   { id: "agents", label: "Agents", icon: "agent" },
   { id: "connect", label: "Connect", icon: "link" },
   { id: "updates", label: "Updates", icon: "download" },
@@ -352,6 +354,49 @@ export const SECRETS_TEXTS = table("secrets", {
   },
 });
 
+export const COMPUTER = table("computer", {
+  enabled: {
+    title: "Allow AI threads to control desktop apps",
+    about:
+      "Off by default. When on, an AI thread asks your permission per app before reading or controlling its windows. Octet itself, password managers, and system security prompts are permanently excluded.",
+    needs: COMPUTER_CAP,
+    words: "computer use desktop screen mouse keyboard gui automation",
+  },
+  mode: {
+    title: "Default isolation mode",
+    about:
+      "Choose whether approved apps run on your desktop, in an isolated virtual desktop, or in a sandboxed desktop backend.",
+    needs: COMPUTER_CAP,
+    words: "scoped virtual desktop sandbox isolation",
+  },
+  remote: {
+    title: "Allow remote control through Octet Connect",
+    about:
+      "Off by default. Let your other full-access devices watch and take over Computer Use on this computer. Emergency stop and pause always remain available.",
+    needs: COMPUTER_CAP,
+    words: "remote connect phone watch take over",
+  },
+  excludedApps: {
+    title: "Extra excluded apps",
+    about:
+      "App names that Computer Use may never see or control, in addition to Octet, password managers, and system security prompts.",
+    needs: COMPUTER_CAP,
+    words: "blocklist exclude ignore private apps",
+  },
+  readiness: {
+    title: "Platform readiness and permissions",
+    about: "What this computer supports for accessibility trees, window capture, input, and virtual desktops.",
+    heading: true,
+    needs: COMPUTER_CAP,
+  },
+  sandbox: {
+    title: "Isolated desktop and sandbox",
+    about: "Start or stop an isolated virtual desktop or sandbox backend on this computer.",
+    heading: true,
+    needs: COMPUTER_CAP,
+  },
+});
+
 export const CONNECT = table("connect", {
   join: {
     title: "Join your Connect",
@@ -427,6 +472,7 @@ export const TABLES: Partial<Record<SettingsTab, Record<string, SettingText>>> =
   skills: SKILLS,
   tools: TOOLS,
   secrets: SECRETS_TEXTS,
+  computer: COMPUTER,
   agents: AGENTS,
   connect: CONNECT,
   updates: UPDATES,

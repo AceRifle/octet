@@ -32,6 +32,7 @@
 //! |             | got: `Skill said: …` or `Skill failed: …`                |
 //! | `[tools]`   | lists the tools Octet's tool server offers               |
 //! | `[browser:<tool> <json>]` | calls Octet's browser tool `browser_<tool>`  |
+//! | `[computer:<tool> <json>]` | calls Octet's Computer Use tool `computer_<tool>` (as above) |
 //! | `[server:<tool> <json>]`  | calls Octet's server tool `server_<tool>` (as above) |
 //! | `[secret:<tool> <json>]`  | calls Octet's secret tool `secret_<tool>` (as above): |
 //! |             | `[secret:list]`, `[secret:run {"command": "…"}]`          |
@@ -920,16 +921,21 @@ fn use_tool_server((command, args): &ToolServer, tool: Option<(&str, Value)>) ->
     answer
 }
 
-/// Every `[browser:<tool> <json>]`, `[server:<tool> <json>]`,
-/// `[secret:<tool> <json>]` and `[ask <json>]` in the prompt, in order:
-/// (`browser_<tool>` / `server_<tool>` / `secret_<tool>` / `ask` or the
-/// name as given, its input). The
-/// input may be left out (`{}`); the tool may be named with or without its
-/// `browser_` / `server_` / `secret_`. Behind a `[delegate:…]` cue they are
-/// the sub-agent's task, not this program's.
+/// Every `[browser:<tool> <json>]`, `[computer:<tool> <json>]`,
+/// `[server:<tool> <json>]`, `[secret:<tool> <json>]` and `[ask <json>]` in
+/// the prompt, in order: (`browser_<tool>` / `computer_<tool>` /
+/// `server_<tool>` / `secret_<tool>` / `ask` or the name as given, its input).
+/// The input may be left out (`{}`); the tool may be named with or without its
+/// `browser_` / `computer_` / `server_` / `secret_`. Behind a `[delegate:…]`
+/// cue they are the sub-agent's task, not this program's.
 pub(crate) fn browser_cues(prompt: &str) -> Vec<(String, Value)> {
-    const MARKERS: [(&str, &str); 4] =
-        [("[browser:", "browser_"), ("[server:", "server_"), ("[secret:", "secret_"), ("[ask", "ask")];
+    const MARKERS: [(&str, &str); 5] = [
+        ("[browser:", "browser_"),
+        ("[computer:", "computer_"),
+        ("[server:", "server_"),
+        ("[secret:", "secret_"),
+        ("[ask", "ask"),
+    ];
     if delegate_request(prompt).is_some() {
         return Vec::new();
     }

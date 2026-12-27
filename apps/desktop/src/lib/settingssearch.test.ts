@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import { markedParts } from "./library";
+import { COMPUTER_CAP } from "./computer";
 import { LIBRARY_EDIT } from "./libraryedit";
 import {
   entryMatches,
@@ -118,6 +119,24 @@ describe("what the search of Settings can find", () => {
     expect(found("new agent").map((entry) => entry.key)).toEqual(["agents:newAgent"]);
     // "Commands" is the sub-heading's name now.
     expect(SKILLS.ownCommands.title).toBe("Commands");
+  });
+
+  it("finds Computer Use rows only with an engine that supports computer_use", () => {
+    const keys = (can: (capability: string) => boolean) =>
+      settingsIndex({ ...EVERYTHING, shown: (text) => textShown(text, can, true) }).map((entry) => entry.key);
+    const computerKeys = [
+      "computer:enabled",
+      "computer:mode",
+      "computer:remote",
+      "computer:excludedApps",
+      "computer:readiness",
+      "computer:sandbox",
+    ];
+    expect(keys(() => true)).toEqual(expect.arrayContaining(computerKeys));
+    expect(keys((capability) => capability !== COMPUTER_CAP).filter((key) => computerKeys.includes(key))).toEqual([]);
+    expect(found("computer use").map((entry) => entry.tab)).toContain("computer");
+    expect(found("blocklist").map((entry) => entry.key)).toEqual(["computer:excludedApps"]);
+    expect(found("virtual desktop").map((entry) => entry.key)).toContain("computer:mode");
   });
 
   it("leaves out a section that is not offered here, and a row that is not drawn", () => {
@@ -241,12 +260,19 @@ describe("the key of the search of Settings", () => {
 describe("the sections draw their rows from the tables", () => {
   // A title written into a section by hand would be on the page and never found: there is none.
   const sources = import.meta.glob<string>(
-    ["../components/SettingsView.tsx", "../components/VoiceSettings.tsx", "../components/ConnectSettings.tsx", "../components/ToolServers.tsx", "../components/UsagePage.tsx"],
+    [
+      "../components/SettingsView.tsx",
+      "../components/VoiceSettings.tsx",
+      "../components/ConnectSettings.tsx",
+      "../components/ToolServers.tsx",
+      "../components/UsagePage.tsx",
+      "../components/ComputerSettings.tsx",
+    ],
     { query: "?raw", import: "default", eager: true },
   );
 
   it("has no setting title, section title or sub-heading in words of its own", () => {
-    expect(Object.keys(sources)).toHaveLength(5);
+    expect(Object.keys(sources)).toHaveLength(6);
     for (const [file, text] of Object.entries(sources)) {
       const own = [
         ...text.matchAll(/className="setting-title"[^>]*>\s*[A-Za-z][^<{]*/g),

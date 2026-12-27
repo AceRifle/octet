@@ -319,15 +319,17 @@ async fn the_ai_loads_a_skill_with_octets_own_tool() {
         }
 
         // Every thread has the skill tool, the browser tools, the secret
-        // tools, `ask`, `notify_user`, and the cross-thread tools; only one
-        // that may start sub-agents has `delegate` too.
+        // tools, `ask`, `notify_user`, the cross-thread tools, and the
+        // Computer Use tools; only one that may start sub-agents has
+        // `delegate` too.
         let browser = octet_backend::BROWSER_TOOLS.join(",");
         let tail = format!(
-            "{},{},{},{}",
+            "{},{},{},{},{}",
             octet_backend::SECRET_TOOLS.join(","),
             octet_backend::ASK_TOOL,
             octet_backend::NOTIFY_USER_TOOL,
             octet_backend::THREAD_TOOLS.join(","),
+            octet_backend::COMPUTER_TOOLS.join(","),
         );
         let tools = answer(&h.ask(&thread, "[tools]").await);
         assert_eq!(tools, format!("tools=skill,delegate,{browser},{tail}"), "{provider}");

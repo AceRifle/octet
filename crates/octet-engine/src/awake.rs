@@ -1,26 +1,63 @@
-//! Keeping the computer from going to sleep while threads are working.
+//! Keeping the computer (and optionally its display) from going to sleep while
+//! threads or Computer Use are active.
 //!
-//! The screen may still switch off; only sleep is held back, and only for as
-//! long as it is asked for. When the engine exits, the hold ends by itself.
+//! `AwakeLevel::System` holds back idle sleep while allowing the screen to
+//! switch off. `AwakeLevel::Display` also prevents display sleep/dimming so
+//! active Computer Use screenshots and GUI input keep working. When the engine
+//! exits, the hold ends by itself.
+
+/// How strongly the computer is asked to stay awake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AwakeLevel {
+    /// No awake request is held.
+    #[default]
+    Off,
+    /// Prevent idle system sleep while allowing the display to switch off.
+    System,
+    /// Prevent both idle system sleep and display sleep (active Computer Use).
+    Display,
+}
 
 #[derive(Default)]
 pub struct KeepAwake {
-    on: bool,
+    level: AwakeLevel,
     hold: Option<platform::Hold>,
 }
 
 impl KeepAwake {
     /// Ask for the computer to stay awake, or stop asking.
+    #[allow(dead_code)]
     pub fn set(&mut self, on: bool) {
-        if on == self.on {
+        self.set_level(if on { AwakeLevel::System } else { AwakeLevel::Off });
+    }
+
+    /// Set the desired keep-awake level.
+    pub fn set_level(&mut self, level: AwakeLevel) {
+        if level == self.level {
             return;
         }
-        self.on = on;
-        if on {
-            self.hold = platform::Hold::start();
-        } else {
-            self.hold = None;
+        self.level = level;
+        match level {
+            AwakeLevel::Off => {
+                self.hold = None;
+            }
+            AwakeLevel::System => {
+                // Start the new hold before replacing the previous one so there is no gap.
+                let next = platform::Hold::start(false);
+                self.hold = next;
+            }
+            AwakeLevel::Display => {
+                // Start the new hold before replacing the previous one so there is no gap.
+                let next = platform::Hold::start(true);
+                self.hold = next;
+            }
         }
+    }
+
+    /// The currently requested keep-awake level.
+    #[allow(dead_code)]
+    pub fn level(&self) -> AwakeLevel {
+        self.level
     }
 }
 
@@ -50,6 +87,7 @@ mod platform {
     }
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
     pub fn on_ac_power() -> bool {
         let mut status = SystemPowerStatus {
@@ -76,14 +114,19 @@ mod platform {
     }
 
     impl Hold {
-        pub fn start() -> Option<Self> {
+        pub fn start(display: bool) -> Option<Self> {
+            let flags = if display {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            } else {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            };
             let (release, released) = channel::<()>();
             std::thread::Builder::new()
                 .name("keep-awake".into())
                 .spawn(move || {
                     // SAFETY: a plain Win32 call that takes flags and affects
                     // only this thread's own power request.
-                    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+                    unsafe { SetThreadExecutionState(flags) };
                     // Returns when the sender is dropped.
                     let _ = released.recv();
                     unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
@@ -110,16 +153,22 @@ mod platform {
     }
 
     /// On macOS, `caffeinate -i` prevents idle sleep while letting the display
-    /// switch off, ending automatically when this process exits.
+    /// switch off; adding `-d` also prevents the display from sleeping. The
+    /// helper ends automatically when this process exits.
     pub struct Hold {
         helper: Child,
     }
 
     impl Hold {
-        pub fn start() -> Option<Self> {
-            Command::new("/usr/bin/caffeinate")
-                .args(["-i", "-w", &std::process::id().to_string()])
-                .stdin(Stdio::null())
+        pub fn start(display: bool) -> Option<Self> {
+            let pid = std::process::id().to_string();
+            let mut cmd = Command::new("/usr/bin/caffeinate");
+            if display {
+                cmd.args(["-d", "-i", "-w", &pid]);
+            } else {
+                cmd.args(["-i", "-w", &pid]);
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -176,16 +225,11 @@ mod platform {
     }
 
     impl Hold {
-        pub fn start() -> Option<Self> {
+        pub fn start(display: bool) -> Option<Self> {
+            let why =
+                if display { "--why=AI Computer Use is active" } else { "--why=AI threads are working" };
             Command::new("systemd-inhibit")
-                .args([
-                    "--what=sleep:idle",
-                    "--who=Octet",
-                    "--why=AI threads are working",
-                    "--mode=block",
-                    "sleep",
-                    "infinity",
-                ])
+                .args(["--what=sleep:idle", "--who=Octet", why, "--mode=block", "sleep", "infinity"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -210,10 +254,38 @@ mod tests {
     #[test]
     fn can_be_switched_on_and_off_repeatedly() {
         let mut awake = KeepAwake::default();
+        assert_eq!(awake.level(), AwakeLevel::Off);
         awake.set(false);
+        assert_eq!(awake.level(), AwakeLevel::Off);
         awake.set(true);
+        assert_eq!(awake.level(), AwakeLevel::System);
         awake.set(true);
+        assert_eq!(awake.level(), AwakeLevel::System);
         awake.set(false);
+        assert_eq!(awake.level(), AwakeLevel::Off);
         awake.set(true);
+        assert_eq!(awake.level(), AwakeLevel::System);
+    }
+
+    #[test]
+    fn transitions_between_off_system_and_display() {
+        let mut awake = KeepAwake::default();
+        assert_eq!(awake.level(), AwakeLevel::Off);
+
+        awake.set_level(AwakeLevel::System);
+        assert_eq!(awake.level(), AwakeLevel::System);
+        awake.set_level(AwakeLevel::System);
+        assert_eq!(awake.level(), AwakeLevel::System);
+
+        awake.set_level(AwakeLevel::Display);
+        assert_eq!(awake.level(), AwakeLevel::Display);
+        awake.set_level(AwakeLevel::Display);
+        assert_eq!(awake.level(), AwakeLevel::Display);
+
+        awake.set_level(AwakeLevel::System);
+        assert_eq!(awake.level(), AwakeLevel::System);
+
+        awake.set_level(AwakeLevel::Off);
+        assert_eq!(awake.level(), AwakeLevel::Off);
     }
 }

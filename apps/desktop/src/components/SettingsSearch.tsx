@@ -6,6 +6,7 @@
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 
+import { COMPUTER_CAP } from "../lib/computer";
 import { profileSummary } from "../lib/format";
 import { isImeEvent } from "../lib/ime";
 import { markedParts } from "../lib/library";
@@ -58,7 +59,12 @@ export const SETTINGS_SEARCH = "settings-search";
  */
 export function tabOffered(state: State, id: SettingsTab): boolean {
   const canVoice = can(state, "voice") && dictationOffered(can(state, "dictation"));
-  return (id !== "voice" || canVoice) && (id !== "updates" || atTheComputer()) && (id !== "secrets" || secretsOffered(state));
+  return (
+    (id !== "voice" || canVoice) &&
+    (id !== "updates" || atTheComputer()) &&
+    (id !== "secrets" || secretsOffered(state)) &&
+    (id !== "computer" || can(state, COMPUTER_CAP))
+  );
 }
 
 /** Whether a section shows its settings: on a phone with none of the computers on, only Connect and Usage do. */

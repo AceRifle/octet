@@ -1,0 +1,44 @@
+[package]
+name = "octet-computer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Cross-platform desktop automation driver: accessibility tree first, window-scoped screenshots and input fallback, plus isolated virtual desktop and sandbox helpers"
+
+# Standalone driver layer: knows no engine, runner, or protocol.
+# Linux links zero X11/Wayland/PipeWire/AT-SPI/D-Bus shared libraries;
+# Windows uses only standard Windows system DLLs; macOS uses only Apple
+# system frameworks (CoreFoundation, CoreGraphics, ApplicationServices).
+
+[dependencies]
+anyhow.workspace = true
+png = "0.18"
+serde.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = { version = "0.25", features = ["highsierra"] }
+libc = "0.2"

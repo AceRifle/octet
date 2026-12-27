@@ -115,6 +115,10 @@ pub fn setup(extra: &[(&str, &str)]) {
         // "Start with the computer" is written into the scratch home as a
         // file, never registered with the system.
         std::env::set_var("OCTET_AUTOSTART_DRY", "1");
+        // Computer Use always runs against the deterministic in-memory
+        // FakeDriver in tests, never the real desktop UI Automation / CGEvent
+        // / xdotool APIs.
+        std::env::set_var("OCTET_COMPUTER_DRIVER", "fake");
         // Tailscale's program is the stand-in, always: no test may reach
         // the real one. (It only answers a test that gives it a folder,
         // `OCTET_FAKE_TAILSCALE`; see the stand-in's `tailscale`.)

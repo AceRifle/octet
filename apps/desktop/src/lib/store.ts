@@ -190,6 +190,7 @@ import { FINISH_SOUND_KEY, finishSoundEnabled, playFinishSound, setFinishSoundEn
 import { arrangeKept, keepArrange, listArrange, type Arrange } from "./threadlist";
 import { ENTER_STEERS_KEY, QUEUE_HELD, type QueueRefusal } from "./queue";
 import { STEP_CHANGES } from "./steps";
+import { COMPUTER_CAP } from "./computer";
 import type { GitAction } from "./gitactions";
 import {
   dropRecent,
@@ -211,6 +212,13 @@ import type {
   BrowserState,
   BrowserTab,
   CommandInfo,
+  ComputerAlert,
+  ComputerControlAction,
+  ComputerInput,
+  ComputerSandboxAction,
+  ComputerState,
+  ComputerStatus,
+  ComputerWindow,
   ConnectAsking,
   ConnectDevice,
   ConnectGate,
@@ -304,11 +312,41 @@ export type SettingsTab =
   | "skills"
   | "tools"
   | "secrets"
+  | "computer"
   | "agents"
   | "connect"
   | "updates";
 
 export type { Draft, MachineState } from "./machines";
+
+/** A thread's Computer Use state and visible windows, as its engine last said. */
+export interface ComputerOf {
+  /** `null` until the engine has answered or sent a state update. */
+  state: ComputerState | null;
+  /** Desktop windows visible to Computer Use when last listed for this thread. */
+  windows: readonly ComputerWindow[];
+  /** Connection generation (`connection`, or its computer's) when last loaded; 0 for never loaded. */
+  heard: number;
+  /** Plain-language refusal from the last Computer Use action on this thread, if any. */
+  problem: string | null;
+}
+
+/** High-visibility banner state while Computer Use is actively controlling a desktop window. */
+export interface ComputerAlertState extends ComputerAlert {
+  /** Which Connect computer emitted the alert (`null`: this computer / phone stand-in). */
+  machine: string | null;
+}
+
+/** Stable empty window list for React `useStore` selectors (`Object.is`-safe). */
+export const EMPTY_COMPUTER_WINDOWS: readonly ComputerWindow[] = [];
+
+/** Stable empty per-thread Computer Use record for React `useStore` selectors (`Object.is`-safe). */
+export const NO_COMPUTER: ComputerOf = {
+  state: null,
+  windows: EMPTY_COMPUTER_WINDOWS,
+  heard: 0,
+  problem: null,
+};
 
 /** A thread's browser, as its engine last said it. */
 export interface BrowserOf {
@@ -459,6 +497,14 @@ export interface State {
   sideQuestionOpen: boolean;
   /** Whether the live Helpers / swarm overview pane is open beside the active thread. */
   helpersPaneOpen: boolean;
+  /** Whether the live Computer Use pane is open beside the active thread. */
+  computerOpen: boolean;
+  /** Each thread's Computer Use state and window list, keyed by thread id. */
+  computers: Readonly<Record<string, ComputerOf>>;
+  /** Computer Use readiness and active status by computer (`""`: this computer, or Connect machine id). */
+  computerStatuses: Readonly<Record<string, ComputerStatus>>;
+  /** Active high-visibility Computer Use alert banner, or `null` when idle. */
+  computerAlert: ComputerAlertState | null;
   /** Active side-question thread id per parent thread id. */
   sideThreadByParent: Record<string, string>;
   /** Unsent side-question draft text per parent thread id. */
@@ -745,6 +791,10 @@ let state: State = {
   reviewing: false,
   sideQuestionOpen: false,
   helpersPaneOpen: false,
+  computerOpen: false,
+  computers: {},
+  computerStatuses: {},
+  computerAlert: null,
   sideThreadByParent: {},
   sideDraftByParent: {},
   reviewAt: null,
@@ -1412,6 +1462,13 @@ function receive(machine: string | null, batch: Notification[]): void {
       if ((state.home[note.browser_frame.thread] ?? null) === machine) for (const listener of frameListeners) listener(note.browser_frame);
       continue;
     }
+    // A live Computer Use preview frame goes straight to active frame subscribers (zero store state churn).
+    if ("computer_frame" in note) {
+      if ((state.home[note.computer_frame.thread] ?? null) === machine) {
+        for (const listener of computerFrameListeners) listener(note.computer_frame);
+      }
+      continue;
+    }
     waiting.push({ machine, note });
   }
   if (waiting.length === 0) return;
@@ -1433,6 +1490,8 @@ function takeIn(): void {
   let machines = state.machines;
   let browsers = state.browsers;
   let browserSetup = state.browserSetup;
+  let computers = state.computers;
+  let computerAlert = state.computerAlert;
   let threadGit = state.threadGit;
   let providerVersions = state.providerVersions;
   let providerUpdates = state.providerUpdates;
@@ -1618,6 +1677,31 @@ function takeIn(): void {
       const key = machine ?? "";
       browserSetup = { ...browserSetup, [key]: withInstall(browserSetup[key], note.browser_install) };
       if (installEnded(note.browser_install)) installed.add(key);
+    } else if ("computer_state" in note) {
+      const thread = note.computer_state.thread;
+      if ((home[thread] ?? null) !== machine) continue;
+      const before = computers[thread] ?? NO_COMPUTER;
+      computers = {
+        ...computers,
+        [thread]: { ...before, state: note.computer_state.state, problem: null },
+      };
+    } else if ("computer_alert" in note) {
+      const alert = note.computer_alert;
+      if (alert.active) {
+        computerAlert = {
+          active: true,
+          thread: alert.thread ?? null,
+          app: alert.app ?? null,
+          message: alert.message ?? null,
+          machine,
+        };
+      } else if (
+        computerAlert !== null &&
+        computerAlert.machine === machine &&
+        (alert.thread == null || computerAlert.thread === null || computerAlert.thread === alert.thread)
+      ) {
+        computerAlert = null;
+      }
     } else if ("thread_git" in note) {
       // Only of a thread that is that computer's.
       if ((home[note.thread_git.thread] ?? null) !== machine) continue;
@@ -1676,6 +1760,8 @@ function takeIn(): void {
     machines,
     browsers,
     browserSetup,
+    computers,
+    computerAlert,
     threadGit,
     providerVersions,
     providerUpdates,
@@ -1722,6 +1808,7 @@ export function selectThread(thread: string | null, open = true): void {
     patch.browsing = false;
     patch.sideQuestionOpen = false;
     patch.helpersPaneOpen = false;
+    patch.computerOpen = false;
     if (thread !== null && state.terminalsShown[thread] === true) {
       const { [thread]: _shown, ...others } = state.terminalsShown;
       patch.terminalsShown = others;
@@ -1832,9 +1919,12 @@ export function backToList(): void {
 
 /** Open or close what the thread on screen changed. */
 export function setReviewing(open: boolean): void {
-  // One side pane at a time: the changes take the place of the browser / side question / helpers.
-  if (state.reviewing !== open || (open && (state.browsing || state.sideQuestionOpen || state.helpersPaneOpen))) {
-    set({ reviewing: open, ...(open ? { browsing: false, sideQuestionOpen: false, helpersPaneOpen: false } : {}) });
+  // One side pane at a time: the changes take the place of the browser / side question / helpers / computer use.
+  if (state.reviewing !== open || (open && (state.browsing || state.sideQuestionOpen || state.helpersPaneOpen || state.computerOpen))) {
+    set({
+      reviewing: open,
+      ...(open ? { browsing: false, sideQuestionOpen: false, helpersPaneOpen: false, computerOpen: false } : {}),
+    });
   }
 }
 
@@ -1849,6 +1939,7 @@ export function openChangesAt(thread: string, action: GitAction): void {
     browsing: false,
     sideQuestionOpen: false,
     helpersPaneOpen: false,
+    computerOpen: false,
     reviewAt: { thread, action, n: (state.reviewAt?.n ?? 0) + 1 },
   };
   if (isNarrow() && state.terminalsShown[thread] === true) {
@@ -1873,7 +1964,13 @@ export function showBrowser(open: boolean): void {
     if (state.browsing) set({ browsing: false });
     return;
   }
-  const patch: Partial<State> = { browsing: true, reviewing: false, sideQuestionOpen: false, helpersPaneOpen: false };
+  const patch: Partial<State> = {
+    browsing: true,
+    reviewing: false,
+    sideQuestionOpen: false,
+    helpersPaneOpen: false,
+    computerOpen: false,
+  };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
     const { [thread]: _shown, ...others } = state.terminalsShown;
@@ -1897,7 +1994,13 @@ export function showSideQuestion(open: boolean): void {
     if (state.sideQuestionOpen) set({ sideQuestionOpen: false });
     return;
   }
-  const patch: Partial<State> = { sideQuestionOpen: true, browsing: false, reviewing: false, helpersPaneOpen: false };
+  const patch: Partial<State> = {
+    sideQuestionOpen: true,
+    browsing: false,
+    reviewing: false,
+    helpersPaneOpen: false,
+    computerOpen: false,
+  };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
     const { [thread]: _shown, ...others } = state.terminalsShown;
@@ -1918,6 +2021,29 @@ export function showHelpersPane(open?: boolean): void {
     browsing: false,
     reviewing: false,
     sideQuestionOpen: false,
+    computerOpen: false,
+  };
+  const thread = state.selected;
+  if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
+    const { [thread]: _shown, ...others } = state.terminalsShown;
+    patch.terminalsShown = others;
+  }
+  set(patch);
+}
+
+/** Open, close, or toggle the live Computer Use pane beside the active thread. */
+export function showComputer(open?: boolean): void {
+  const next = open ?? !state.computerOpen;
+  if (!next) {
+    if (state.computerOpen) set({ computerOpen: false });
+    return;
+  }
+  const patch: Partial<State> = {
+    computerOpen: true,
+    browsing: false,
+    reviewing: false,
+    sideQuestionOpen: false,
+    helpersPaneOpen: false,
   };
   const thread = state.selected;
   if (isNarrow() && thread !== null && state.terminalsShown[thread] === true) {
@@ -3644,7 +3770,7 @@ export async function deleteThread(thread: string, worktree: boolean): Promise<b
   const onScreen = state.selected !== null && gone.includes(state.selected);
   set({
     threads: without(state.threads, gone),
-    ...(onScreen ? { selected: null, reviewing: false, browsing: false } : {}),
+    ...(onScreen ? { selected: null, reviewing: false, browsing: false, computerOpen: false } : {}),
   });
   if (onScreen) remember("octet.thread", "");
   try {
@@ -3723,6 +3849,13 @@ export function forgetThreads(known: readonly string[]): void {
     browserOpening: without(state.browserOpening, known),
     browserProblem: without(state.browserProblem, known),
     browserServers: without(state.browserServers, known),
+    computers: without(state.computers, known),
+    computerAlert:
+      state.computerAlert !== null &&
+      state.computerAlert.thread != null &&
+      known.includes(state.computerAlert.thread)
+        ? null
+        : state.computerAlert,
     home: without(state.home, known),
     waitAsks: without(state.waitAsks, known),
     stepShown: without(state.stepShown, known),
@@ -3738,7 +3871,7 @@ export function forgetThreads(known: readonly string[]): void {
     reviewAt: state.reviewAt !== null && known.includes(state.reviewAt.thread) ? null : state.reviewAt,
     clearing: state.clearing !== null && known.includes(state.clearing) ? null : state.clearing,
     pageAsk: state.pageAsk !== null && known.includes(state.pageAsk.thread) ? null : state.pageAsk,
-    ...(onScreen ? { selected: null, reviewing: false, browsing: false } : {}),
+    ...(onScreen ? { selected: null, reviewing: false, browsing: false, computerOpen: false } : {}),
   });
   if (onScreen) remember("octet.thread", "");
   for (const forget of forgetters) forget(known);
@@ -5945,7 +6078,7 @@ export async function removeProject(dir: string, machine: string | null = null, 
     ...(archivedBefore !== undefined
       ? { archivedThreads: { ...state.archivedThreads, [listKey(machine)]: archivedBefore.filter((thread) => !gone.includes(thread.meta.id)) } }
       : {}),
-    ...(onScreen ? { selected: null, reviewing: false, browsing: false } : {}),
+    ...(onScreen ? { selected: null, reviewing: false, browsing: false, computerOpen: false } : {}),
     ...(state.projectPage !== null && sameFolder(state.projectPage.dir, dir) ? { projectPage: null } : {}),
   });
   if (onScreen) remember("octet.thread", "");
@@ -7256,6 +7389,13 @@ function forgotten(gone: readonly string[]): Partial<State> {
     browserOpening: without(state.browserOpening, gone),
     browserProblem: without(state.browserProblem, gone),
     browserServers: without(state.browserServers, gone),
+    computers: without(state.computers, gone),
+    computerAlert:
+      state.computerAlert !== null &&
+      state.computerAlert.thread != null &&
+      gone.includes(state.computerAlert.thread)
+        ? null
+        : state.computerAlert,
     // A thread of it that was on screen gives way to the new-thread screen.
     selected: state.selected !== null && gone.includes(state.selected) ? null : state.selected,
     focus: state.focus !== null && gone.includes(state.focus.thread) ? null : state.focus,
@@ -9049,6 +9189,212 @@ export function browserInput(thread: string, tab: string, input: BrowserInput): 
       sending.delete(thread);
     }
   })();
+}
+
+// ───────────────────────── desktop computer use ─────────────────────────
+//
+// Computer Use runs strictly on the thread's engine (opt-in per machine);
+// live preview frames go straight to active frame subscribers (`onComputerFrame`)
+// with zero store state churn, and typed input is never kept in state or logs.
+
+/** A live preview frame of a Computer Use window, as it arrives. */
+export type ComputerFrame = Extract<Notification, { computer_frame: unknown }>["computer_frame"];
+
+const computerFrameListeners = new Set<(frame: ComputerFrame) => void>();
+
+/** Subscribe to live Computer Use preview frames (never kept in store state). */
+export function onComputerFrame(listener: (frame: ComputerFrame) => void): () => void {
+  computerFrameListeners.add(listener);
+  return () => computerFrameListeners.delete(listener);
+}
+
+/**
+ * Whether the engine owning `threadOrMachine` (a thread id, a Connect machine
+ * id, or `null`/omitted for this computer) supports Computer Use (`computer_use`).
+ */
+export function canComputerUse(from: State, threadOrMachine?: string | null): boolean {
+  if (threadOrMachine === undefined || threadOrMachine === null || threadOrMachine === "") {
+    return can(from, COMPUTER_CAP, null);
+  }
+  if (threadOrMachine in from.threads || threadOrMachine in from.home) {
+    return can(from, COMPUTER_CAP, from.home[threadOrMachine] ?? null);
+  }
+  return can(from, COMPUTER_CAP, threadOrMachine);
+}
+
+/** A thread's Computer Use state and window list (`Object.is`-stable fallback). */
+export function computerOf(from: State, thread: string): ComputerOf {
+  return from.computers[thread] ?? NO_COMPUTER;
+}
+
+/** A computer's Computer Use readiness and active status (`Object.is`-stable fallback). */
+export function computerStatusOf(from: State, machine?: string | null): ComputerStatus | null {
+  return from.computerStatuses[machine ?? ""] ?? null;
+}
+
+function changeComputer(thread: string, change: Partial<ComputerOf>): void {
+  set({ computers: { ...state.computers, [thread]: { ...computerOf(state, thread), ...change } } });
+}
+
+/** Ask a computer's engine (`null`/omitted: this computer) for its Computer Use readiness and status. */
+export async function loadComputerStatus(machine: string | null = null): Promise<ComputerStatus | null> {
+  if (!can(state, COMPUTER_CAP, machine)) return null;
+  try {
+    const response = await ask({ computer_status: {} }, machine);
+    if (!has(response, "computer_status")) return null;
+    const status = response.computer_status;
+    set({ computerStatuses: { ...state.computerStatuses, [machine ?? ""]: status } });
+    return status;
+  } catch {
+    return null;
+  }
+}
+
+/** Ask a thread's engine for its live Computer Use state. */
+export async function loadComputerState(thread: string): Promise<ComputerState | null> {
+  if (!canComputerUse(state, thread)) return null;
+  const heard = connectionOf(state, thread);
+  try {
+    const response = await ask({ computer_state: { thread } });
+    if (!has(response, "computer_state")) return null;
+    const next = response.computer_state;
+    changeComputer(thread, { state: next, heard, problem: null });
+    return next;
+  } catch (err) {
+    changeComputer(thread, { heard, problem: messageOf(err) });
+    return null;
+  }
+}
+
+/** Ask a computer's engine for desktop windows visible to Computer Use. */
+export async function loadComputerWindows(
+  thread?: string | null,
+  includeVirtual = false,
+  machine?: string | null,
+): Promise<readonly ComputerWindow[]> {
+  const targetMachine = machine ?? (thread ? (state.home[thread] ?? null) : null);
+  if (!can(state, COMPUTER_CAP, targetMachine)) return EMPTY_COMPUTER_WINDOWS;
+  try {
+    const response = await ask(
+      {
+        computer_windows: {
+          ...(thread ? { thread } : {}),
+          include_virtual: includeVirtual,
+        },
+      },
+      targetMachine,
+    );
+    if (!has(response, "computer_windows")) return EMPTY_COMPUTER_WINDOWS;
+    const list = response.computer_windows.windows;
+    const windows = list.length > 0 ? list : EMPTY_COMPUTER_WINDOWS;
+    if (thread) {
+      changeComputer(thread, { windows, heard: connectionOf(state, thread), problem: null });
+    }
+    return windows;
+  } catch (err) {
+    if (thread) changeComputer(thread, { problem: messageOf(err) });
+    return EMPTY_COMPUTER_WINDOWS;
+  }
+}
+
+/** Start receiving live preview frames for `thread`'s Computer Use session. */
+export async function followComputer(
+  thread: string,
+  width: number,
+  height: number,
+  window?: string | null,
+): Promise<boolean> {
+  if (!canComputerUse(state, thread)) return false;
+  try {
+    const response = await ask({
+      computer_follow: {
+        thread,
+        ...(window ? { window } : {}),
+        width: Math.max(1, Math.round(width)),
+        height: Math.max(1, Math.round(height)),
+      },
+    });
+    if (has(response, "computer_state")) {
+      changeComputer(thread, {
+        state: response.computer_state,
+        heard: connectionOf(state, thread),
+        problem: null,
+      });
+      return true;
+    }
+    return response === "ok";
+  } catch (err) {
+    changeComputer(thread, { problem: messageOf(err) });
+    return false;
+  }
+}
+
+/** Stop receiving live preview frames for `thread`'s Computer Use session. */
+export function unfollowComputer(thread: string): void {
+  if (!canComputerUse(state, thread)) return;
+  ask({ computer_unfollow: { thread } }).catch(() => undefined);
+}
+
+/** Acknowledge receipt of live preview frame `seq` so the next frame may be sent. */
+export function ackComputerFrame(thread: string, seq: number): void {
+  ask({ computer_frame_ack: { thread, seq } }).catch(() => undefined);
+}
+
+/** Send a Computer Use control action (take over, hand back, pause, emergency stop, revoke app(s)). */
+export async function controlComputer(
+  thread: string,
+  control: ComputerControlAction,
+): Promise<ComputerState | null> {
+  if (!canComputerUse(state, thread)) return null;
+  changeComputer(thread, { problem: null });
+  try {
+    const response = await ask({ computer_control: { thread, control } });
+    if (!has(response, "computer_state")) return null;
+    const next = response.computer_state;
+    changeComputer(thread, { state: next, heard: connectionOf(state, thread), problem: null });
+    return next;
+  } catch (err) {
+    const msg = messageOf(err);
+    changeComputer(thread, { problem: msg });
+    toast("error", msg);
+    return null;
+  }
+}
+
+/** Forward direct pointer or keyboard input to `window` while taking over Computer Use. Never stored or logged. */
+export async function sendComputerInput(
+  thread: string,
+  window: string,
+  input: ComputerInput,
+): Promise<boolean> {
+  if (!canComputerUse(state, thread)) return false;
+  try {
+    await ask({ computer_input: { thread, window, input } });
+    if (computerOf(state, thread).problem !== null) changeComputer(thread, { problem: null });
+    return true;
+  } catch (err) {
+    const quiet = input.kind === "move" || input.kind === "scroll";
+    if (!quiet) changeComputer(thread, { problem: messageOf(err) });
+    return false;
+  }
+}
+
+/** Start, stop, or inspect an isolated virtual desktop or sandbox backend on `machine` (`null`: this computer). */
+export async function controlComputerSandbox(
+  sandbox: ComputerSandboxAction,
+  machine: string | null = null,
+): Promise<ComputerStatus | null> {
+  if (!can(state, COMPUTER_CAP, machine)) return null;
+  try {
+    const response = await ask({ computer_sandbox: { sandbox } }, machine);
+    if (!has(response, "computer_status")) return null;
+    const status = response.computer_status;
+    set({ computerStatuses: { ...state.computerStatuses, [machine ?? ""]: status } });
+    return status;
+  } catch (err) {
+    toast("error", messageOf(err));
+    return null;
+  }
 }
 
 // ───────────────────────── updates ─────────────────────────

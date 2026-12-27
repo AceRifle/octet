@@ -124,7 +124,7 @@ fn print_profile(profile: &Profile, accounts: &[Account]) {
 // ───────────────────────── switches ─────────────────────────
 
 /// The switches, by the name used on the command line.
-pub const SWITCHES: [(&str, &str); 14] = [
+pub const SWITCHES: [(&str, &str); 15] = [
     ("failover", "When an account runs out, carry on with the next account of the same provider"),
     ("notifications", "Tell me when a thread finishes, needs an answer or runs out of usage"),
     ("keep-awake", "Keep the computer from sleeping while threads are working"),
@@ -159,6 +159,7 @@ pub const SWITCHES: [(&str, &str); 14] = [
     ),
     ("provider-updates", "Octet looks for new versions of the AI programs you use"),
     ("auto-update", "Octet checks for signed updates to itself and keeps itself up to date in the background"),
+    ("computer-use", "Let threads inspect and control desktop apps on this computer (asks per app)"),
 ];
 
 pub fn switch<'a>(settings: &'a mut Settings, key: &str) -> Option<&'a mut bool> {
@@ -177,6 +178,8 @@ pub fn switch<'a>(settings: &'a mut Settings, key: &str) -> Option<&'a mut bool>
         "codex-shared" => Some(&mut settings.codex_shared),
         "provider-updates" => Some(&mut settings.provider_updates),
         "auto-update" => Some(&mut settings.auto_update),
+        "computer-use" => Some(&mut settings.computer_use),
+        "computer-use-remote" => Some(&mut settings.computer_use_remote),
         _ => None,
     }
 }
@@ -285,6 +288,17 @@ pub async fn settings(paths: &Paths, key: Option<String>, value: Option<String>)
         PROJECTS_DIR => return projects_dir(&client, settings, value).await,
         ALLOW_SETUP => return allow_setup(&client, settings, value).await,
         FORBID_SETUP => return forbid_setup(&client, settings, value).await,
+        COMPUTER_USE_MODE => {
+            let Some(value) = value else {
+                println!("{}", crate::computer::mode_name(settings.computer_use_mode));
+                return Ok(());
+            };
+            let mode = crate::computer::parse_mode(&value)?;
+            settings.computer_use_mode = mode;
+            client.set_settings(settings).await?;
+            println!("{COMPUTER_USE_MODE} is now {}.", crate::computer::mode_summary(mode));
+            return Ok(());
+        }
         _ => {}
     }
     if key.trim().eq_ignore_ascii_case(LONGEST_WAIT) || key.trim().eq_ignore_ascii_case("longest_wait") {
@@ -329,7 +343,15 @@ pub async fn settings(paths: &Paths, key: Option<String>, value: Option<String>)
     let names: Vec<&str> = SWITCHES
         .iter()
         .map(|(name, _)| *name)
-        .chain([CONNECT, LONGEST_WAIT, PROJECTS_DIR, ALLOW_SETUP, FORBID_SETUP])
+        .chain([
+            "computer-use-remote",
+            COMPUTER_USE_MODE,
+            CONNECT,
+            LONGEST_WAIT,
+            PROJECTS_DIR,
+            ALLOW_SETUP,
+            FORBID_SETUP,
+        ])
         .collect();
     let Some(current) = switch(&mut settings, &key) else {
         bail!("There is no setting called `{key}`. Available: {}", names.join(", "));
@@ -367,6 +389,8 @@ pub async fn settings(paths: &Paths, key: Option<String>, value: Option<String>)
 
 // ───────────────────────── projects ─────────────────────────
 
+/// Default Computer Use isolation mode on this computer.
+pub const COMPUTER_USE_MODE: &str = "computer-use-mode";
 /// Where cloned projects go.
 pub const PROJECTS_DIR: &str = "projects-dir";
 /// Let a project's set-up command run in its new copies, and take that back.

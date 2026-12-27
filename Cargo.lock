@@ -3902,6 +3902,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "octet-computer"
+version = "1.9.3"
+dependencies = [
+ "anyhow",
+ "core-foundation",
+ "core-graphics",
+ "libc",
+ "png",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "octet-connect"
 version = "1.9.3"
 dependencies = [
@@ -3986,6 +4000,7 @@ dependencies = [
  "octet-accounts",
  "octet-backend",
  "octet-browser",
+ "octet-computer",
  "octet-core",
  "octet-routing",
  "octet-speech",

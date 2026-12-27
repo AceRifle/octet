@@ -79,3 +79,4 @@ OCTET_NPM_REGISTRY_URL = "http://127.0.0.1:9"
 OCTET_NPM_BIN = { value = "target/fenced/no-package-manager-here", relative = true }
 OCTET_WINGET_BIN = { value = "target/fenced/no-package-manager-here", relative = true }
 OCTET_BREW_BIN = { value = "target/fenced/no-package-manager-here", relative = true }
+OCTET_COMPUTER_DRIVER = "fake"

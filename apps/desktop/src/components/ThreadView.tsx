@@ -56,11 +56,15 @@ import {
   signIn,
   browserOf,
   canBrowse,
+  canComputerUse,
   canSideQuestion,
+  computerOf,
   connectionOf,
   loadBrowser,
+  loadComputerState,
   setReviewing,
   showBrowser,
+  showComputer,
   showHelpersPane,
   showSideQuestion,
   showTerminals,
@@ -81,6 +85,7 @@ import { BackButton } from "./Back";
 import { MissingMark, ProjectBadge, ShowListButton } from "./Sidebar";
 import { BrowserPane, browserHint } from "./BrowserPane";
 import { Composer } from "./Composer";
+import { ComputerPane } from "./ComputerPane";
 import { ContinueDialog, useDestinations } from "./ContinueDialog";
 import { QuestionPanel } from "./QuestionPanel";
 import { DetailsCard } from "./DetailsCard";
@@ -327,6 +332,10 @@ function Header({
   browserTabs,
   hasBrowser,
   onBrowser,
+  computerShown,
+  hasComputer,
+  computerActive,
+  onComputer,
   sideQuestionShown,
   hasSideQuestion,
   onSideQuestion,
@@ -354,6 +363,10 @@ function Header({
   /** The thread's engine has a browser (or the thread already has tabs); else there is no button for one. */
   hasBrowser: boolean;
   onBrowser: () => void;
+  computerShown: boolean;
+  hasComputer: boolean;
+  computerActive: boolean;
+  onComputer: () => void;
   sideQuestionShown: boolean;
   hasSideQuestion: boolean;
   onSideQuestion: () => void;
@@ -574,6 +587,17 @@ function Header({
             countLabel={tabsLabel}
             title={browserHint(browserShown, hints)}
             onClick={onBrowser}
+          />
+        )}
+        {/* Visible on look-only devices too so they can watch Computer Use live. */}
+        {hasComputer && (
+          <HeadButton
+            id="computer-button"
+            icon="monitor"
+            pressed={computerShown}
+            dot={computerActive}
+            title={computerShown ? "Hide Computer Use pane" : "Open Computer Use pane"}
+            onClick={onComputer}
           />
         )}
         {/* Connect's copy keeps the conversation only: what the thread changed is on its computer. */}
@@ -812,6 +836,7 @@ function Thread({
       if (narrow) {
         setReviewing(false);
         showBrowser(false);
+        showComputer(false);
         showSideQuestion(false);
         showHelpersPane(false);
       }
@@ -833,6 +858,28 @@ function Thread({
   useEffect(() => {
     if (!archived && capable && reached && browserHeard !== connection) void loadBrowser(meta.id);
   }, [meta.id, archived, capable, reached, connection, browserHeard]);
+
+  const computerShown = useStore((state) => state.computerOpen) && !archived;
+  const hasComputer = useStore((state) => canComputerUse(state, meta.id)) && !archived;
+  const computerState = useStore((state) => computerOf(state, meta.id));
+  const computerHolder = computerState.state?.holder ?? "idle";
+  useEffect(() => {
+    if (hasComputer && reached && computerState.heard !== connection) void loadComputerState(meta.id);
+  }, [meta.id, hasComputer, reached, connection, computerState.heard]);
+  const toggleComputer = () => {
+    if (!hasComputer) return;
+    if (computerShown) {
+      showComputer(false);
+      document.getElementById("computer-button")?.focus();
+    } else {
+      if (narrow && terminalShown) showTerminals(meta.id, false);
+      showComputer(true);
+    }
+  };
+  const closeComputer = useCallback(() => {
+    showComputer(false);
+    document.getElementById("computer-button")?.focus();
+  }, []);
   const toggleBrowser = () => {
     if (!hasBrowser) return;
     if (browsing) {
@@ -908,11 +955,13 @@ function Thread({
     ? "helpers"
     : sideQuestionShown && hasSideQuestion
       ? "side-question"
-      : browsing
-        ? "browser"
-        : reviewing && !copyRead
-          ? "review"
-          : null;
+      : computerShown && hasComputer
+        ? "computer"
+        : browsing
+          ? "browser"
+          : reviewing && !copyRead
+            ? "review"
+            : null;
 
   return (
     <div className="thread-view">
@@ -933,6 +982,10 @@ function Thread({
         browserTabs={browserTabs}
         hasBrowser={hasBrowser}
         onBrowser={toggleBrowser}
+        computerShown={computerShown}
+        hasComputer={hasComputer}
+        computerActive={computerHolder !== "idle"}
+        onComputer={toggleComputer}
         sideQuestionShown={sideQuestionShown}
         hasSideQuestion={hasSideQuestion}
         onSideQuestion={toggleSideQuestion}
@@ -949,7 +1002,7 @@ function Thread({
         onDetails={toggleCard}
       />
       <div
-        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""} ${sidePane === "helpers" ? "thread-body-helpers" : ""}`}
+        className={`thread-body ${sidePane === "review" ? "thread-body-review" : ""} ${sidePane === "browser" ? "thread-body-browser" : ""} ${sidePane === "computer" ? "thread-body-computer" : ""} ${sidePane === "side-question" ? "thread-body-side-question" : ""} ${sidePane === "helpers" ? "thread-body-helpers" : ""}`}
       >
         <div className={`thread-chat ${beside && cardOpen ? "thread-chat-beside" : ""}`} ref={chat}>
           {findOpen && (
@@ -1099,6 +1152,7 @@ function Thread({
         {sidePane === "review" && <ReviewPane thread={thread} review={review} offered={offered} onClose={close} />}
         {/* (A pane of its own per thread: what was typed in the address of one is not shown in another's.) */}
         {sidePane === "browser" && <BrowserPane key={meta.id} thread={thread} onClose={closeBrowser} />}
+        {sidePane === "computer" && <ComputerPane key={meta.id} thread={thread} onClose={closeComputer} />}
         {sidePane === "side-question" && <SideQuestionPane key={meta.id} thread={thread} onClose={closeSideQuestion} />}
         {sidePane === "helpers" && <HelpersPane key={meta.id} thread={thread} offered={offered} onClose={closeHelpers} />}
       </div>
@@ -1117,6 +1171,7 @@ export function ThreadView() {
     () => () => {
       setReviewing(false);
       showBrowser(false);
+      showComputer(false);
       showSideQuestion(false);
       showHelpersPane(false);
     },

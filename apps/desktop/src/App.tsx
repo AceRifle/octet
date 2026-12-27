@@ -20,7 +20,7 @@ import { LetInDialog, Waiting } from "./components/LetIn";
 import { ProviderIcon } from "./components/ProviderIcon";
 import { waitingCode } from "./lib/letin";
 import { escapeGoesBack, pressBack, stepBack } from "./components/Back";
-import { Button, IconButton, Spinner } from "./components/ui";
+import { Button, Icon, IconButton, Spinner } from "./components/ui";
 import { WindowButtons } from "./components/WindowButtons";
 import { backend } from "./lib/bridge";
 import { dragRegion, loadWindowFrame, useWindowFrame } from "./lib/windowframe";
@@ -33,6 +33,8 @@ import { getShortcut, hasHeldModifier, matchesShortcut } from "./lib/shortcuts";
 import type { ThreadSnapshot } from "./lib/types";
 import { atTheComputer, dictationOffered, onPhone } from "./lib/phone";
 import { createDesktopActiveThrottle } from "./lib/alertcontrols";
+import { computerBanner } from "./lib/computer";
+import { offeredFor } from "./lib/machines";
 import {
   can,
   canAlertControls,
@@ -40,6 +42,7 @@ import {
   closeAutomations,
   closeProjects,
   closeSettings,
+  controlComputer,
   copyBrowserShot,
   copyBrowserShotPath,
   dismissToast,
@@ -58,11 +61,62 @@ import {
   setThreadModel,
   shown,
   showBrowserShot,
+  showComputer,
   showPalette,
   showProviderUpdate,
   start,
   useStore,
 } from "./lib/store";
+
+export function ComputerBanner({ drags }: { drags?: ReturnType<typeof dragRegion> }) {
+  const alert = useStore((state) => state.computerAlert);
+  const rights = useStore((state) => state.connect?.rights ?? null);
+  const machine = useStore((state) => (alert?.machine ? state.machines[alert.machine] : undefined));
+  const banner = computerBanner(alert);
+  if (!banner.visible) return null;
+  const thread = banner.thread;
+  const canStop = machine !== undefined ? offeredFor(machine, rights).change : atTheComputer() || rights !== "look";
+  const openPane = () => {
+    if (thread === null) return;
+    const currentView = getState().view;
+    if (currentView === "settings") closeSettings();
+    else if (currentView === "projects") closeProjects();
+    else if (currentView === "automations") closeAutomations();
+    selectThread(thread);
+    showComputer(true);
+  };
+  return (
+    <div className="banner banner-computer" role="alert" {...(drags ?? {})}>
+      <Icon name="monitor" size={16} className="banner-computer-icon" />
+      <div className="banner-text banner-computer-text">
+        <strong className="banner-computer-title">{banner.title}</strong>
+        <span className="banner-computer-detail">{banner.detail}</span>
+      </div>
+      {thread !== null && (
+        <div className="banner-computer-actions">
+          <Button size="small" onClick={openPane}>
+            Open
+          </Button>
+          {canStop && (
+            <>
+              <Button size="small" icon="pause" onClick={() => void controlComputer(thread, { action: "pause" })}>
+                Pause
+              </Button>
+              <Button
+                kind="danger"
+                size="small"
+                icon="stop"
+                onClick={() => void controlComputer(thread, { action: "emergency_stop" })}
+              >
+                Emergency stop
+              </Button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function Banners() {
   const phase = useStore((state) => state.phase);
@@ -74,6 +128,7 @@ function Banners() {
   if (!atTheComputer()) {
     return (
       <>
+        <ComputerBanner drags={drags} />
         <NoneOnLine />
         <PhoneUpdate />
       </>
@@ -81,6 +136,7 @@ function Banners() {
   }
   return (
     <>
+      <ComputerBanner drags={drags} />
       {phase !== "ready" && engineError !== null && (
         <div className="banner banner-problem" role="alert" {...drags}>
           <span className="banner-text">Octet's engine could not be reached: {engineError}</span>
@@ -275,8 +331,43 @@ export function App() {
 
     const onKey = (event: KeyboardEvent) => {
       if (isImeEvent(event)) return;
+      const stateNow = getState();
+      const computerAlert = stateNow.computerAlert;
+      const alertMachine = computerAlert?.machine ? stateNow.machines[computerAlert.machine] : undefined;
+      const alertRights = stateNow.connect?.rights ?? null;
+      const canStopAlert =
+        computerAlert?.active === true &&
+        Boolean(computerAlert.thread) &&
+        (alertMachine !== undefined ? offeredFor(alertMachine, alertRights).change : atTheComputer() || alertRights !== "look");
+      if (canStopAlert && computerAlert?.thread) {
+        if (event.key === "Escape" && event.ctrlKey && event.altKey) {
+          event.preventDefault();
+          void controlComputer(computerAlert.thread, { action: "emergency_stop" });
+          return;
+        }
+      }
       // What is typed in a terminal is for its shell (Ctrl+K, Ctrl+N and Escape mean something there).
       if (event.target instanceof Element && event.target.closest(".terminal-screen") !== null) return;
+
+      if (
+        canStopAlert &&
+        computerAlert?.thread &&
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        document.querySelector(".dialog-backdrop, .popover") === null &&
+        !(
+          event.target instanceof Element &&
+          event.target.closest(".terminal-screen, .computer-stage, input, textarea, select") !== null
+        )
+      ) {
+        event.preventDefault();
+        void controlComputer(computerAlert.thread, { action: "emergency_stop" });
+        return;
+      }
 
       // Recent thread switcher active: Escape cancels, Enter commits.
       if (recentOverlayRef.current !== null) {

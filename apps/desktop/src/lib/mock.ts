@@ -23,6 +23,10 @@ import type {
   Attachment,
   Automation,
   CommandInfo,
+  ComputerHolder,
+  ComputerState,
+  ComputerStatus,
+  ComputerWindow,
   DiffStep,
   ConnectAsking,
   ConnectDevice,
@@ -405,6 +409,10 @@ let settings: Settings = {
   show_archived: false,
   search_archived: false,
   voice_languages: [],
+  computer_use: false,
+  computer_use_remote: false,
+  computer_use_mode: "scoped",
+  computer_excluded_apps: [],
 };
 
 /** The speech models of the preview: a handful from the real list, none of them downloaded, as on a new computer. */
@@ -2398,6 +2406,7 @@ const SERVER_CAPABILITIES = [
   // Checking for and installing Octet's own updates on Server.
   "self_update",
   "port_forward",
+  "computer_use",
 ];
 const CONNECT_ADDRESS = "wss://server.tail7c21.ts.net";
 const NOT_JOINED = "This computer has not joined a Connect.";
@@ -2535,6 +2544,12 @@ const LOOKS = new Set([
   "provider_versions",
   "secrets",
   "octet_update_check",
+  "computer_status",
+  "computer_windows",
+  "computer_state",
+  "computer_follow",
+  "computer_unfollow",
+  "computer_frame_ack",
 ]);
 
 const serverAccounts: Account[] = [
@@ -2576,7 +2591,7 @@ const serverProfiles: Profile[] = [
     accounts: null,
   },
 ];
-const serverSettings: Settings = {
+let serverSettings: Settings = {
   failover: false,
   notifications: false,
   keep_awake: true,
@@ -2592,6 +2607,10 @@ const serverSettings: Settings = {
   connect: "everything",
   projects_dir: "/home/sam/projects",
   auto_update: true,
+  computer_use: false,
+  computer_use_remote: false,
+  computer_use_mode: "scoped",
+  computer_excluded_apps: [],
 };
 
 /** What Server remembers for its projects. */
@@ -3494,6 +3513,477 @@ export function mockBackend(): Backend {
   ]);
   browsing.serve("s2", [{ port: 8080, program: "python3", since: minutesAgo(90) }]);
   Object.assign((globalThis as unknown as { octetMock: Record<string, unknown> }).octetMock, browsing.switches);
+
+  // Stateful pretend Computer Use for this computer ("here") and Server ("server").
+  const SAMPLE_COMPUTER_PNG =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const COMPUTER_DISABLED =
+    "Computer Use is switched off on this computer. Turn it on in Settings → Computer Use.";
+  const COMPUTER_REMOTE_OFF =
+    "Remote Computer Use control is switched off on this computer. Turn it on in Settings → Computer Use.";
+  const COMPUTER_TAKE_OVER_FIRST = "Take over Computer Use first.";
+
+  type ComputerPlace = "here" | "server";
+  interface MockComputerLock {
+    thread: string;
+    holder: ComputerHolder;
+    window: ComputerWindow | null;
+    paused_reason: string | null;
+    last_action: string | null;
+  }
+  interface MockComputerFollower {
+    window: string | null;
+    width: number;
+    height: number;
+    sent: number | null;
+    timer: ReturnType<typeof setTimeout> | null;
+  }
+  interface MockComputerMachine {
+    os: string;
+    backends: string[];
+    windows: ComputerWindow[];
+    approved: Map<string, string[]>;
+    lock: MockComputerLock | null;
+    followers: Map<string, MockComputerFollower>;
+    nextSeq: number;
+    sandbox: { active: boolean; backend: string | null; display: string | null; note: string };
+  }
+
+  const computerMachines: Record<ComputerPlace, MockComputerMachine> = {
+    here: {
+      os: "windows",
+      backends: ["virtual_desktop", "windows_sandbox", "docker_desktop"],
+      windows: [
+        {
+          id: "w-notepad",
+          app: "Notepad",
+          exe: "notepad.exe",
+          title: "notes.txt - Notepad",
+          pid: 4120,
+          bounds: { x: 120, y: 80, width: 800, height: 600 },
+          focused: true,
+          minimized: false,
+          virtual_desktop: false,
+          approved: false,
+          sentinel: null,
+        },
+        {
+          id: "w-calc",
+          app: "Calculator",
+          exe: "CalculatorApp.exe",
+          title: "Calculator",
+          pid: 4380,
+          bounds: { x: 960, y: 120, width: 360, height: 520 },
+          focused: false,
+          minimized: false,
+          virtual_desktop: false,
+          approved: false,
+          sentinel: null,
+        },
+        {
+          id: "w-vdesk",
+          app: "Figma",
+          exe: "Figma.exe",
+          title: "Checkout mockup - Figma",
+          pid: 5110,
+          bounds: { x: 0, y: 0, width: 1280, height: 800 },
+          focused: false,
+          minimized: false,
+          virtual_desktop: true,
+          approved: false,
+          sentinel: null,
+        },
+      ],
+      approved: new Map<string, string[]>([
+        ["t1", ["Notepad"]],
+        ["t3", ["Notepad", "Calculator"]],
+      ]),
+      lock: null,
+      followers: new Map(),
+      nextSeq: 0,
+      sandbox: { active: false, backend: null, display: null, note: "" },
+    },
+    server: {
+      os: "linux",
+      backends: ["virtual_desktop", "docker_desktop"],
+      windows: [
+        {
+          id: "sw-editor",
+          app: "Text Editor",
+          exe: "gedit",
+          title: "config.yml - Text Editor",
+          pid: 2104,
+          bounds: { x: 80, y: 60, width: 900, height: 640 },
+          focused: true,
+          minimized: false,
+          virtual_desktop: false,
+          approved: false,
+          sentinel: null,
+        },
+      ],
+      approved: new Map<string, string[]>([["s2", ["Text Editor"]]]),
+      lock: null,
+      followers: new Map(),
+      nextSeq: 0,
+      sandbox: { active: false, backend: null, display: null, note: "" },
+    },
+  };
+
+  const computerSettingsOf = (place: ComputerPlace) => (place === "server" ? serverSettings : settings);
+  const computerThreadsOf = (place: ComputerPlace) => (place === "server" ? serverThreads : threads);
+  const computerTell = (place: ComputerPlace, ...notes: Notification[]) =>
+    place === "server" ? serverTell(...notes) : tell(...notes);
+
+  const computerStatusOf = (place: ComputerPlace): ComputerStatus => {
+    const m = computerMachines[place];
+    const s = computerSettingsOf(place);
+    return {
+      enabled: Boolean(s.computer_use),
+      remote_allowed: Boolean(s.computer_use_remote),
+      mode: s.computer_use_mode ?? "scoped",
+      os: m.os,
+      accessibility_ready: true,
+      screen_capture_ready: true,
+      input_ready: true,
+      virtual_desktop_ready: true,
+      sandbox_backends: [...m.backends],
+      missing_tools: [],
+      permissions_hint: null,
+      active_thread: m.lock?.thread ?? null,
+      active_app: m.lock?.window?.app ?? null,
+      sandbox_active: m.sandbox.active,
+      sandbox_backend: m.sandbox.backend,
+      sandbox_display: m.sandbox.display,
+      sandbox_note: m.sandbox.note,
+    };
+  };
+
+  const computerStateFor = (place: ComputerPlace, threadId: string): ComputerState => {
+    const m = computerMachines[place];
+    const s = computerSettingsOf(place);
+    const approved = [...(m.approved.get(threadId) ?? [])];
+    const lock = m.lock;
+    const ownerTitle = lock ? (computerThreadsOf(place).get(lock.thread)?.meta.title ?? null) : null;
+    const owns = lock !== null && lock.thread === threadId;
+    return {
+      enabled: Boolean(s.computer_use),
+      mode: s.computer_use_mode ?? "scoped",
+      holder: owns ? lock.holder : "idle",
+      active_window: owns ? lock.window : null,
+      approved_apps: approved,
+      lock_owner: lock?.thread ?? null,
+      lock_owner_title: ownerTitle,
+      last_action: owns ? lock.last_action : null,
+      paused_reason: owns ? lock.paused_reason : null,
+      sandbox_active: m.sandbox.active,
+      sandbox_backend: m.sandbox.backend,
+      sandbox_display: m.sandbox.display,
+      note: m.sandbox.note !== "" ? m.sandbox.note : null,
+    };
+  };
+
+  const scheduleComputerFrame = (place: ComputerPlace, threadId: string): void => {
+    const m = computerMachines[place];
+    if (!computerSettingsOf(place).computer_use) return;
+    const follower = m.followers.get(threadId);
+    if (!follower || follower.sent !== null) return;
+    if (follower.timer !== null) clearTimeout(follower.timer);
+    follower.timer = setTimeout(() => {
+      follower.timer = null;
+      if (!m.followers.has(threadId) || !computerSettingsOf(place).computer_use) return;
+      if (follower.sent !== null) return;
+      const winId = follower.window ?? m.lock?.window?.id ?? m.windows[0]?.id ?? "w-default";
+      const seq = ++m.nextSeq;
+      follower.sent = seq;
+      computerTell(place, {
+        computer_frame: {
+          thread: threadId,
+          seq,
+          width: Math.min(Math.max(128, follower.width), 2560),
+          height: Math.min(Math.max(128, follower.height), 2560),
+          window: winId,
+          mime: "image/png",
+          data: SAMPLE_COMPUTER_PNG,
+        },
+      });
+    }, 15);
+  };
+
+  const broadcastComputerStates = (place: ComputerPlace): void => {
+    const m = computerMachines[place];
+    const ids = new Set<string>(m.followers.keys());
+    if (m.lock) ids.add(m.lock.thread);
+    for (const tid of ids) {
+      if (computerThreadsOf(place).has(tid)) {
+        computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+      }
+    }
+  };
+
+  const computerSettingsChanged = (place: ComputerPlace): void => {
+    const m = computerMachines[place];
+    const enabled = Boolean(computerSettingsOf(place).computer_use);
+    if (!enabled && m.lock !== null) {
+      const prev = m.lock.thread;
+      m.lock = null;
+      computerTell(place, { computer_state: { thread: prev, state: computerStateFor(place, prev) } });
+      computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+    }
+    broadcastComputerStates(place);
+    if (enabled) {
+      for (const tid of m.followers.keys()) scheduleComputerFrame(place, tid);
+    }
+  };
+
+  const handleComputerRequest = (req: Request, place: ComputerPlace): Response | null => {
+    if (typeof req === "string") return null;
+    const key = Object.keys(req)[0] ?? "";
+    if (!key.startsWith("computer_")) return null;
+    const hasCap = place === "server" ? serverCapabilities().includes("computer_use") : capable("computer_use");
+    if (!hasCap) throw new Error(`unknown variant \`${key}\``);
+
+    const m = computerMachines[place];
+    const s = computerSettingsOf(place);
+    const map = computerThreadsOf(place);
+
+    if ("computer_status" in req) {
+      return { computer_status: computerStatusOf(place) };
+    }
+    if ("computer_windows" in req) {
+      const tid = req.computer_windows.thread ?? null;
+      if (tid !== null && !map.has(tid)) throw new Error("There is no such thread.");
+      const includeVirtual = req.computer_windows.include_virtual === true;
+      const excluded = new Set((s.computer_excluded_apps ?? []).map((entry) => entry.trim().toLowerCase()).filter(Boolean));
+      const approvedSet = new Set((tid ? (m.approved.get(tid) ?? []) : []).map((entry) => entry.toLowerCase()));
+      const windows = m.windows
+        .filter((w) => includeVirtual || !w.virtual_desktop)
+        .filter((w) => !excluded.has(w.app.toLowerCase()) && !excluded.has(w.exe.toLowerCase()))
+        .map((w) => ({ ...w, approved: approvedSet.has(w.app.toLowerCase()) }));
+      return { computer_windows: { windows } };
+    }
+    if ("computer_state" in req) {
+      const tid = req.computer_state.thread;
+      if (!map.has(tid)) throw new Error("There is no such thread.");
+      return { computer_state: computerStateFor(place, tid) };
+    }
+    if ("computer_follow" in req) {
+      const { thread: tid, window, width, height } = req.computer_follow;
+      if (!map.has(tid)) throw new Error("There is no such thread.");
+      const prev = m.followers.get(tid);
+      if (prev?.timer) clearTimeout(prev.timer);
+      m.followers.set(tid, {
+        window: window?.trim() || null,
+        width: Math.max(128, Math.round(width)),
+        height: Math.max(128, Math.round(height)),
+        sent: null,
+        timer: null,
+      });
+      scheduleComputerFrame(place, tid);
+      return { computer_state: computerStateFor(place, tid) };
+    }
+    if ("computer_unfollow" in req) {
+      const tid = req.computer_unfollow.thread;
+      const prev = m.followers.get(tid);
+      if (prev?.timer) clearTimeout(prev.timer);
+      m.followers.delete(tid);
+      return "ok";
+    }
+    if ("computer_frame_ack" in req) {
+      const { thread: tid, seq } = req.computer_frame_ack;
+      const follower = m.followers.get(tid);
+      if (follower && follower.sent === seq) {
+        follower.sent = null;
+        scheduleComputerFrame(place, tid);
+      }
+      return "ok";
+    }
+    if ("computer_control" in req) {
+      const { thread: tid, control } = req.computer_control;
+      if (!map.has(tid)) throw new Error("There is no such thread.");
+      if (
+        place === "server" &&
+        !s.computer_use_remote &&
+        control.action !== "pause" &&
+        control.action !== "emergency_stop"
+      ) {
+        throw new Error(COMPUTER_REMOTE_OFF);
+      }
+      switch (control.action) {
+        case "take_over": {
+          if (!s.computer_use) throw new Error(COMPUTER_DISABLED);
+          if (m.lock && m.lock.thread !== tid) {
+            throw new Error(`Another thread (${m.lock.thread}) currently holds Computer Use control.`);
+          }
+          m.lock = {
+            thread: tid,
+            holder: "user",
+            window: m.lock?.window ?? m.windows[0] ?? null,
+            paused_reason: null,
+            last_action: m.lock?.last_action ?? null,
+          };
+          computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+          break;
+        }
+        case "hand_back": {
+          if (m.lock && m.lock.thread !== tid) {
+            throw new Error(`Another thread (${m.lock.thread}) currently holds Computer Use control.`);
+          }
+          const snap = map.get(tid);
+          const busy = snap?.meta.status === "running" || snap?.meta.status === "waiting_approval";
+          if (m.lock) {
+            if (busy) {
+              m.lock = { ...m.lock, holder: "ai", paused_reason: null };
+              computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+              computerTell(place, {
+                computer_alert: {
+                  active: true,
+                  thread: tid,
+                  app: m.lock.window?.app ?? null,
+                  message: m.lock.window ? `AI is controlling ${m.lock.window.app}` : "AI is controlling a desktop app",
+                },
+              });
+            } else {
+              m.lock = null;
+              computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+              computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+            }
+          } else {
+            computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          }
+          break;
+        }
+        case "pause": {
+          if (m.lock && m.lock.thread !== tid) {
+            throw new Error(`Another thread (${m.lock.thread}) currently holds Computer Use control.`);
+          }
+          const reason = "Paused by user.";
+          m.lock = {
+            thread: tid,
+            holder: "paused",
+            window: m.lock?.window ?? null,
+            paused_reason: reason,
+            last_action: m.lock?.last_action ?? null,
+          };
+          computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          computerTell(place, {
+            computer_alert: { active: false, thread: tid, app: m.lock.window?.app ?? null, message: reason },
+          });
+          break;
+        }
+        case "emergency_stop": {
+          const prevOwner = m.lock?.thread ?? null;
+          m.lock = null;
+          if (prevOwner !== null && prevOwner !== tid && map.has(prevOwner)) {
+            computerTell(place, { computer_state: { thread: prevOwner, state: computerStateFor(place, prevOwner) } });
+          }
+          computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+          break;
+        }
+        case "revoke_app": {
+          const target = control.app.trim().toLowerCase();
+          const kept = (m.approved.get(tid) ?? []).filter((entry) => entry.toLowerCase() !== target);
+          m.approved.set(tid, kept);
+          if (m.lock && m.lock.thread === tid && m.lock.holder === "ai" && m.lock.window?.app.toLowerCase() === target) {
+            m.lock = null;
+            computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+          }
+          computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          break;
+        }
+        case "revoke_all": {
+          m.approved.set(tid, []);
+          if (m.lock && m.lock.thread === tid && m.lock.holder === "ai") {
+            m.lock = null;
+            computerTell(place, { computer_alert: { active: false, thread: null, app: null, message: null } });
+          }
+          computerTell(place, { computer_state: { thread: tid, state: computerStateFor(place, tid) } });
+          break;
+        }
+      }
+      return { computer_state: computerStateFor(place, tid) };
+    }
+    if ("computer_input" in req) {
+      const { thread: tid, window } = req.computer_input;
+      if (!map.has(tid)) throw new Error("There is no such thread.");
+      if (!s.computer_use) throw new Error(COMPUTER_DISABLED);
+      if (place === "server" && !s.computer_use_remote) throw new Error(COMPUTER_REMOTE_OFF);
+      if (!m.lock || m.lock.thread !== tid || m.lock.holder !== "user") {
+        throw new Error(COMPUTER_TAKE_OVER_FIRST);
+      }
+      if (window.trim() === "") throw new Error("Give a desktop window id for input.");
+      return "ok";
+    }
+    if ("computer_sandbox" in req) {
+      const { sandbox } = req.computer_sandbox;
+      if (sandbox.action === "status") {
+        return { computer_status: computerStatusOf(place) };
+      }
+      if (!s.computer_use) throw new Error(COMPUTER_DISABLED);
+      if (place === "server" && !s.computer_use_remote) throw new Error(COMPUTER_REMOTE_OFF);
+      if (sandbox.action === "start") {
+        if (!m.backends.includes(sandbox.backend)) {
+          throw new Error(
+            `Unknown sandbox backend "${sandbox.backend}". Choose ${m.backends.join(", ")}.`,
+          );
+        }
+        const display =
+          sandbox.backend === "virtual_desktop"
+            ? "OctetDesktop-1"
+            : sandbox.backend === "docker_desktop"
+              ? ":99"
+              : "WindowsSandbox";
+        m.sandbox = {
+          active: true,
+          backend: sandbox.backend,
+          display,
+          note: `${sandbox.backend} is running.`,
+        };
+        broadcastComputerStates(place);
+        return { computer_status: computerStatusOf(place) };
+      }
+      m.sandbox = { active: false, backend: null, display: null, note: "" };
+      broadcastComputerStates(place);
+      return { computer_status: computerStatusOf(place) };
+    }
+    if ("computer_tool" in req) {
+      return { computer_tool: { text: "Mock Computer Use tool completed.", error: false } };
+    }
+    return null;
+  };
+
+  Object.assign((globalThis as unknown as { octetMock: Record<string, unknown> }).octetMock, {
+    computerAiActive(threadId: string, app?: string) {
+      const place: ComputerPlace = serverThreads.has(threadId) ? "server" : "here";
+      const m = computerMachines[place];
+      const win =
+        (app ? m.windows.find((w) => w.app.toLowerCase() === app.toLowerCase()) : null) ?? m.windows[0] ?? null;
+      m.lock = {
+        thread: threadId,
+        holder: "ai",
+        window: win,
+        paused_reason: null,
+        last_action: win ? `Clicking button in ${win.app}` : "Working in desktop app",
+      };
+      computerTell(place, { computer_state: { thread: threadId, state: computerStateFor(place, threadId) } });
+      computerTell(place, {
+        computer_alert: {
+          active: true,
+          thread: threadId,
+          app: win?.app ?? null,
+          message: m.lock.last_action,
+        },
+      });
+      return "ok";
+    },
+    computerServer(enabled: boolean, remoteAllowed: boolean) {
+      serverSettings = { ...serverSettings, computer_use: enabled, computer_use_remote: remoteAllowed };
+      serverTell({ settings: serverSettings });
+      computerSettingsChanged("server");
+      return "ok";
+    },
+  });
   // Server's programs (`provider_install`): Claude Code is there, Codex and Antigravity are not, and can be installed.
   const serverPrograms = new Map<string, ProviderVersion>([
     ["claude", { provider: "claude", installed: "2.1.320", newest: "2.1.400", update: { command: "claude update", kind: "native" }, busy: false }],
@@ -3777,6 +4267,14 @@ export function mockBackend(): Backend {
     // Its browsers are pretend ones like this computer's, kept apart by the thread they belong to.
     const viaBrowser = browsing.request(req, "server");
     if (viaBrowser !== null) return viaBrowser;
+    const viaComputer = handleComputerRequest(req, "server");
+    if (viaComputer !== null) return viaComputer;
+    if ("set_settings" in req) {
+      serverSettings = req.set_settings.settings;
+      serverTell({ settings: serverSettings });
+      computerSettingsChanged("server");
+      return "ok";
+    }
     // Its terminals are pretend shells like this computer's, kept apart by the thread they belong to.
     if ("terminals" in req) {
       return { terminals: [...shells.values()].filter((shell) => shell.far).map((shell) => shell.info) };
@@ -5088,6 +5586,8 @@ export function mockBackend(): Backend {
     if (req === "account_list") return { accounts };
     const viaBrowser = OLD ? null : browsing.request(req, "here");
     if (viaBrowser !== null) return viaBrowser;
+    const viaComputer = OLD ? null : handleComputerRequest(req, "here");
+    if (viaComputer !== null) return viaComputer;
     if (typeof req !== "string" && !OLD) {
       if ("accounts_elsewhere" in req) {
         await pause(120);
@@ -6463,11 +6963,16 @@ export function mockBackend(): Backend {
     }
     if ("set_settings" in req) {
       const looked = settings.provider_updates !== false;
+      const computerWas = `${settings.computer_use}:${settings.computer_use_remote}:${settings.computer_use_mode}`;
       settings = req.set_settings.settings;
       tell({ settings });
       // Switched on or off: what is newest is told again (nothing, while off).
       if (looked !== (settings.provider_updates !== false) && capable("provider_updates")) {
         tell(...[...programs.values()].map((known) => ({ provider_version: programNow(known) })));
+      }
+      const computerNow = `${settings.computer_use}:${settings.computer_use_remote}:${settings.computer_use_mode}`;
+      if (computerWas !== computerNow && capable("computer_use")) {
+        computerSettingsChanged("here");
       }
       return "ok";
     }
@@ -7124,7 +7629,7 @@ export function mockBackend(): Backend {
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
           ...(carriesOn ? ["carry_on"] : []),
           "written_texts",
-          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
+          ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", "computer_use", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),
           ),
         ];

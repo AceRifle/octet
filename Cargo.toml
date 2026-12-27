@@ -39,6 +39,7 @@ octet-core = { path = "crates/octet-core" }
 octet-accounts = { path = "crates/octet-accounts" }
 octet-backend = { path = "crates/octet-backend" }
 octet-browser = { path = "crates/octet-browser" }
+octet-computer = { path = "crates/octet-computer" }
 octet-connect = { path = "crates/octet-connect" }
 octet-engine = { path = "crates/octet-engine" }
 octet-routing = { path = "crates/octet-routing" }

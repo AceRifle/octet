@@ -148,6 +148,7 @@ import type {
   Target,
 } from "../lib/types";
 import { TOO_BIG_ABOUT, TOO_BIG_TAG } from "../lib/shared";
+import { ComputerSettings } from "./ComputerSettings";
 import { ConnectSettings } from "./ConnectSettings";
 import { MissingList } from "./Elsewhere";
 import { LimitMeters } from "./Limits";
@@ -180,7 +181,15 @@ export function SettingsView() {
   const wanted = useStore((state) => state.settingsTab);
   const canVoice = useStore((state) => tabOffered(state, "voice"));
   const canSecrets = useStore((state) => tabOffered(state, "secrets"));
-  const offered = (id: SettingsTab) => (id === "voice" ? canVoice : id === "secrets" ? canSecrets : tabOffered(getState(), id));
+  const canComputer = useStore((state) => tabOffered(state, "computer"));
+  const offered = (id: SettingsTab) =>
+    id === "voice"
+      ? canVoice
+      : id === "secrets"
+        ? canSecrets
+        : id === "computer"
+          ? canComputer
+          : tabOffered(getState(), id);
   const tab = offered(wanted) ? wanted : "general";
   // On a phone with none of the computers on, only what Connect itself holds can be shown.
   const nothingHere = useStore(noneOn) && tab !== "connect" && tab !== "usage";
@@ -207,6 +216,7 @@ export function SettingsView() {
             {tab === "skills" && <SkillsAndRules />}
             {tab === "tools" && <ToolServers />}
             {tab === "secrets" && <SecretsSettings />}
+            {tab === "computer" && <ComputerSettings />}
             {tab === "agents" && <Agents />}
             {tab === "connect" && <ConnectSettings />}
             {tab === "updates" && <Updates />}

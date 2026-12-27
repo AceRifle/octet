@@ -312,7 +312,12 @@ pub struct Welcome {
 /// - `voice_cleanup`: dictated text can optionally be cleaned up for grammar,
 ///   punctuation and technical terms using a small model
 ///   (`Settings::voice_cleanup`, `Request::DictationCleanup`)
-pub const CAPABILITIES: [&str; 65] = [
+/// - `computer_use`: opt-in per-machine desktop control for threads, with live
+///   window/display watching, user takeover/pause/emergency stop, and optional
+///   sandboxed desktop backends (`Settings::computer_use`,
+///   `Request::ComputerStatus` and the rest, `Notification::ComputerState`,
+///   `ComputerFrame`, `ComputerAlert`)
+pub const CAPABILITIES: [&str; 66] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -378,6 +383,7 @@ pub const CAPABILITIES: [&str; 65] = [
     "notify_user",
     "remote_delegate",
     "voice_cleanup",
+    "computer_use",
 ];
 
 /// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
@@ -586,7 +592,17 @@ impl Request {
             // A project's servers are only read (no key, only its public half).
             | Request::Servers { .. }
             // The secrets are only read (names, notes, rules, never a value).
-            | Request::Secrets {} => Repeat::Again,
+            | Request::Secrets {}
+            // Computer Use: status, window list, thread state, watching live
+            // frames, acknowledging frames, and idempotent takeover/pause/revoke
+            // controls.
+            | Request::ComputerStatus {}
+            | Request::ComputerWindows { .. }
+            | Request::ComputerState { .. }
+            | Request::ComputerFollow { .. }
+            | Request::ComputerUnfollow { .. }
+            | Request::ComputerFrameAck { .. }
+            | Request::ComputerControl { .. } => Repeat::Again,
 
             Request::Send { thread, .. }
             | Request::Steer { thread, .. }
@@ -771,6 +787,12 @@ impl Request {
             // Dictated text sent for optional grammar and spelling cleanup:
             // never logged or written down to the database.
             Request::DictationCleanup { .. } => Repeat::Unwritten,
+            // Computer Use live input, sandbox lifecycle actions, and AI tools:
+            // each call is done once, and typed text or tool payloads are never
+            // written down in the journal.
+            Request::ComputerInput { .. }
+            | Request::ComputerSandbox { .. }
+            | Request::ComputerTool { .. } => Repeat::Unwritten,
         }
     }
 }
@@ -845,6 +867,9 @@ impl Request {
             // computer; another device through Connect must never mark this
             // computer as active.
             Request::DesktopActive {} => Access::Here,
+            // The AI's Computer Use tools: asked only by the thread's own tool
+            // server on this computer, never by another device.
+            Request::ComputerTool { .. } => Access::Here,
 
             Request::ThreadList { .. }
             | Request::PrCheckLog { .. }
@@ -922,7 +947,15 @@ impl Request {
             | Request::Servers { .. }
             // The secrets: names, notes, rules, when each changed, the
             // lock's state; never a value.
-            | Request::Secrets {} => Access::Look,
+            | Request::Secrets {}
+            // Computer Use status, window list, thread state, and watching live
+            // frames of a session.
+            | Request::ComputerStatus {}
+            | Request::ComputerWindows { .. }
+            | Request::ComputerState { .. }
+            | Request::ComputerFollow { .. }
+            | Request::ComputerUnfollow { .. }
+            | Request::ComputerFrameAck { .. } => Access::Look,
 
             Request::ThreadCreate { .. }
             | Request::Send { .. }
@@ -1081,6 +1114,11 @@ impl Request {
             | Request::PortOpen { .. }
             | Request::PortWrite { .. }
             | Request::PortClose { .. }
+            // Controlling a thread's Computer Use session, sending direct input
+            // to a window, and managing sandboxed desktop backends.
+            | Request::ComputerControl { .. }
+            | Request::ComputerInput { .. }
+            | Request::ComputerSandbox { .. }
             // It starts a program of the account's (and uses a little of its
             // allowance).
             | Request::Propose { .. } => Access::Act,
@@ -2680,6 +2718,72 @@ pub enum Request {
         thread: ThreadId,
         helper: RemoteHelper,
     },
+    /// Whether Computer Use is enabled and ready on this computer
+    /// (`Response::ComputerStatus`). Capability `computer_use`.
+    ComputerStatus {},
+    /// Desktop windows visible on this computer (`Response::ComputerWindows`).
+    /// Capability `computer_use`.
+    ComputerWindows {
+        #[serde(default)]
+        thread: Option<ThreadId>,
+        #[serde(default)]
+        include_virtual: bool,
+    },
+    /// Current Computer Use state for `thread` (`Response::ComputerState`).
+    /// Capability `computer_use`.
+    ComputerState {
+        thread: ThreadId,
+    },
+    /// Start receiving live preview frames for `thread`'s Computer Use session
+    /// (`Notification::ComputerFrame`). Capability `computer_use`.
+    ComputerFollow {
+        thread: ThreadId,
+        #[serde(default)]
+        window: Option<String>,
+        width: u32,
+        height: u32,
+    },
+    /// Stop receiving live preview frames for `thread`'s Computer Use session.
+    /// Capability `computer_use`.
+    ComputerUnfollow {
+        thread: ThreadId,
+    },
+    /// Acknowledge receipt of a Computer Use preview frame (`seq`) so the next
+    /// frame may be sent. Capability `computer_use`.
+    ComputerFrameAck {
+        thread: ThreadId,
+        seq: u64,
+    },
+    /// Control a thread's Computer Use session (take over, hand back, pause,
+    /// emergency stop, or revoke approved apps). Capability `computer_use`.
+    ComputerControl {
+        thread: ThreadId,
+        control: ComputerControlAction,
+    },
+    /// Send direct pointer or keyboard input to a window while taking over a
+    /// Computer Use session. Never written to the journal. Capability
+    /// `computer_use`.
+    ComputerInput {
+        thread: ThreadId,
+        window: String,
+        input: ComputerInput,
+    },
+    /// Start, stop, or inspect a sandboxed desktop backend on this computer.
+    /// Capability `computer_use`.
+    ComputerSandbox {
+        sandbox: ComputerSandboxAction,
+    },
+    /// One of the AI's Computer Use tools (`computer_windows`,
+    /// `computer_snapshot`, `computer_act`, `computer_screenshot`,
+    /// `computer_wait`, `computer_launch`, `computer_release`), asked by
+    /// Octet's local tool server while the thread's turn runs
+    /// (`Response::ComputerTool`). Capability `computer_use`.
+    ComputerTool {
+        thread: ThreadId,
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
 }
 
 /// The longest a secret's note may be, in characters.
@@ -3886,6 +3990,24 @@ pub struct Settings {
     /// Opt-in (`false` by default). Shared across Connect.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voice_cleanup: bool,
+    /// Allow threads on this computer to inspect and control approved desktop
+    /// windows (capability `computer_use`). Opt-in (`false` by default).
+    /// Strictly per-machine, never shared across Connect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub computer_use: bool,
+    /// Allow Computer Use actions to be triggered or steered remotely over
+    /// Octet Connect on this computer (capability `computer_use`). Opt-in
+    /// (`false` by default). Strictly per-machine, never shared across Connect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub computer_use_remote: bool,
+    /// Desktop confinement mode used for Computer Use on this computer
+    /// (capability `computer_use`). Strictly per-machine, never shared across Connect.
+    #[serde(default, skip_serializing_if = "ComputerMode::is_default")]
+    pub computer_use_mode: ComputerMode,
+    /// App names or executables excluded from Computer Use on this computer
+    /// (capability `computer_use`). Strictly per-machine, never shared across Connect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computer_excluded_apps: Vec<String>,
 }
 
 /// How file diffs are laid out in the app (`Settings::diff_layout`).
@@ -4101,6 +4223,10 @@ impl Default for Settings {
             favorite_models: Vec::new(),
             resize_images: false,
             voice_cleanup: false,
+            computer_use: false,
+            computer_use_remote: false,
+            computer_use_mode: ComputerMode::Scoped,
+            computer_excluded_apps: Vec::new(),
         }
     }
 }
@@ -4369,6 +4495,26 @@ pub enum Response {
     /// Capability `port_forward`.
     PortOpened {
         tunnel: String,
+    },
+    /// Whether Computer Use is enabled and ready on this computer
+    /// (`Request::ComputerStatus`, `Request::ComputerSandbox`). Capability
+    /// `computer_use`.
+    ComputerStatus(ComputerStatus),
+    /// Desktop windows visible on this computer (`Request::ComputerWindows`).
+    /// Capability `computer_use`.
+    ComputerWindows {
+        #[serde(default)]
+        windows: Vec<ComputerWindow>,
+    },
+    /// Current Computer Use state for a thread (`Request::ComputerState`,
+    /// `Request::ComputerControl`). Capability `computer_use`.
+    ComputerState(ComputerState),
+    /// Answer from one of the AI's Computer Use tools (`Request::ComputerTool`).
+    /// Capability `computer_use`.
+    ComputerTool {
+        text: String,
+        #[serde(default)]
+        error: bool,
     },
 }
 
@@ -5124,6 +5270,232 @@ pub enum Notification {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// A thread's Computer Use state changed. Capability `computer_use`.
+    ComputerState {
+        thread: ThreadId,
+        state: ComputerState,
+    },
+    /// A live preview frame for a thread's Computer Use session
+    /// (`Request::ComputerFollow`), acknowledged with `Request::ComputerFrameAck`.
+    /// Capability `computer_use`.
+    ComputerFrame {
+        thread: ThreadId,
+        seq: u64,
+        width: u32,
+        height: u32,
+        window: String,
+        mime: String,
+        data: String,
+    },
+    /// High-visibility indicator that Computer Use is actively controlling a
+    /// window on this computer (or has stopped). Capability `computer_use`.
+    ComputerAlert {
+        #[serde(default)]
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+// ───────────────────────── computer use ─────────────────────────
+
+/// How Computer Use isolates desktop windows on this computer
+/// (`Settings::computer_use_mode`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerMode {
+    #[default]
+    Scoped,
+    VirtualDesktop,
+    Sandbox,
+}
+
+impl ComputerMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Scoped)
+    }
+}
+
+/// Who currently holds control of a thread's Computer Use session.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerHolder {
+    #[default]
+    Idle,
+    Ai,
+    User,
+    Paused,
+}
+
+/// Bounding rectangle of a desktop window in screen coordinates.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputerRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Metadata for a single desktop window visible to Computer Use.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComputerWindow {
+    pub id: String,
+    pub app: String,
+    #[serde(default)]
+    pub exe: String,
+    pub title: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub bounds: ComputerRect,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub virtual_desktop: bool,
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel: Option<String>,
+}
+
+/// Readiness and active status of Computer Use on this computer.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComputerStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub remote_allowed: bool,
+    #[serde(default)]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub accessibility_ready: bool,
+    #[serde(default)]
+    pub screen_capture_ready: bool,
+    #[serde(default)]
+    pub input_ready: bool,
+    #[serde(default)]
+    pub virtual_desktop_ready: bool,
+    #[serde(default)]
+    pub sandbox_backends: Vec<String>,
+    #[serde(default)]
+    pub missing_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_thread: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_app: Option<String>,
+    #[serde(default)]
+    pub sandbox_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_display: Option<String>,
+    #[serde(default)]
+    pub sandbox_note: String,
+}
+
+/// Live Computer Use state for one thread.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComputerState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub holder: ComputerHolder,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window: Option<ComputerWindow>,
+    #[serde(default)]
+    pub approved_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_owner: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_owner_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(default)]
+    pub sandbox_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// User control action for a thread's Computer Use session
+/// (`Request::ComputerControl`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ComputerControlAction {
+    TakeOver,
+    HandBack,
+    Pause,
+    EmergencyStop,
+    RevokeApp { app: String },
+    RevokeAll,
+}
+
+/// Direct pointer or keyboard input forwarded to a window during takeover
+/// (`Request::ComputerInput`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComputerInput {
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: String,
+        #[serde(default)]
+        count: u8,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+}
+
+/// Lifecycle action for an optional sandboxed desktop backend
+/// (`Request::ComputerSandbox`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ComputerSandboxAction {
+    Start {
+        backend: String,
+        #[serde(default)]
+        project_dir: Option<PathBuf>,
+        #[serde(default)]
+        network: bool,
+        #[serde(default)]
+        read_only_project: bool,
+    },
+    Stop,
+    Status,
 }
 
 // ───────────────────────── a thread's browser ─────────────────────────
@@ -7331,7 +7703,8 @@ mod tests {
                 "pr_check_logs",
                 "notify_user",
                 "remote_delegate",
-                "voice_cleanup"
+                "voice_cleanup",
+                "computer_use"
             ])
         );
 
@@ -9680,6 +10053,240 @@ mod tests {
             let mut prov_bad = Settings::default();
             prov_bad.auto_compact_by_provider.insert("claude".into(), Some(bad));
             assert!(prov_bad.validate_auto_compact().is_err(), "provider {bad}");
+        }
+    }
+
+    #[test]
+    fn computer_use_protocol_round_trips_and_classifies() {
+        assert!(CAPABILITIES.contains(&"computer_use"));
+
+        // Per-machine Settings defaults & append-only deserialization.
+        let defaults = Settings::default();
+        assert!(!defaults.computer_use);
+        assert!(!defaults.computer_use_remote);
+        assert_eq!(defaults.computer_use_mode, ComputerMode::Scoped);
+        assert!(defaults.computer_use_mode.is_default());
+        assert!(!ComputerMode::VirtualDesktop.is_default());
+        assert!(!ComputerMode::Sandbox.is_default());
+        assert!(defaults.computer_excluded_apps.is_empty());
+
+        // Strictly per-machine: none of these may be in shared::SETTINGS.
+        for local in ["computer_use", "computer_use_remote", "computer_use_mode", "computer_excluded_apps"] {
+            assert!(!crate::shared::SETTINGS.contains(&local), "{local} must not be shared");
+        }
+
+        let legacy: Settings = serde_json::from_value(json!({})).unwrap();
+        assert!(!legacy.computer_use);
+        assert!(!legacy.computer_use_remote);
+        assert_eq!(legacy.computer_use_mode, ComputerMode::Scoped);
+        assert!(legacy.computer_excluded_apps.is_empty());
+
+        // Default fields are omitted on wire; non-default values round-trip.
+        let default_json = written(&defaults);
+        assert!(default_json.get("computer_use").is_none());
+        assert!(default_json.get("computer_use_remote").is_none());
+        assert!(default_json.get("computer_use_mode").is_none());
+        assert!(default_json.get("computer_excluded_apps").is_none());
+
+        let custom = Settings {
+            computer_use: true,
+            computer_use_remote: true,
+            computer_use_mode: ComputerMode::VirtualDesktop,
+            computer_excluded_apps: vec!["1Password".into(), "KeePassXC".into()],
+            ..Settings::default()
+        };
+        let custom_back: Settings = serde_json::from_value(written(&custom)).unwrap();
+        assert_eq!(custom_back, custom);
+
+        // All 10 Request variants: serde round-trip + exact repeat() & access().
+        let requests = vec![
+            (Request::ComputerStatus {}, Repeat::Again, Access::Look),
+            (
+                Request::ComputerWindows { thread: Some("t1".into()), include_virtual: true },
+                Repeat::Again,
+                Access::Look,
+            ),
+            (Request::ComputerState { thread: "t1".into() }, Repeat::Again, Access::Look),
+            (
+                Request::ComputerFollow {
+                    thread: "t1".into(),
+                    window: Some("w1".into()),
+                    width: 1280,
+                    height: 720,
+                },
+                Repeat::Again,
+                Access::Look,
+            ),
+            (Request::ComputerUnfollow { thread: "t1".into() }, Repeat::Again, Access::Look),
+            (Request::ComputerFrameAck { thread: "t1".into(), seq: 42 }, Repeat::Again, Access::Look),
+            (
+                Request::ComputerControl {
+                    thread: "t1".into(),
+                    control: ComputerControlAction::RevokeApp { app: "Notepad".into() },
+                },
+                Repeat::Again,
+                Access::Act,
+            ),
+            (
+                Request::ComputerInput {
+                    thread: "t1".into(),
+                    window: "w1".into(),
+                    input: ComputerInput::Click { x: 10, y: 20, button: "left".into(), count: 2 },
+                },
+                Repeat::Unwritten,
+                Access::Act,
+            ),
+            (
+                Request::ComputerSandbox {
+                    sandbox: ComputerSandboxAction::Start {
+                        backend: "docker".into(),
+                        project_dir: Some(PathBuf::from("/work/app")),
+                        network: false,
+                        read_only_project: true,
+                    },
+                },
+                Repeat::Unwritten,
+                Access::Act,
+            ),
+            (
+                Request::ComputerTool {
+                    thread: "t1".into(),
+                    name: "computer_snapshot".into(),
+                    input: json!({ "window": "w1" }),
+                },
+                Repeat::Unwritten,
+                Access::Here,
+            ),
+        ];
+
+        for (req, expected_repeat, expected_access) in requests {
+            assert_eq!(req.repeat(), expected_repeat, "{req:?}");
+            assert_eq!(req.access(), expected_access, "{req:?}");
+            let serialized = written(&req);
+            let back: Request = serde_json::from_value(serialized.clone()).unwrap();
+            assert_eq!(written(&back), serialized);
+        }
+
+        // Control, input, and sandbox enum variants round-trip with tags.
+        for control in [
+            ComputerControlAction::TakeOver,
+            ComputerControlAction::HandBack,
+            ComputerControlAction::Pause,
+            ComputerControlAction::EmergencyStop,
+            ComputerControlAction::RevokeApp { app: "Calculator".into() },
+            ComputerControlAction::RevokeAll,
+        ] {
+            let back: ComputerControlAction = serde_json::from_value(written(&control)).unwrap();
+            assert_eq!(back, control);
+        }
+        for input in [
+            ComputerInput::Click { x: 1, y: 2, button: "right".into(), count: 1 },
+            ComputerInput::Move { x: 50, y: 60 },
+            ComputerInput::Scroll { x: 50, y: 60, dx: 0, dy: -120 },
+            ComputerInput::Type { text: "hello".into() },
+            ComputerInput::Key { key: "Enter".into(), modifiers: vec!["ctrl".into()] },
+        ] {
+            let back: ComputerInput = serde_json::from_value(written(&input)).unwrap();
+            assert_eq!(back, input);
+        }
+        for sandbox in [
+            ComputerSandboxAction::Start {
+                backend: "xvfb".into(),
+                project_dir: None,
+                network: true,
+                read_only_project: false,
+            },
+            ComputerSandboxAction::Stop,
+            ComputerSandboxAction::Status,
+        ] {
+            let back: ComputerSandboxAction = serde_json::from_value(written(&sandbox)).unwrap();
+            assert_eq!(back, sandbox);
+        }
+
+        // Response & Notification round-trips.
+        let window = ComputerWindow {
+            id: "w1".into(),
+            app: "Notepad".into(),
+            exe: "notepad.exe".into(),
+            title: "Untitled - Notepad".into(),
+            pid: 1234,
+            bounds: ComputerRect { x: 10, y: 20, width: 800, height: 600 },
+            focused: true,
+            minimized: false,
+            virtual_desktop: false,
+            approved: true,
+            sentinel: Some("sig-1".into()),
+        };
+        let status = ComputerStatus {
+            enabled: true,
+            remote_allowed: false,
+            mode: ComputerMode::Sandbox,
+            os: "windows".into(),
+            accessibility_ready: true,
+            screen_capture_ready: true,
+            input_ready: true,
+            virtual_desktop_ready: true,
+            sandbox_backends: vec!["docker".into()],
+            missing_tools: Vec::new(),
+            permissions_hint: Some("All set.".into()),
+            active_thread: Some("t1".into()),
+            active_app: Some("Notepad".into()),
+            sandbox_active: true,
+            sandbox_backend: Some("docker".into()),
+            sandbox_display: Some(":99".into()),
+            sandbox_note: "Running".into(),
+        };
+        let state = ComputerState {
+            enabled: true,
+            mode: ComputerMode::Scoped,
+            holder: ComputerHolder::Ai,
+            active_window: Some(window.clone()),
+            approved_apps: vec!["Notepad".into()],
+            lock_owner: Some("t1".into()),
+            lock_owner_title: Some("Fix UI".into()),
+            last_action: Some("Clicked Save".into()),
+            paused_reason: None,
+            sandbox_active: false,
+            sandbox_backend: None,
+            sandbox_display: None,
+            note: Some("Active".into()),
+        };
+
+        let responses = vec![
+            Response::ComputerStatus(status.clone()),
+            Response::ComputerWindows { windows: vec![window.clone()] },
+            Response::ComputerState(state.clone()),
+            Response::ComputerTool { text: "Clicked button.".into(), error: false },
+        ];
+        for resp in responses {
+            let serialized = written(&resp);
+            let back: Response = serde_json::from_value(serialized.clone()).unwrap();
+            assert_eq!(written(&back), serialized);
+        }
+
+        let notifications = vec![
+            Notification::ComputerState { thread: "t1".into(), state },
+            Notification::ComputerFrame {
+                thread: "t1".into(),
+                seq: 7,
+                width: 640,
+                height: 360,
+                window: "w1".into(),
+                mime: "image/jpeg".into(),
+                data: "AQID".into(),
+            },
+            Notification::ComputerAlert {
+                active: true,
+                thread: Some("t1".into()),
+                app: Some("Notepad".into()),
+                message: Some("AI is controlling Notepad".into()),
+            },
+            Notification::ComputerAlert { active: false, thread: None, app: None, message: None },
+        ];
+        for notif in notifications {
+            let serialized = written(&notif);
+            let back: Notification = serde_json::from_value(serialized.clone()).unwrap();
+            assert_eq!(written(&back), serialized);
         }
     }
 }

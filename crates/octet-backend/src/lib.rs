@@ -277,6 +277,18 @@ pub const THREAD_TOOLS: [&str; 6] =
     ["thread_list", "thread_read", "thread_diff", "thread_create", "thread_send", "thread_stop"];
 /// The read-only subset of [`THREAD_TOOLS`], offered even to read-only threads.
 pub const THREAD_READ_TOOLS: [&str; 3] = ["thread_list", "thread_read", "thread_diff"];
+/// The AI's Computer Use tools for inspecting and controlling approved desktop
+/// windows on this computer. Octet enforces opt-in, per-app approval, and
+/// takeover/pause rules itself, so the AI's program is not to ask again.
+pub const COMPUTER_TOOLS: [&str; 7] = [
+    "computer_windows",
+    "computer_snapshot",
+    "computer_act",
+    "computer_screenshot",
+    "computer_wait",
+    "computer_launch",
+    "computer_release",
+];
 
 /// Whether a tool, as the AI's program names it, is one of Octet's own (of
 /// its tool server, `octet`), in one of the forms a tool server's tool is
@@ -307,6 +319,7 @@ pub fn is_own_tool(name: &str) -> bool {
         || bare == ASK_TOOL
         || bare == NOTIFY_USER_TOOL
         || THREAD_TOOLS.contains(&bare)
+        || COMPUTER_TOOLS.contains(&bare)
 }
 
 /// Whether this provider's program can be offered Octet's tool server.
@@ -788,6 +801,24 @@ mod tests {
         for name in ["server_sync", "mcp__other__server_sync", "mcp__octet__server_syncs"] {
             assert!(!is_own_tool(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_computer_tools_are_octets_own_by_every_naming() {
+        for tool in COMPUTER_TOOLS {
+            for name in [
+                format!("mcp__octet__{tool}"),
+                format!("{tool} (octet MCP Server)"),
+                format!("Run mcp_octet_{tool}"),
+                format!("Run mcp_octet_{tool}?"),
+            ] {
+                assert!(is_own_tool(&name), "{name}");
+            }
+            for name in [tool.to_string(), format!("mcp__other__{tool}"), format!("mcp__octet__{tool}s")] {
+                assert!(!is_own_tool(&name), "{name}");
+            }
+        }
+        assert!(!is_own_tool("mcp__octet__computer_unknown"));
     }
 
     #[test]

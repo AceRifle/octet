@@ -6,6 +6,7 @@ mod browser;
 mod browser_setup;
 mod cloudflared;
 mod common;
+mod computer;
 mod connect;
 mod ctrl_c;
 mod github;
@@ -159,6 +160,12 @@ enum Command {
     Browser {
         #[command(subcommand)]
         action: Option<browser_setup::BrowserAction>,
+    },
+    /// Opt-in desktop Computer Use: status, turn on/off, default mode, remote
+    /// control, visible windows, emergency stop, and desktop sandboxes.
+    Computer {
+        #[command(subcommand)]
+        action: Option<computer::ComputerAction>,
     },
     /// Inspect or stop Octet's background engine.
     Engine {
@@ -408,6 +415,10 @@ fn here_only(command: Option<&Command>) -> Option<&'static str> {
             | Account::Pause { .. }
             | Account::Resume { .. } => None,
         },
+        // Enabling Computer Use or remote desktop control requires sitting at
+        // that machine; checking status, listing windows, stopping, or turning
+        // it off works over `--on`.
+        Command::Computer { action } => action.as_ref().and_then(computer::here_only),
         // A pasted token is stored where this is typed.
         Command::Github { action } => action.as_ref().and_then(github::here_only),
         // The folder is passed on as typed; the engine reached reads it.
@@ -600,6 +611,12 @@ fn command_future(
                 .await,
             )
         }),
+        Some(Command::Computer { action }) => Box::pin(async move {
+            done(
+                computer::run(&paths, action.unwrap_or(computer::ComputerAction::Status { json: false }))
+                    .await,
+            )
+        }),
         Some(Command::HubProcess) => Box::pin(async move { done(connect::hub(&paths).await) }),
         Some(Command::LinkProcess) => Box::pin(async move { done(connect::link(&paths).await) }),
         Some(Command::Terminals { action }) => {
@@ -775,6 +792,8 @@ mod tests {
             vec!["octet", "mcp"],
             vec!["octet", "connect"],
             vec!["octet", "browser"],
+            vec!["octet", "computer"],
+            vec!["octet", "computer", "sandbox"],
             vec!["octet", "engine"],
             vec!["octet", "usage", "--json"],
             vec!["octet", "usage", "--days", "7", "--json"],

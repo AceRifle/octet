@@ -28,7 +28,8 @@ use crate::provider::CLAUDE;
 use crate::{
     collect_stderr, looks_busy, looks_like_limit, looks_like_spending, looks_offline, stderr_text, Backend,
     BackendOut, CompactOutcome, OutTx, SessionConfig, SteerOutcome, ToolServer, ASK_TOOL, BROWSER_TOOLS,
-    DELEGATE_TOOL, NOTIFY_USER_TOOL, SECRET_TOOLS, SERVER_TOOLS, SKILL_TOOL, THREAD_TOOLS, TOOL_SERVER,
+    COMPUTER_TOOLS, DELEGATE_TOOL, NOTIFY_USER_TOOL, SECRET_TOOLS, SERVER_TOOLS, SKILL_TOOL, THREAD_TOOLS,
+    TOOL_SERVER,
 };
 
 /// Octet's own tools, as Claude Code's `--allowedTools` names them: they
@@ -41,6 +42,7 @@ pub(crate) fn allowed_tools() -> String {
         .chain(SECRET_TOOLS)
         .chain([ASK_TOOL, NOTIFY_USER_TOOL])
         .chain(THREAD_TOOLS)
+        .chain(COMPUTER_TOOLS)
         .map(|tool| format!("mcp__{TOOL_SERVER}__{tool}"))
         .collect::<Vec<_>>()
         .join(",")
@@ -2029,7 +2031,10 @@ mod tests {
              mcp__octet__server_sync,\
              mcp__octet__secret_list,mcp__octet__secret_run,mcp__octet__ask,mcp__octet__notify_user,\
              mcp__octet__thread_list,mcp__octet__thread_read,mcp__octet__thread_diff,\
-             mcp__octet__thread_create,mcp__octet__thread_send,mcp__octet__thread_stop"
+             mcp__octet__thread_create,mcp__octet__thread_send,mcp__octet__thread_stop,\
+             mcp__octet__computer_windows,mcp__octet__computer_snapshot,mcp__octet__computer_act,\
+             mcp__octet__computer_screenshot,mcp__octet__computer_wait,mcp__octet__computer_launch,\
+             mcp__octet__computer_release"
         );
     }
 

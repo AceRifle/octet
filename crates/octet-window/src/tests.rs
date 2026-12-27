@@ -1392,8 +1392,9 @@ async fn a_phone_window_says_this_phone() {
 /// (this file) may use `octet-accounts`, as a dev-dependency.
 #[test]
 fn the_crate_names_none_it_must_not() {
-    const CRATES: [&str; 10] = [
+    const CRATES: [&str; 11] = [
         "octet-accounts",
+        "octet-computer",
         "octet-engine",
         "octet-backend",
         "octet-routing",

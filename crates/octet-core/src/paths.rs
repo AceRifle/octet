@@ -185,6 +185,18 @@ impl Paths {
     pub fn speech_dir(&self) -> PathBuf {
         self.root.join("speech")
     }
+    /// What Computer Use keeps on this computer (screenshots and scratch data).
+    pub fn computer_dir(&self) -> PathBuf {
+        self.root.join("computer")
+    }
+    /// Screenshots captured for a thread's Computer Use session.
+    pub fn computer_shots_dir(&self, thread: &str) -> PathBuf {
+        self.computer_dir().join("shots").join(thread)
+    }
+    /// The apps approved for Computer Use in `thread`.
+    pub fn computer_allowed_file(&self, thread: &str) -> PathBuf {
+        self.thread_dir(thread).join("computer-allowed.json")
+    }
     /// What Octet Connect keeps: who may come in (on the hub), and which
     /// Connect this computer joined (see `octet-connect`).
     pub fn connect_dir(&self) -> PathBuf {
@@ -358,6 +370,17 @@ mod tests {
         assert_ne!(a.hub_socket(), a.socket());
         assert_ne!(a.hub_socket(), Paths::at("/tmp/b").hub_socket());
         assert_eq!(a.connect_dir(), a.root().join("connect"));
+    }
+
+    #[test]
+    fn computer_paths_live_under_home_and_thread() {
+        let paths = Paths::at("/tmp/a");
+        assert_eq!(paths.computer_dir(), paths.root().join("computer"));
+        assert_eq!(paths.computer_shots_dir("t1"), paths.root().join("computer").join("shots").join("t1"));
+        assert_eq!(
+            paths.computer_allowed_file("t1"),
+            paths.root().join("threads").join("t1").join("computer-allowed.json")
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ chrono.workspace = true
 flate2 = "1"
 octet-backend.workspace = true
 octet-browser.workspace = true
+octet-computer.workspace = true
 octet-core.workspace = true
 octet-routing.workspace = true
 octet-speech.workspace = true

@@ -32,7 +32,7 @@ use octet_routing::route::Plan;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::awake::KeepAwake;
+use crate::awake::{AwakeLevel, KeepAwake};
 use crate::store::Store;
 
 mod alert;
@@ -44,6 +44,9 @@ mod browser_rules;
 mod browser_tools;
 mod carry_on;
 mod codex_shared;
+mod computer;
+mod computer_rules;
+mod computer_tools;
 mod connect;
 mod delegate;
 mod delete;
@@ -295,6 +298,8 @@ async fn serve_inner(paths: Paths, managed_by_service: bool, wait_for_handoff: b
     engine.packs_stop().await;
     // Close all loopback port-forward tunnels.
     engine.port_forwards_stop_all();
+    // Release any Computer Use lock and stop any active sandbox/virtual desktop.
+    engine.computer_quit();
     // Let the last answers reach their windows before the process ends.
     tokio::time::sleep(Duration::from_millis(250)).await;
     accept_task.abort();
@@ -585,6 +590,9 @@ struct Engine {
     terminals: HashMap<String, terminal::Terminal>,
     /// The browser's helper, and what windows and the AI ask of it.
     browser: browser::Browsers,
+    /// Opt-in desktop Computer Use subsystem (control lock, live preview
+    /// streaming, safety rules, and AI tools; see `computer` & `computer_tools`).
+    computer: computer::Computer,
     /// The sign-ins that are under way, by id.
     sign_ins: HashMap<String, sign_in::SignIn>,
     /// Clones under way, by their id.
@@ -852,6 +860,7 @@ impl Engine {
             start_limit: start_limit(),
             terminals: HashMap::new(),
             browser: browser::Browsers::default(),
+            computer: computer::Computer::new(),
             sign_ins: HashMap::new(),
             clones: HashMap::new(),
             copy_lines: HashMap::new(),
@@ -939,6 +948,7 @@ impl Engine {
                 self.uis.remove(&conn);
                 self.terminal_window_gone(conn);
                 self.browser_window_gone(conn);
+                self.computer_window_gone(conn);
                 self.port_forwards_gone(conn);
             }
             Msg::TerminalConnected { conn, info, tx } => self.on_terminal_connected(conn, info, tx),
@@ -1095,6 +1105,7 @@ impl Engine {
         self.check_force_stopping(now);
         self.check_terminals(now);
         self.check_browser(now);
+        self.check_computer(now);
         self.check_servers(now);
         self.check_secrets(now);
         self.check_link(now);
@@ -1112,9 +1123,12 @@ impl Engine {
         self.check_catalogs(now);
         self.check_self_update(now);
 
-        // The computer stays awake for as long as any thread is working
-        // (and on AC power when `keep_awake_on_ac_only` is set).
-        let working = self.threads.values().any(|thread| thread.meta.status.is_busy());
+        // The computer stays awake for as long as any thread is working or
+        // Computer Use / a sandbox is active (and on AC power when
+        // `keep_awake_on_ac_only` is set). Active Computer Use also keeps the
+        // display awake so screen sleep does not blank screenshots or break GUI input.
+        let computer_active = self.computer.is_active();
+        let working = self.threads.values().any(|thread| thread.meta.status.is_busy()) || computer_active;
         let ac = if self.settings.keep_awake && self.settings.keep_awake_on_ac_only && working {
             match self.ac_power_cache {
                 Some((at, cached)) if now.duration_since(at) < Duration::from_secs(30) => cached,
@@ -1127,15 +1141,26 @@ impl Engine {
         } else {
             true
         };
-        self.awake.set(self.settings.keep_awake && working && (!self.settings.keep_awake_on_ac_only || ac));
+        let keep_awake_active =
+            self.settings.keep_awake && working && (!self.settings.keep_awake_on_ac_only || ac);
+        let awake_level = if !keep_awake_active {
+            AwakeLevel::Off
+        } else if computer_active {
+            AwakeLevel::Display
+        } else {
+            AwakeLevel::System
+        };
+        self.awake.set_level(awake_level);
 
         // An automation that is switched on is a reason to stay: it could
         // not run otherwise.
-        // So is an open terminal: something may be running in it.
+        // So is an open terminal: something may be running in it, or active
+        // Computer Use / a running sandbox.
         // And with the switch `stay-on` the engine never leaves by itself.
         // Nor while a thread waits to carry on by itself.
         if !self.uis.is_empty()
             || !self.runners.is_empty()
+            || computer_active
             || self.automations.any_enabled()
             || self.any_waiting()
             || self.has_terminals()
@@ -1377,6 +1402,26 @@ impl Engine {
             | Request::BrowserInstallCancel {}
             | Request::BrowserRemove {}) => self.browser_request(reply, request),
             Request::BrowserTool { thread, tool, input } => self.browser_tool(reply, thread, tool, input),
+            Request::ComputerStatus {} => self.computer_status(reply),
+            Request::ComputerWindows { thread, include_virtual } => {
+                self.computer_windows(reply, thread, include_virtual)
+            }
+            Request::ComputerState { thread } => self.computer_state(&thread).map(Some),
+            Request::ComputerFollow { thread, window, width, height } => {
+                self.computer_follow(reply.conn, thread, window, width, height).map(Some)
+            }
+            Request::ComputerUnfollow { thread } => self.computer_unfollow(reply.conn, &thread).map(Some),
+            Request::ComputerFrameAck { thread, seq } => {
+                self.computer_frame_ack(reply.conn, &thread, seq).map(Some)
+            }
+            Request::ComputerControl { thread, control } => {
+                self.computer_control(reply.conn, thread, control).map(Some)
+            }
+            Request::ComputerInput { thread, window, input } => {
+                self.computer_input(reply.conn, reply, thread, window, input)
+            }
+            Request::ComputerSandbox { sandbox } => self.computer_sandbox(reply.conn, reply, sandbox),
+            Request::ComputerTool { thread, name, input } => self.computer_tool(reply, thread, name, input),
             Request::PortOpen { port } => self.port_open(reply, port),
             Request::PortWrite { tunnel, data } => self.port_write(reply.conn, &tunnel, &data).map(Some),
             Request::PortClose { tunnel } => self.port_close(reply.conn, &tunnel).map(Some),
@@ -1841,6 +1886,7 @@ impl Engine {
                     if archived {
                         self.close_terminals(Some(&id));
                         self.browser_thread_archived(&id);
+                        self.computer_thread_archived(&id);
                     }
                 }
                 if archived {
@@ -2106,6 +2152,17 @@ impl Engine {
             | Request::BrowserRemove {}
             // The AI's browser tools (see `browser_tools`).
             | Request::BrowserTool { .. }
+            // Desktop Computer Use (see `computer` and `computer_tools`).
+            | Request::ComputerStatus {}
+            | Request::ComputerWindows { .. }
+            | Request::ComputerState { .. }
+            | Request::ComputerFollow { .. }
+            | Request::ComputerUnfollow { .. }
+            | Request::ComputerFrameAck { .. }
+            | Request::ComputerControl { .. }
+            | Request::ComputerInput { .. }
+            | Request::ComputerSandbox { .. }
+            | Request::ComputerTool { .. }
             // Loopback port forwarding (see `port_forward`).
             | Request::PortOpen { .. }
             | Request::PortWrite { .. }
@@ -2174,6 +2231,7 @@ impl Engine {
         // An install or update under way is stopped, with what it started.
         self.stop_upkeep();
         self.browser_quit();
+        self.computer_quit();
         for slot in self.runners.values_mut() {
             slot.pending.clear();
             slot.handover = false;
@@ -2223,6 +2281,7 @@ impl Engine {
                     }
                     self.codex_runner_gone(thread);
                     self.browser_runner_gone(thread);
+                    self.computer_runner_gone(thread);
                     self.servers_runner_gone(thread);
                     self.secrets_runner_gone(thread);
                     self.questions_runner_gone(thread);
@@ -2254,6 +2313,7 @@ impl Engine {
                     }
                     self.codex_runner_gone(&thread);
                     self.browser_runner_gone(&thread);
+                    self.computer_runner_gone(&thread);
                     self.servers_runner_gone(&thread);
                     self.secrets_runner_gone(&thread);
                     self.questions_runner_gone(&thread);
@@ -2267,6 +2327,7 @@ impl Engine {
     /// Mark a force-stopped thread as `Idle` with `StopReason::Interrupted`,
     /// appending `TurnCompleted` to `events.jsonl` if a turn was open.
     fn finish_force_stopped(&mut self, thread: &str) {
+        self.computer_runner_gone(thread);
         self.helper_watch_forget(thread);
         self.turn_started.remove(thread);
         self.auto_compacting.remove(thread);
@@ -2730,6 +2791,7 @@ impl Engine {
                         // Whether Octet waits to carry on decides the alerts.
                         self.carry_on_after(thread, *stop);
                         self.turn_ended(thread, *stop);
+                        self.computer_turn_ended(thread);
                         self.saved(thread);
                         // A command with secrets lasts no longer than its turn.
                         self.secrets_stop(thread);
@@ -2874,6 +2936,9 @@ impl Engine {
             RunnerMessage::Answered { id, decision } if Engine::is_remote_delegate_question(&id) => {
                 self.remote_delegate_answered(thread, &id, decision)
             }
+            RunnerMessage::Answered { id, decision } if Engine::is_computer_question(&id) => {
+                self.computer_answered(thread, &id, decision)
+            }
             RunnerMessage::Answered { id, decision } => self.browser_answered(thread, &id, decision),
             RunnerMessage::QuestionAnswered { id, answers, dismissed } => {
                 self.question_answered(thread, &id, answers, dismissed)
@@ -2912,6 +2977,7 @@ impl Engine {
         self.codex_runner_gone(thread);
         // Octet's own questions it was showing cannot be answered now.
         self.browser_runner_gone(thread);
+        self.computer_runner_gone(thread);
         self.servers_runner_gone(thread);
         self.secrets_runner_gone(thread);
         self.questions_runner_gone(thread);
@@ -4905,6 +4971,119 @@ mod tests {
             .unwrap();
         assert!(engine.threads["th-target"].draft.is_none(), "human Send must clear unsent draft");
         assert_eq!(engine.threads["th-target"].meta.carried_on, 0, "human Send calls user_spoke");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn computer_use_and_sandbox_keep_display_awake_and_engine_alive() {
+        let dir = std::env::temp_dir().join(format!("octet-cu-awake-{}", octet_core::new_uuid()));
+        let paths = Paths::at(&dir);
+        paths.ensure().unwrap();
+        let (tx_in, _rx_in) = mpsc::unbounded_channel();
+        let mut engine = Engine::load(paths, tx_in).unwrap();
+        engine.computer.set_driver(Arc::new(octet_computer::fake::FakeDriver::new(Vec::new())));
+        engine.settings.keep_awake = true;
+        engine.settings.keep_awake_on_ac_only = false;
+        engine.settings.auto_update = false;
+        engine.settings.provider_updates = false;
+        engine.settings.stay_on = false;
+        engine.idle_timeout = Duration::from_secs(1);
+
+        // Idle: awake is Off.
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
+
+        // Busy thread without Computer Use -> System awake only.
+        let now = Utc::now();
+        let snapshot: ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "id": "th-cu",
+                "title": "CU Awake",
+                "project_dir": dir.to_string_lossy(),
+                "target": { "provider": "claude", "model": "sonnet" },
+                "account": null,
+                "permission": "ask",
+                "status": "running",
+                "created_at": now,
+                "updated_at": now
+            },
+            "queue": [],
+            "usage": null
+        }))
+        .unwrap();
+        engine.threads.insert("th-cu".into(), snapshot);
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::System);
+
+        // Active AI Computer Use lock upgrades awake level to Display and keeps engine alive.
+        let stale = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+        engine.last_busy = stale;
+        engine.computer.lock = Some(computer::ControlLock {
+            thread: "th-cu".into(),
+            holder: octet_core::proto::ComputerHolder::Ai,
+            window: None,
+            paused_reason: None,
+            last_action: None,
+            expected_cursor: None,
+        });
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Display);
+        assert!(!engine.stopping, "active Computer Use must keep engine alive");
+
+        // Even when the thread is idle, active Computer Use keeps Display awake and engine alive.
+        engine.threads.get_mut("th-cu").unwrap().meta.status = ThreadStatus::Idle;
+        engine.last_busy = stale;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Display);
+        assert!(!engine.stopping, "active Computer Use must keep engine alive without busy threads");
+
+        // Pausing Computer Use drops back to Off when no thread is busy.
+        engine.computer.lock.as_mut().unwrap().holder = octet_core::proto::ComputerHolder::Paused;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
+
+        // User takeover also keeps display awake.
+        engine.computer.lock.as_mut().unwrap().holder = octet_core::proto::ComputerHolder::User;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Display);
+
+        // Releasing the lock drops back to Off.
+        engine.computer.lock = None;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
+
+        // Active sandbox keeps display awake and prevents idle exit.
+        engine.last_busy = stale;
+        engine.computer.sandbox_active = true;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Display);
+        assert!(!engine.stopping, "active sandbox must keep engine alive");
+
+        // Switching keep_awake off drops awake level to Off while still keeping engine alive.
+        engine.last_busy = stale;
+        engine.settings.keep_awake = false;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
+        assert!(!engine.stopping, "active sandbox keeps engine alive even with keep_awake off");
+
+        // Re-enabling keep_awake restores Display while sandbox is active; keep_awake_on_ac_only
+        // on battery drops back to Off.
+        engine.settings.keep_awake = true;
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Display);
+        engine.settings.keep_awake_on_ac_only = true;
+        engine.ac_power_cache = Some((Instant::now(), false));
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
+
+        // Quitting computer subsystem clears sandbox_active and drops awake to Off.
+        engine.settings.keep_awake_on_ac_only = false;
+        engine.computer_quit();
+        assert!(!engine.computer.sandbox_active);
+        engine.tick();
+        assert_eq!(engine.awake.level(), AwakeLevel::Off);
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

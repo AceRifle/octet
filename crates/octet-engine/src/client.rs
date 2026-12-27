@@ -25,7 +25,8 @@ use octet_core::model::{
 use octet_core::paths::Paths;
 use octet_core::proc;
 use octet_core::proto::{
-    Automation, BrowserGo, BrowserInput, BrowserLoad, BrowserState, BrowserTab, Defaults, DiffView,
+    Automation, BrowserGo, BrowserInput, BrowserLoad, BrowserState, BrowserTab, ComputerControlAction,
+    ComputerInput, ComputerSandboxAction, ComputerState, ComputerStatus, ComputerWindow, Defaults, DiffView,
     EngineFrame, EngineStatus, FolderList, GithubAccount, GithubAccountKind, GithubLogin, GithubRepo, Hello,
     ImportableChat, Notification, Passphrase, Request, Response, RewindPoint, Role, SearchHit, SecretList,
     SecretValue, ServerInfo, ServerKeyInfo, ServerRule, Settings, SignInStep, TerminalInfo, ThreadDraft,
@@ -1493,6 +1494,114 @@ impl Client {
             text: text.map(str::to_string),
         };
         self.expect_ok(request).await
+    }
+
+    // ───────────────────────── computer use ─────────────────────────
+
+    /// Readiness and active status of Computer Use on this computer.
+    pub async fn computer_status(&self) -> Result<ComputerStatus> {
+        match self.request(Request::ComputerStatus {}).await? {
+            Response::ComputerStatus(status) => Ok(status),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Visible, non-excluded desktop windows on this computer.
+    pub async fn computer_windows(
+        &self,
+        thread: Option<&str>,
+        include_virtual: bool,
+    ) -> Result<Vec<ComputerWindow>> {
+        let request = Request::ComputerWindows { thread: thread.map(str::to_string), include_virtual };
+        match self.request(request).await? {
+            Response::ComputerWindows { windows } => Ok(windows),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Current Computer Use state for `thread`.
+    pub async fn computer_state(&self, thread: &str) -> Result<ComputerState> {
+        match self.request(Request::ComputerState { thread: thread.to_string() }).await? {
+            Response::ComputerState(state) => Ok(state),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Follow a thread's Computer Use session as live PNG preview frames
+    /// (`Notification::ComputerFrame`), each acknowledged with
+    /// [`Client::computer_frame_ack`].
+    pub async fn computer_follow(
+        &self,
+        thread: &str,
+        window: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Result<ComputerState> {
+        let request = Request::ComputerFollow {
+            thread: thread.to_string(),
+            window: window.map(str::to_string),
+            width,
+            height,
+        };
+        match self.request(request).await? {
+            Response::ComputerState(state) => Ok(state),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Stop receiving live Computer Use preview frames for `thread`.
+    pub async fn computer_unfollow(&self, thread: &str) -> Result<()> {
+        self.expect_ok(Request::ComputerUnfollow { thread: thread.to_string() }).await
+    }
+
+    /// Acknowledge receipt of Computer Use preview frame `seq` so the next may be sent.
+    pub async fn computer_frame_ack(&self, thread: &str, seq: u64) -> Result<()> {
+        self.expect_ok(Request::ComputerFrameAck { thread: thread.to_string(), seq }).await
+    }
+
+    /// Control a thread's Computer Use session (take over, hand back, pause,
+    /// emergency stop, or revoke approved apps).
+    pub async fn computer_control(
+        &self,
+        thread: &str,
+        control: ComputerControlAction,
+    ) -> Result<ComputerState> {
+        let request = Request::ComputerControl { thread: thread.to_string(), control };
+        match self.request(request).await? {
+            Response::ComputerState(state) => Ok(state),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Forward direct pointer or keyboard input to a window while taking over
+    /// a Computer Use session.
+    pub async fn computer_input(&self, thread: &str, window: &str, input: ComputerInput) -> Result<()> {
+        let request =
+            Request::ComputerInput { thread: thread.to_string(), window: window.to_string(), input };
+        self.expect_ok(request).await
+    }
+
+    /// Start, stop, or inspect a sandboxed desktop backend on this computer.
+    pub async fn computer_sandbox(&self, sandbox: ComputerSandboxAction) -> Result<ComputerStatus> {
+        match self.request(Request::ComputerSandbox { sandbox }).await? {
+            Response::ComputerStatus(status) => Ok(status),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Call one of the AI's 7 Computer Use tools on behalf of an actively
+    /// working thread (used by Octet's local MCP tool server).
+    pub async fn computer_tool(
+        &self,
+        thread: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<(String, bool)> {
+        let request = Request::ComputerTool { thread: thread.to_string(), name: name.to_string(), input };
+        match self.request(request).await? {
+            Response::ComputerTool { text, error } => Ok((text, error)),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// The folders inside a folder of the engine's computer (no files, no

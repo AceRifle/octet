@@ -298,6 +298,7 @@ fn remove_files(paths: &Paths, gone: &Gone) -> Result<()> {
     tree(paths.thread_dir(thread), "its record");
     tree(paths.root().join("browser").join("downloads").join(thread), "its browser's downloads");
     tree(paths.root().join("browser").join("shots").join(thread), "its browser's pictures");
+    tree(paths.computer_shots_dir(thread), "its Computer Use screenshots");
     if gone.own_folder {
         tree(paths.chat_dir(thread), "its own folder");
     }
@@ -665,6 +666,7 @@ impl Engine {
         self.uploads.forget_thread(id);
         self.automation_thread_deleted(id);
         self.browser_thread_removed(id);
+        self.computer_thread_deleted(id);
         self.start_queue.retain(|waiting| waiting != id);
         // A worker that did not leave in time: it is sent away when it goes
         // or comes back (it has no thread any more), never started again.
