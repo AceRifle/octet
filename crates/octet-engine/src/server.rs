@@ -1630,8 +1630,8 @@ impl Engine {
                 let from_other = from_thread.is_some();
                 // Octet carrying on by itself, or the user (which ends a wait,
                 // unless the thread is waiting on a signed-out account).
-                // Messages from another thread (`thread_send`) never count as
-                // the human speaking and never clear the human's unsent draft.
+                // Messages from another thread (`thread_send`) and automatic
+                // carry-on messages (`by_octet`) never clear the human's unsent draft.
                 let by_octet = if hold || from_other { false } else { self.sent_by_octet(&thread) };
                 // What the profile passed over on this machine is said once,
                 // at the start of the turn (a message that waits in the queue
@@ -1678,7 +1678,7 @@ impl Engine {
                     from_title,
                 };
                 self.command_runner(&thread, send, true)?;
-                if !from_other {
+                if !from_other && !by_octet {
                     self.clear_thread_draft(&thread);
                 }
                 Ok(Response::Ok)
@@ -1756,6 +1756,9 @@ impl Engine {
             }
             Request::ThreadForceStop { thread } => self.force_stop_thread(&thread),
             Request::ContinueNow { thread } => self.continue_now(&thread),
+            Request::SetWaitAutoContinue { thread, auto_continue } => {
+                self.set_wait_auto_continue(&thread, auto_continue)
+            }
             Request::CancelWait { thread } => {
                 let meta = self.thread(&thread)?.meta.clone();
                 if meta.waiting.as_ref().is_some_and(|w| w.reason == octet_core::model::WaitReason::SignedOut) {
@@ -4958,6 +4961,31 @@ mod tests {
             "expected attributed RunnerCommand::Steer, got {cmds2:?}"
         );
         assert_eq!(engine.threads["th-target"].meta.carried_on, 2);
+
+        // 2b. Octet automatic carry-on (`by_octet == true`) preserves the human's unsent draft.
+        engine.threads.get_mut("th-target").unwrap().meta.waiting = Some(octet_core::model::Waiting {
+            reason: octet_core::model::WaitReason::Limit,
+            until: Some(now + chrono::Duration::minutes(10)),
+            since: now,
+            attempt: 3,
+            message: "Waiting for reset.".into(),
+            auto_continue: true,
+        });
+        engine.continue_now("th-target").unwrap();
+        let mut cmds_carry: Vec<RunnerCommand> = Vec::new();
+        while let Ok(raw) = rx_runner.try_recv() {
+            cmds_carry.push(serde_json::from_str(&raw).unwrap());
+        }
+        assert!(
+            cmds_carry.iter().any(|cmd| matches!(cmd, RunnerCommand::Send { by_octet: true, .. })),
+            "expected by_octet RunnerCommand::Send, got {cmds_carry:?}"
+        );
+        assert_eq!(
+            engine.threads["th-target"].draft.as_ref().map(|d| d.text.as_str()),
+            Some("human unsent reply"),
+            "automatic carry-on Send must not clear the human's unsent draft"
+        );
+        assert_eq!(engine.threads["th-target"].meta.carried_on, 3);
 
         // 3. Human Request::Send clears the draft and calls user_spoke.
         engine

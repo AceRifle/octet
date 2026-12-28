@@ -326,6 +326,10 @@ pub struct Waiting {
     /// The line the thread showed when the wait started.
     #[serde(default)]
     pub message: String,
+    /// Whether Octet carries on automatically when the wait ends.
+    /// Defaults to `true` (also for waits saved by older builds).
+    #[serde(default = "yes")]
+    pub auto_continue: bool,
 }
 
 /// Why Octet waits to carry on.
@@ -349,14 +353,35 @@ mod waiting_tests {
     #[test]
     fn a_wait_is_written_beside_the_status_and_left_out_without_one() {
         let now = Utc::now();
-        let waiting =
-            Waiting { reason: WaitReason::Offline, until: None, since: now, attempt: 2, message: "m".into() };
+        let waiting = Waiting {
+            reason: WaitReason::Offline,
+            until: None,
+            since: now,
+            attempt: 2,
+            message: "m".into(),
+            auto_continue: true,
+        };
         let text = serde_json::to_value(&waiting).unwrap();
         assert_eq!(text["reason"], "offline");
         assert!(text.get("until").is_none(), "no time while waiting for the connection");
         assert_eq!(text["attempt"], 2);
+        assert_eq!(text["auto_continue"], true);
         let back: Waiting = serde_json::from_value(text).unwrap();
         assert_eq!(back, waiting);
+        // Older stored waits without `auto_continue` default to `true`.
+        let legacy: Waiting = serde_json::from_value(serde_json::json!({
+            "reason": "limit",
+            "since": now,
+            "attempt": 1,
+            "message": "m"
+        }))
+        .unwrap();
+        assert!(legacy.auto_continue);
+        // Explicit `auto_continue: false` round-trips cleanly.
+        let manual = Waiting { auto_continue: false, ..waiting.clone() };
+        let manual_json = serde_json::to_value(&manual).unwrap();
+        assert_eq!(manual_json["auto_continue"], false);
+        assert_eq!(serde_json::from_value::<Waiting>(manual_json).unwrap(), manual);
         for (reason, word) in [
             (WaitReason::Limit, "limit"),
             (WaitReason::Overloaded, "overloaded"),

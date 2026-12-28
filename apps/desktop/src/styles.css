@@ -2623,8 +2623,28 @@ button.detail-head:hover {
 .wait-card-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+.wait-card-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.wait-card-auto:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.wait-card-auto > input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: inherit;
 }
 
 /* ───────────── formatted answers ───────────── */
@@ -9756,6 +9776,11 @@ button.detail-head:hover {
 .app-narrow .wait-card-actions .button-quiet {
   border-color: var(--border-strong);
   color: var(--text);
+}
+.app-narrow .wait-card-auto {
+  margin-left: 0;
+  min-height: 36px;
+  font-size: 14px;
 }
 
 /* The start of a new thread: its top bar, the greeting in the room left, the box at the bottom. */

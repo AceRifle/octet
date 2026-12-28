@@ -241,6 +241,7 @@ impl Engine {
             since: Utc::now(),
             attempt: 0,
             message: format!("Signed out of {} ({}). Sign in again to carry on.", spec.name, account.label),
+            auto_continue: true,
         })
     }
 
@@ -355,7 +356,7 @@ impl Engine {
             }
             WaitReason::SignedOut => return Outcome::No(None),
         };
-        Outcome::Wait(Waiting { reason, until, since: now, attempt, message })
+        Outcome::Wait(Waiting { reason, until, since: now, attempt, message, auto_continue: true })
     }
 
     /// The earliest reset the service gave among the accounts the thread
@@ -427,7 +428,7 @@ impl Engine {
         waiting.sort_by_key(|(_, waiting, _)| waiting.until.unwrap_or(DateTime::<Utc>::MAX_UTC));
         let mut carried = false;
         for (thread, waiting, busy) in waiting {
-            if waiting.reason == WaitReason::SignedOut {
+            if waiting.reason == WaitReason::SignedOut || !waiting.auto_continue {
                 continue;
             }
             match waiting.until {
@@ -632,6 +633,27 @@ impl Engine {
         Ok(Response::Ok)
     }
 
+    /// `SetWaitAutoContinue`: toggle whether a waiting thread carries on
+    /// automatically when its wait ends. Re-enabling after the wait time has
+    /// already passed carries on right away.
+    pub(super) fn set_wait_auto_continue(&mut self, thread: &str, auto_continue: bool) -> Result<Response> {
+        let snapshot = self.thread_mut(thread)?;
+        let Some(waiting) = snapshot.meta.waiting.as_mut() else {
+            bail!("This thread is not waiting to carry on.");
+        };
+        if waiting.reason == WaitReason::SignedOut {
+            bail!("Sign in again first, then Octet will carry on.");
+        }
+        if waiting.auto_continue != auto_continue {
+            waiting.auto_continue = auto_continue;
+            self.saved(thread);
+            if auto_continue {
+                self.check_waits();
+            }
+        }
+        Ok(Response::Ok)
+    }
+
     /// End a thread's wait, with a line saying why when there is one.
     pub(super) fn cancel_wait(&mut self, thread: &str, why: Option<&str>) {
         self.carry.checks.remove(thread);
@@ -688,14 +710,20 @@ impl Engine {
     }
 
     /// The thread was moved to another model or account: a wait for a
-    /// limit ends, and the thread carries on at once on the new one.
+    /// limit ends, and the thread carries on at once on the new one when
+    /// automatic continuation is enabled.
     pub(super) fn moved_while_waiting(&mut self, thread: &str) {
-        let waits_for_limit = self
+        let waiting_limit = self
             .threads
             .get(thread)
             .and_then(|snapshot| snapshot.meta.waiting.as_ref())
-            .is_some_and(|waiting| waiting.reason == WaitReason::Limit);
-        if !waits_for_limit {
+            .filter(|waiting| waiting.reason == WaitReason::Limit)
+            .map(|waiting| waiting.auto_continue);
+        let Some(auto_continue) = waiting_limit else {
+            return;
+        };
+        if !auto_continue {
+            self.cancel_wait(thread, None);
             return;
         }
         if let Err(err) = self.carry_now(thread) {
@@ -719,11 +747,15 @@ impl Engine {
         );
     }
 
-    /// Whether any thread waits to carry on (a reason for the engine to stay).
+    /// Whether any thread waits to carry on automatically (a reason for the engine to stay).
     pub(super) fn any_waiting(&self) -> bool {
-        self.threads
-            .values()
-            .any(|snapshot| snapshot.meta.waiting.as_ref().is_some_and(|w| w.reason != WaitReason::SignedOut))
+        self.threads.values().any(|snapshot| {
+            snapshot
+                .meta
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.reason != WaitReason::SignedOut && w.auto_continue)
+        })
     }
 
     /// One line of Octet's own in the thread. Its worker writes it when it

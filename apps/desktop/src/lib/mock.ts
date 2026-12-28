@@ -4859,7 +4859,14 @@ export function mockBackend(): Backend {
     const seen = watched.has(id);
     update(id, (now) => {
       now.meta.status = "error";
-      now.meta.waiting = { reason, until: until?.toISOString() ?? null, since: since.toISOString(), attempt, message };
+      now.meta.waiting = {
+        reason,
+        until: until?.toISOString() ?? null,
+        since: since.toISOString(),
+        attempt,
+        message,
+        auto_continue: true,
+      };
       // (Nobody had it open: it is marked, as a failed turn is; the list does not count it.)
       if (!seen) now.meta.unread = true;
     });
@@ -4868,7 +4875,8 @@ export function mockBackend(): Backend {
       carryTimers.set(
         id,
         setTimeout(() => {
-          if (threads.get(id)?.meta.waiting?.since === since.toISOString()) carryOnNow(id);
+          const current = threads.get(id)?.meta.waiting;
+          if (current?.since === since.toISOString() && current.auto_continue !== false) carryOnNow(id);
         }, seconds * 1000),
       );
     }
@@ -6044,6 +6052,38 @@ export function mockBackend(): Backend {
       });
       const project = capable(PROJECT_MERGE) ? copyProject(stopped) : undefined;
       if (project !== undefined) tellWork(project);
+      return "ok";
+    }
+    if ("set_wait_auto_continue" in req) {
+      if (!carriesOn) throw new Error("unknown variant `set_wait_auto_continue`");
+      const { thread: id, auto_continue } = req.set_wait_auto_continue;
+      const waiting = threads.get(id)?.meta.waiting;
+      if (waiting == null) throw new Error("This thread is not waiting to carry on.");
+      if (waiting.reason === "signed_out") {
+        throw new Error("Sign in again first, then Octet will carry on.");
+      }
+      await pause(50);
+      update(id, (now) => {
+        if (now.meta.waiting != null) now.meta.waiting = { ...now.meta.waiting, auto_continue };
+      });
+      if (!auto_continue) {
+        stopTimer(id);
+      } else if (waiting.until != null) {
+        const delay = Date.parse(waiting.until) - Date.now();
+        if (delay <= 0) {
+          carryOnNow(id);
+        } else {
+          stopTimer(id);
+          const since = waiting.since;
+          carryTimers.set(
+            id,
+            setTimeout(() => {
+              const current = threads.get(id)?.meta.waiting;
+              if (current?.since === since && current.auto_continue !== false) carryOnNow(id);
+            }, delay),
+          );
+        }
+      }
       return "ok";
     }
     if ("continue_now" in req || "cancel_wait" in req) {
@@ -7634,7 +7674,7 @@ export function mockBackend(): Backend {
       : [
           ...["terminals", "request_ids", "sign_in", "stay_on", "voice", "connect", "shared", "accounts_elsewhere", "projects", "attachments", "adopt"],
           ...["browser", "browser_servers", "browser_kept", "browser_download", "guard"],
-          ...(carriesOn ? ["carry_on"] : []),
+          ...(carriesOn ? ["carry_on", "wait_auto_continue"] : []),
           "written_texts",
           ...["step_changes", "queue_held", "queue_edit", "clear", "claude_keeps_memory", "codex_shared", "no_project", "sign_in_terminal", "sign_in_again", "thread_sign_in", "extra_dirs", "side_question", "project_relocate", "draft_sync", "force_stop", "pull_requests", "pr_extras", "provider_updates", "port_forward", "alert_controls", "automation_extras", "synced_app_settings", "hard_queue", "promote_worktree", "pr_check_logs", "voice_cleanup", "computer_use", "tool_search", THREAD_DELETE, LIBRARY_EDIT, USAGE_CHECK, "browser_more", PROVIDER_INSTALL, PROJECT_PAGES, PROJECT_FILES, PROJECT_MERGE, GITHUB, SERVERS_OF_PROJECTS, SECRETS_KEPT, QUESTIONS, "project_send", "self_update"].filter(
             (name) => !lacking.has(name),

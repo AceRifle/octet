@@ -631,6 +631,11 @@ impl Client {
         self.expect_ok(Request::CancelWait { thread: thread.to_string() }).await
     }
 
+    /// Toggle whether a waiting thread carries on automatically when its wait ends.
+    pub async fn set_wait_auto_continue(&self, thread: &str, auto_continue: bool) -> Result<()> {
+        self.expect_ok(Request::SetWaitAutoContinue { thread: thread.to_string(), auto_continue }).await
+    }
+
     pub async fn approve(&self, thread: &str, approval_id: &str, decision: ApprovalDecision) -> Result<()> {
         self.expect_ok(Request::Approve {
             thread: thread.to_string(),

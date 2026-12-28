@@ -58,7 +58,7 @@ async function draw(element?: () => Promise<unknown>): Promise<{ html: string; t
   return { html, text };
 }
 
-/** The buttons of the card, as drawn: whether each is there and whether it can be pressed. */
+/** The buttons and auto-continue checkbox of the card, as drawn. */
 function cardButtons(html: string): { continueNow: "missing" | "on" | "off"; cancel: "missing" | "on" | "off" } {
   const card = html.match(/<section class="wait-card"[\s\S]*?<\/section>/)?.[0] ?? "";
   const button = (label: string) => {
@@ -67,6 +67,14 @@ function cardButtons(html: string): { continueNow: "missing" | "on" | "off"; can
     return /\sdisabled(=""|\s|>)/.test(found[0]) ? ("off" as const) : ("on" as const);
   };
   return { continueNow: button("Continue now"), cancel: button("Cancel") };
+}
+
+function autoCheckbox(html: string): "missing" | "checked" | "unchecked" | "disabled" {
+  const card = html.match(/<section class="wait-card"[\s\S]*?<\/section>/)?.[0] ?? "";
+  const input = card.match(/<label class="wait-card-auto"[\s\S]*?<input[^>]*>/)?.[0];
+  if (input === undefined) return "missing";
+  if (/\sdisabled(=""|\s|>)/.test(input)) return "disabled";
+  return /\schecked(=""|\s|>)/.test(input) ? "checked" : "unchecked";
 }
 
 const waitingOf = (page: Page | PhonePage, thread: string) => page.store.waitingShown(page.store.getState(), thread);
@@ -119,6 +127,8 @@ describe("a thread that waits to carry on, on this computer", () => {
     expect(shown.text).toMatch(/In 1[12] minutes, at \d\d:\d\d/);
     expect(shown.text).not.toContain("Try 1 of 4");
     expect(cardButtons(shown.html)).toEqual({ continueNow: "on", cancel: "on" });
+    expect(autoCheckbox(shown.html)).toBe("checked");
+    expect(shown.text).toContain("Continue automatically");
     // Nothing says it failed (the header carries no state words since stage 9: the card says it waits);
     // the limit's own line keeps its link.
     expect(shown.html).not.toContain("status-error");
@@ -151,6 +161,37 @@ describe("a thread that waits to carry on, on this computer", () => {
     expect(shown.html).toMatch(/<div class="item item-octet"[ >]/);
     expect(shown.html).not.toMatch(/<div class="bubble">[^<]*Carry on from where you stopped\./);
     expect(shown.html).not.toContain('class="wait-card"');
+  });
+
+  it("toggles Continue automatically on the wait card and preserves unsent draft when carrying on", async () => {
+    const page = await openWithOthers();
+    const { store } = page;
+    const { setUnsent, unsent } = await import("./unsent");
+    await waitsAndOpen(page, "t4", pretend().waitLimit);
+
+    // Checked by default.
+    const initial = await draw();
+    expect(autoCheckbox(initial.html)).toBe("checked");
+
+    // Unchecking sends set_wait_auto_continue(false), keeps the wait card, and updates copy.
+    expect(await store.setWaitAutoContinue("t4", false)).toBeNull();
+    expect(asked(page, "set_wait_auto_continue").map(({ req }) => req)).toEqual([
+      { set_wait_auto_continue: { thread: "t4", auto_continue: false } },
+    ] satisfies Request[]);
+    await until(() => waitingOf(page, "t4")?.auto_continue === false, "auto_continue never flipped false");
+    const unchecked = await draw();
+    expect(autoCheckbox(unchecked.html)).toBe("unchecked");
+    expect(unchecked.text).toContain("Octet will not continue automatically.");
+
+    // Typing a draft while waiting stays intact when carrying on automatically / via Continue now.
+    const typed = "Please also update the README after fixing the test.";
+    setUnsent("t4", typed);
+    expect(await store.setWaitAutoContinue("t4", true)).toBeNull();
+    await until(() => waitingOf(page, "t4")?.auto_continue === true, "auto_continue never flipped true");
+    expect(autoCheckbox((await draw()).html)).toBe("checked");
+    expect(await store.continueNow("t4")).toBeNull();
+    await until(() => waitingOf(page, "t4") === null, "the wait never ended");
+    expect(unsent.get("t4")).toBe(typed);
   });
 
   it("keeps the engine's refusal in the card, quietly, and the card stays", async () => {
@@ -338,6 +379,7 @@ describe("a thread that waits to carry on, on the phone", () => {
     expect(shown.text).toContain("Waiting for the limit to reset");
     expect(shown.text).toContain(waitingOf(page, "t4")!.message);
     expect(cardButtons(shown.html)).toEqual({ continueNow: "missing", cancel: "missing" });
+    expect(autoCheckbox(shown.html)).toBe("missing");
   });
 
   it("shows the Sign in again card when signed out, queues messages meanwhile, and resumes after sign-in", async () => {

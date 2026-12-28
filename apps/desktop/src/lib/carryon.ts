@@ -10,6 +10,14 @@ import type { Account, ErrorKind, LongestWait, Settings, ThreadMeta, Waiting, Wa
 /** The capability an engine lists when it can carry on by itself. */
 export const CARRY_ON = "carry_on";
 
+/** The capability an engine lists when a waiting thread can toggle automatic continuation. */
+export const WAIT_AUTO_CONTINUE = "wait_auto_continue";
+
+/** Whether a wait carries on automatically when it ends (missing from older engines: true). */
+export function autoContinueOf(waiting: Pick<Waiting, "auto_continue">): boolean {
+  return waiting.auto_continue !== false;
+}
+
 /** The capability an engine lists when a signed-out thread holds messages and carries on after sign-in. */
 export const THREAD_SIGN_IN = "thread_sign_in";
 
@@ -87,8 +95,8 @@ export interface WaitCard {
 
 export function waitCard(waiting: Waiting, now = Date.now()): WaitCard {
   const said = typeof waiting.message === "string" ? waiting.message.trim() : "";
-  const text = said !== "" ? said : (OWN_SENTENCE[waiting.reason] ?? OWN_SENTENCE.limit!);
   if (waiting.reason === "signed_out") {
+    const text = said !== "" ? said : OWN_SENTENCE.signed_out!;
     return { title: "Signed out", text, when: "Waiting for sign-in", tries: null };
   }
   const title =
@@ -97,15 +105,39 @@ export function waitCard(waiting: Waiting, now = Date.now()): WaitCard {
       : waiting.reason === "overloaded"
         ? "Waiting for the service"
         : "Waiting for the limit to reset";
+  const auto = autoContinueOf(waiting);
+  let text: string;
+  if (auto) {
+    text = said !== "" ? said : (OWN_SENTENCE[waiting.reason] ?? OWN_SENTENCE.limit!);
+  } else if (waiting.reason === "overloaded") {
+    text = "The service was busy. Octet will not try again automatically.";
+  } else if (waiting.reason === "offline") {
+    text = "The service could not be reached. Octet will not continue automatically.";
+  } else {
+    const until = waiting.until ?? null;
+    const hasFutureUntil = until !== null && countdownWords(until, now) !== null;
+    text = hasFutureUntil
+      ? `The limit resets at ${clockWords(until, now)}. Octet will not continue automatically.`
+      : "Octet will not continue automatically. Send a message or press Continue now when you are ready.";
+  }
   return { title, text, when: whenWords(waiting, now), tries: triesWords(waiting.attempt) };
 }
 
 /** When it carries on, for the card. */
-export function whenWords(waiting: Pick<Waiting, "until">, now = Date.now()): string {
+export function whenWords(
+  waiting: Pick<Waiting, "until" | "auto_continue"> & { reason?: WaitReason },
+  now = Date.now(),
+): string {
+  const auto = autoContinueOf(waiting);
   const until = waiting.until ?? null;
-  if (until === null || Number.isNaN(Date.parse(until))) return "Waiting for the connection";
+  if (until === null || Number.isNaN(Date.parse(until))) {
+    return auto ? "Waiting for the connection" : "Ready when you are";
+  }
   const countdown = countdownWords(until, now);
-  if (countdown === null) return "Any moment now";
+  if (countdown === null) {
+    if (auto) return "Any moment now";
+    return waiting.reason === "limit" ? "Limit reset — ready when you are" : "Ready when you are";
+  }
   return `${countdown[0]!.toUpperCase()}${countdown.slice(1)}, at ${clockWords(until, now)}`;
 }
 
@@ -116,10 +148,16 @@ export function triesWords(attempt: number | null | undefined): string | null {
 }
 
 /** The quiet words of a waiting thread in the lists: "waiting until 14:05", "waiting for the connection", "signed out". */
-export function rowWords(waiting: Pick<Waiting, "until"> & { reason?: WaitReason }, now = Date.now()): string {
+export function rowWords(
+  waiting: Pick<Waiting, "until" | "auto_continue"> & { reason?: WaitReason },
+  now = Date.now(),
+): string {
   if (waiting.reason === "signed_out") return "signed out";
   const until = waiting.until ?? null;
   if (until === null || Number.isNaN(Date.parse(until))) return "waiting for the connection";
+  if (!autoContinueOf(waiting) && Date.parse(until) <= now) {
+    return waiting.reason === "limit" ? "limit reset" : "ready to continue";
+  }
   return `waiting until ${clockWords(until, now)}`;
 }
 

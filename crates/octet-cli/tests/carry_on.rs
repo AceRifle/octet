@@ -608,3 +608,61 @@ async fn octet_run_says_when_octet_waits_to_carry_on() {
     }
     h.finish().await;
 }
+
+/// Unchecking automatic continuation keeps the wait card without auto-starting
+/// when the limit resets; re-checking carries on, and automatic carry-on never
+/// clears the user's unsent draft.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_auto_continue_toggle_and_draft_preservation() {
+    let mut h = start("carry-auto-draft").await;
+    let account = h.account("claude", "main").await;
+    let thread = h.thread().await;
+
+    // 1. Hit a limit that resets soon (with headroom for runner startup under
+    //    parallel tests); wait starts with `auto_continue == true`.
+    h.set_failing(&account, Some(&format!("limit {}", epoch_in(6))));
+    let events = h.ask(&thread, "start work").await;
+    assert_eq!(errors(&events).first().map(|(kind, _)| *kind), Some(ErrorKind::Limit));
+    let w = waiting(&h, &thread).await;
+    assert_eq!(w.reason, WaitReason::Limit);
+    assert!(w.auto_continue, "wait should default to auto_continue = true");
+    let until = w.until.expect("limit wait should have a reset time");
+
+    // 2. Save an unsent draft while waiting, and disable automatic continuation.
+    let draft_text = "Wait, also check the edge case before shipping.";
+    h.client.set_thread_draft(&thread, draft_text, Utc::now()).await.unwrap();
+    h.client.set_wait_auto_continue(&thread, false).await.unwrap();
+    let paused = h.snapshot(&thread).await.meta.waiting.expect("wait should stay visible when unchecked");
+    assert!(!paused.auto_continue);
+
+    // 3. Even after the limit resets and the account stops failing, Octet must
+    //    not carry on automatically while `auto_continue` is false.
+    h.set_failing(&account, None);
+    let wait_past = (until - Utc::now()).to_std().unwrap_or(Duration::ZERO) + Duration::from_secs(2);
+    tokio::time::sleep(wait_past).await;
+    let still_paused = h.snapshot(&thread).await;
+    assert!(
+        still_paused.meta.waiting.as_ref().is_some_and(|w| !w.auto_continue),
+        "thread should still be waiting with auto_continue = false"
+    );
+    assert_eq!(still_paused.meta.carried_on, 0);
+    assert_eq!(
+        still_paused.draft.as_ref().map(|d| d.text.as_str()),
+        Some(draft_text),
+        "draft must remain while paused"
+    );
+
+    // 4. Re-enabling `auto_continue` after reset carries on right away and
+    //    preserves the user's unsent draft.
+    h.client.set_wait_auto_continue(&thread, true).await.unwrap();
+    let events = next_turn(&mut h, &thread).await;
+    assert_eq!((carried(&events), stop_reason(&events)), (1, StopReason::Completed), "{events:?}");
+    let after = h.wait_idle(&thread).await;
+    assert!(after.meta.waiting.is_none());
+    assert_eq!(
+        after.draft.as_ref().map(|d| d.text.as_str()),
+        Some(draft_text),
+        "automatic carry-on must not clear the user's unsent draft"
+    );
+    h.finish().await;
+}

@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  autoContinueOf,
   BY_OCTET,
   clockWords,
   countdownEvery,
@@ -124,6 +125,38 @@ describe("the card at the end of a waiting thread", () => {
     expect(waitingOf({ ...meta, archived: true }, true)).toBeNull();
     expect(waitingOf({ waiting: null, archived: false }, true)).toBeNull();
     expect(waitingOf({ archived: false }, true)).toBeNull();
+  });
+
+  it("handles auto_continue defaulting to true and updates copy when unchecked", () => {
+    expect(autoContinueOf(wait())).toBe(true);
+    expect(autoContinueOf(wait({ auto_continue: true }))).toBe(true);
+    expect(autoContinueOf(wait({ auto_continue: false }))).toBe(false);
+
+    const pausedFuture = wait({ auto_continue: false });
+    expect(waitCard(pausedFuture, NOW)).toEqual({
+      title: "Waiting for the limit to reset",
+      text: "The limit resets at 14:05. Octet will not continue automatically.",
+      when: "In 12 minutes, at 14:05",
+      tries: null,
+    });
+    expect(rowWords(pausedFuture, NOW)).toBe("waiting until 14:05");
+
+    const pausedPast = wait({ auto_continue: false, until: at(24, 13, 50) });
+    expect(waitCard(pausedPast, NOW)).toEqual({
+      title: "Waiting for the limit to reset",
+      text: "Octet will not continue automatically. Send a message or press Continue now when you are ready.",
+      when: "Limit reset — ready when you are",
+      tries: null,
+    });
+    expect(rowWords(pausedPast, NOW)).toBe("limit reset");
+
+    const pausedBusy = wait({ reason: "overloaded", auto_continue: false, until: at(24, 13, 50) });
+    expect(waitCard(pausedBusy, NOW)).toMatchObject({
+      title: "Waiting for the service",
+      text: "The service was busy. Octet will not try again automatically.",
+      when: "Ready when you are",
+    });
+    expect(rowWords(pausedBusy, NOW)).toBe("ready to continue");
   });
 });
 

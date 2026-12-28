@@ -607,6 +607,7 @@ mod tests {
             since: chrono::Utc::now(),
             attempt: 1,
             message: "busy".into(),
+            auto_continue: true,
         };
         let cases = [
             (Ended::Turn(StopReason::Completed, None), 0, "completed"),

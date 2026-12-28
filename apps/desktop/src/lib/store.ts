@@ -28,7 +28,7 @@ import {
   type Upload,
 } from "./attachments";
 import { automationsOf } from "./automations";
-import { CARRY_ON, waitingOf } from "./carryon";
+import { CARRY_ON, WAIT_AUTO_CONTINUE, waitingOf } from "./carryon";
 import { installEnded, loadLine, NO_BROWSER_SAID, NO_SETUP, withInstall, withStatus, type BrowserSetup } from "./browser";
 import { backend, type Backend } from "./bridge";
 import { exportFileName } from "./library";
@@ -3110,6 +3110,11 @@ export function canCarryOn(from: State, thread: string): boolean {
   return can(from, CARRY_ON, from.home[thread] ?? null);
 }
 
+/** Whether the engine of a thread's computer supports toggling automatic continuation on a waiting thread. */
+export function canWaitAutoContinue(from: State, thread: string): boolean {
+  return can(from, WAIT_AUTO_CONTINUE, from.home[thread] ?? null);
+}
+
 /** A thread's wait to carry on by itself, as it is shown; `null`: there is none (or its engine cannot say). */
 export function waitingShown(from: State, thread: string): Waiting | null {
   const snapshot = from.threads[thread];
@@ -3152,6 +3157,10 @@ export function continueNow(thread: string): Promise<string | null> {
 
 export function cancelWait(thread: string): Promise<string | null> {
   return askOfWait(thread, { cancel_wait: { thread } });
+}
+
+export function setWaitAutoContinue(thread: string, autoContinue: boolean): Promise<string | null> {
+  return askOfWait(thread, { set_wait_auto_continue: { thread, auto_continue: autoContinue } });
 }
 
 export function approve(thread: string, approvalId: string, decision: ApprovalDecision): void {

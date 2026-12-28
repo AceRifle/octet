@@ -320,7 +320,10 @@ pub struct Welcome {
 /// - `tool_search`: opt-in experimental on-demand tool loading settings, synced
 ///   across Connect with per-machine override support (`Settings::tool_search_api`,
 ///   `Settings::claude_tool_search`, `Settings::mcp_tool_gateway`)
-pub const CAPABILITIES: [&str; 67] = [
+/// - `wait_auto_continue`: a waiting thread can toggle whether Octet carries on
+///   automatically when its wait ends (`Waiting::auto_continue`,
+///   `Request::SetWaitAutoContinue`)
+pub const CAPABILITIES: [&str; 68] = [
     "terminals",
     "request_ids",
     "sign_in",
@@ -388,6 +391,7 @@ pub const CAPABILITIES: [&str; 67] = [
     "voice_cleanup",
     "computer_use",
     "tool_search",
+    "wait_auto_continue",
 ];
 
 /// Maximum decoded byte length of a single `Request::PortWrite` chunk (64 KiB).
@@ -622,6 +626,7 @@ impl Request {
             // the first; calling it off twice is calling it off once.
             | Request::ContinueNow { thread }
             | Request::CancelWait { thread }
+            | Request::SetWaitAutoContinue { thread, .. }
             | Request::Approve { thread, .. }
             // An answer given twice: the second finds the question resolved.
             | Request::Answer { thread, .. }
@@ -975,6 +980,7 @@ impl Request {
             // Sending Octet's own message now, and calling the wait off.
             | Request::ContinueNow { .. }
             | Request::CancelWait { .. }
+            | Request::SetWaitAutoContinue { .. }
             | Request::Approve { .. }
             // Answering the AI's question with choices, as an approval.
             | Request::Answer { .. }
@@ -1252,6 +1258,12 @@ pub enum Request {
     /// Call the wait off: the thread stays as its failed turn left it.
     CancelWait {
         thread: ThreadId,
+    },
+    /// Toggle whether a waiting thread carries on automatically when its wait
+    /// ends (capability `wait_auto_continue`).
+    SetWaitAutoContinue {
+        thread: ThreadId,
+        auto_continue: bool,
     },
     Approve {
         thread: ThreadId,
@@ -7742,7 +7754,8 @@ mod tests {
                 "remote_delegate",
                 "voice_cleanup",
                 "computer_use",
-                "tool_search"
+                "tool_search",
+                "wait_auto_continue"
             ])
         );
 
@@ -8689,12 +8702,20 @@ mod tests {
     #[test]
     fn carrying_on_by_itself_keeps_its_shape() {
         assert!(CAPABILITIES.contains(&"carry_on"));
+        assert!(CAPABILITIES.contains(&"wait_auto_continue"));
         for name in ["continue_now", "cancel_wait"] {
             let asked: Request = serde_json::from_value(json!({ name: { "thread": "t1" } })).unwrap();
             // A device that may only look may do neither.
             assert_eq!((asked.access(), asked.repeat()), (Access::Act, Repeat::Thread("t1")), "{name}");
             assert_eq!(written(&asked)[name]["thread"], "t1");
         }
+        let toggle: Request = serde_json::from_value(json!({
+            "set_wait_auto_continue": { "thread": "t1", "auto_continue": false }
+        }))
+        .unwrap();
+        assert_eq!((toggle.access(), toggle.repeat()), (Access::Act, Repeat::Thread("t1")));
+        assert_eq!(written(&toggle)["set_wait_auto_continue"]["thread"], "t1");
+        assert_eq!(written(&toggle)["set_wait_auto_continue"]["auto_continue"], false);
         // Octet's own message goes first; an older engine's is the user's.
         let send = RunnerCommand::Send {
             text: "Carry on from where you stopped.".into(),

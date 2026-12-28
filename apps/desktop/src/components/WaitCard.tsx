@@ -4,8 +4,16 @@
 
 import { useEffect, useState } from "react";
 
-import { countdownEvery, waitCard } from "../lib/carryon";
-import { cancelWait, continueNow, useStore, waitAskOf, waitingShown } from "../lib/store";
+import { autoContinueOf, countdownEvery, waitCard } from "../lib/carryon";
+import {
+  cancelWait,
+  canWaitAutoContinue,
+  continueNow,
+  setWaitAutoContinue,
+  useStore,
+  waitAskOf,
+  waitingShown,
+} from "../lib/store";
 import { Button, Icon } from "./ui";
 
 export function WaitCard({
@@ -21,6 +29,7 @@ export function WaitCard({
 }) {
   const waiting = useStore((state) => waitingShown(state, thread));
   const asked = useStore((state) => waitAskOf(state, thread));
+  const canToggleAuto = useStore((state) => canWaitAutoContinue(state, thread));
   // The countdown moves on by itself: each second near the end, else every fifteen.
   const [now, setNow] = useState(() => Date.now());
   const until = waiting?.until ?? null;
@@ -32,6 +41,7 @@ export function WaitCard({
   }, [every, now]);
   if (waiting === null) return null;
   const card = waitCard(waiting, now);
+  const autoContinue = autoContinueOf(waiting);
   const busy = asked?.busy === true;
   return (
     <section className="wait-card" aria-label="Waiting to carry on">
@@ -69,6 +79,17 @@ export function WaitCard({
             >
               Cancel
             </Button>
+            {canToggleAuto && (
+              <label className="wait-card-auto" title="Carry on automatically when the wait ends">
+                <input
+                  type="checkbox"
+                  checked={autoContinue}
+                  disabled={busy || !reached}
+                  onChange={(event) => void setWaitAutoContinue(thread, event.target.checked)}
+                />
+                <span>Continue automatically</span>
+              </label>
+            )}
           </div>
         )}
       </div>

@@ -33,6 +33,8 @@ export interface Waiting {
   attempt: number;
   /** The line the thread says about it, in plain words. */
   message: string;
+  /** Whether Octet carries on automatically when the wait ends. Missing: `true`. */
+  auto_continue?: boolean;
 }
 
 /** How long Octet waits at most for a limit to reset. */
@@ -795,6 +797,8 @@ export type Request =
   | { continue_now: { thread: string } }
   /** Do not carry on by itself (capability `carry_on`). */
   | { cancel_wait: { thread: string } }
+  /** Toggle whether a waiting thread carries on automatically when its wait ends (capability `wait_auto_continue`). */
+  | { set_wait_auto_continue: { thread: string; auto_continue: boolean } }
   | { approve: { thread: string; approval_id: string; decision: ApprovalDecision } }
   /**
    * Answer the AI's open question `question_id` (capability `questions`), or close it
