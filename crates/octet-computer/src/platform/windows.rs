@@ -37,6 +37,9 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, EnumDesktopWindows, DESKTOP_CONTROL_FLAGS, HDESK,
 };
@@ -46,28 +49,36 @@ use windows::Win32::System::Threading::{
     STARTUPINFOW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollItemPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HeaderItemControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
+    UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CONTROLTYPE_ID,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
+    VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22,
+    VK_F23, VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_NEXT, VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
@@ -289,6 +300,7 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
         UIA_ListItemControlTypeId => "listitem",
         UIA_DataItemControlTypeId => "listitem",
         UIA_MenuBarControlTypeId => "menubar",
+        UIA_MenuControlTypeId => "menu",
         UIA_MenuItemControlTypeId => "menuitem",
         UIA_TabControlTypeId => "tab",
         UIA_TabItemControlTypeId => "tabitem",
@@ -297,15 +309,16 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
         UIA_TreeItemControlTypeId => "treeitem",
         UIA_DocumentControlTypeId => "document",
         UIA_WindowControlTypeId => "window",
+        UIA_TitleBarControlTypeId => "titlebar",
         UIA_PaneControlTypeId => "pane",
         UIA_GroupControlTypeId => "group",
         UIA_SliderControlTypeId => "slider",
         UIA_ScrollBarControlTypeId => "scrollbar",
         UIA_ToolBarControlTypeId => "toolbar",
-        UIA_TableControlTypeId => "table",
+        UIA_TableControlTypeId | UIA_DataGridControlTypeId => "table",
         UIA_ImageControlTypeId => "image",
         UIA_StatusBarControlTypeId => "statusbar",
-        UIA_HeaderItemControlTypeId => "header",
+        UIA_HeaderControlTypeId | UIA_HeaderItemControlTypeId => "header",
         _ => "control",
     }
 }
@@ -328,7 +341,7 @@ fn uia_snapshot_hwnd(
 
     let mut truncated = false;
     let mut visited = 0usize;
-    let visit_limit = cap.saturating_mul(6).max(600);
+    let visit_limit = cap.saturating_mul(12).max(1200);
 
     while let Some((elem, depth)) = queue.pop_front() {
         visited += 1;
@@ -389,8 +402,17 @@ fn uia_snapshot_hwnd(
         {
             actions.push("select".to_string());
         }
+        if unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        }
+        .is_ok()
+            && !actions.iter().any(|a| a == "click")
+        {
+            actions.push("click".to_string());
+        }
 
-        let interesting = crate::is_meaningful_ui_node(&name, value.as_deref(), checked, &actions, focused);
+        let interesting =
+            crate::is_meaningful_ui_node(role, &name, value.as_deref(), checked, &actions, focused);
         if interesting && depth > 0 {
             if nodes.len() >= cap {
                 truncated = true;
@@ -432,6 +454,14 @@ fn uia_snapshot_hwnd(
     Ok((nodes, truncated))
 }
 
+fn scroll_into_view(elem: &IUIAutomationElement) {
+    if let Ok(scroll) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
+    {
+        let _ = unsafe { scroll.ScrollIntoView() };
+    }
+}
+
 fn uia_perform_action(
     window_id: &str,
     action: &Action,
@@ -445,6 +475,7 @@ fn uia_perform_action(
         Action::ClickRef { ref_id } => {
             let elem =
                 win_refs.get(ref_id).ok_or_else(|| anyhow::anyhow!("control ref not found: {ref_id}"))?;
+            scroll_into_view(elem);
             if let Ok(inv) =
                 unsafe { elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
             {
@@ -475,15 +506,41 @@ fn uia_perform_action(
                     settled_ms: 0,
                 });
             }
-            bail!("control {ref_id} does not support Invoke, Select, or Toggle patterns");
+            if let Ok(exp) = unsafe {
+                elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            } {
+                let state = unsafe { exp.CurrentExpandCollapseState() };
+                if state.ok() == Some(ExpandCollapseState_Expanded) {
+                    unsafe { exp.Collapse() }.context("ExpandCollapsePattern::Collapse")?;
+                } else {
+                    unsafe { exp.Expand() }.context("ExpandCollapsePattern::Expand")?;
+                }
+                return Ok(ActionOutcome {
+                    summary: format!("Expanded/collapsed {ref_id} via Windows UI Automation"),
+                    used_accessibility: true,
+                    settled_ms: 0,
+                });
+            }
+            bail!(
+                "control {ref_id} does not support Invoke, Select, Toggle, or ExpandCollapse; take a \
+                 screenshot and click by coordinates instead"
+            );
         }
         Action::SetValue { ref_id, text } => {
             let elem =
                 win_refs.get(ref_id).ok_or_else(|| anyhow::anyhow!("control ref not found: {ref_id}"))?;
+            scroll_into_view(elem);
             let val = unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-                .context("control does not support ValuePattern")?;
+                .context(
+                    "control does not support ValuePattern; click the control or focus the window and use \
+                     action=\"type\" instead",
+                )?;
+            let _ = unsafe { elem.SetFocus() };
             let bstr = BSTR::from(text.as_str());
-            unsafe { val.SetValue(&bstr) }.context("ValuePattern::SetValue")?;
+            unsafe { val.SetValue(&bstr) }.context(
+                "ValuePattern::SetValue failed (control may be read-only); try focusing the control and \
+                 using action=\"type\"",
+            )?;
             Ok(ActionOutcome {
                 summary: format!("Set value of {ref_id} via Windows UI Automation"),
                 used_accessibility: true,
@@ -493,6 +550,7 @@ fn uia_perform_action(
         Action::ToggleRef { ref_id } => {
             let elem =
                 win_refs.get(ref_id).ok_or_else(|| anyhow::anyhow!("control ref not found: {ref_id}"))?;
+            scroll_into_view(elem);
             let tog = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
                 .context("control does not support TogglePattern")?;
             unsafe { tog.Toggle() }.context("TogglePattern::Toggle")?;
@@ -505,6 +563,7 @@ fn uia_perform_action(
         Action::SelectRef { ref_id } => {
             let elem =
                 win_refs.get(ref_id).ok_or_else(|| anyhow::anyhow!("control ref not found: {ref_id}"))?;
+            scroll_into_view(elem);
             let sel = unsafe {
                 elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             }
@@ -535,8 +594,20 @@ pub struct WindowsDriver {
     sandbox: Mutex<WindowsSandboxRuntime>,
 }
 
+/// Opt this process into Per-Monitor-V2 DPI awareness once so DWM bounds,
+/// `GetWindowRect`, `GetSystemMetrics`, `WindowFromPoint`, `GetCursorPos`,
+/// `SendInput`, and `PrintWindow` all share the exact same physical pixel
+/// coordinate space across scaled and multi-monitor displays.
+fn ensure_dpi_aware() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
+
 impl WindowsDriver {
     pub fn new(own_pids: Vec<u32>) -> Self {
+        ensure_dpi_aware();
         Self {
             own_pids,
             uia: Mutex::new(None),
@@ -944,26 +1015,43 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
 }
 
 fn parse_virtual_key(name: &str) -> Result<VIRTUAL_KEY> {
-    let lower = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
     let vk = match lower.as_str() {
         "enter" | "return" => VK_RETURN,
         "tab" => VK_TAB,
         "escape" | "esc" => VK_ESCAPE,
         "backspace" | "bs" => VK_BACK,
         "delete" | "del" => VK_DELETE,
-        "space" | " " => VK_SPACE,
+        "insert" | "ins" => VK_INSERT,
+        "space" | "spacebar" | " " => VK_SPACE,
         "up" | "arrowup" => VK_UP,
         "down" | "arrowdown" => VK_DOWN,
         "left" | "arrowleft" => VK_LEFT,
         "right" | "arrowright" => VK_RIGHT,
         "home" => VK_HOME,
         "end" => VK_END,
-        "pageup" | "pgup" => VK_PRIOR,
-        "pagedown" | "pgdn" => VK_NEXT,
+        "pageup" | "page_up" | "pgup" => VK_PRIOR,
+        "pagedown" | "page_down" | "pgdn" => VK_NEXT,
+        "printscreen" | "prtsc" | "snapshot" => VK_SNAPSHOT,
+        "capslock" | "caps" => VK_CAPITAL,
+        "numlock" => VK_NUMLOCK,
+        "pause" => VK_PAUSE,
         "ctrl" | "control" => VK_CONTROL,
         "alt" | "option" => VK_MENU,
         "shift" => VK_SHIFT,
         "win" | "meta" | "super" | "cmd" | "command" => VK_LWIN,
+        "-" | "minus" | "subtract" => VK_OEM_MINUS,
+        "=" | "equal" | "equals" | "+" | "plus" => VK_OEM_PLUS,
+        "[" | "bracketleft" => VK_OEM_4,
+        "]" | "bracketright" => VK_OEM_6,
+        "\\" | "backslash" => VK_OEM_5,
+        ";" | "semicolon" => VK_OEM_1,
+        "'" | "quote" | "apostrophe" => VK_OEM_7,
+        "," | "comma" => VK_OEM_COMMA,
+        "." | "period" | "dot" => VK_OEM_PERIOD,
+        "/" | "slash" => VK_OEM_2,
+        "`" | "backquote" | "grave" | "tilde" => VK_OEM_3,
         "f1" => VK_F1,
         "f2" => VK_F2,
         "f3" => VK_F3,
@@ -976,6 +1064,18 @@ fn parse_virtual_key(name: &str) -> Result<VIRTUAL_KEY> {
         "f10" => VK_F10,
         "f11" => VK_F11,
         "f12" => VK_F12,
+        "f13" => VK_F13,
+        "f14" => VK_F14,
+        "f15" => VK_F15,
+        "f16" => VK_F16,
+        "f17" => VK_F17,
+        "f18" => VK_F18,
+        "f19" => VK_F19,
+        "f20" => VK_F20,
+        "f21" => VK_F21,
+        "f22" => VK_F22,
+        "f23" => VK_F23,
+        "f24" => VK_F24,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_lowercase() {
@@ -983,12 +1083,206 @@ fn parse_virtual_key(name: &str) -> Result<VIRTUAL_KEY> {
             } else if b.is_ascii_digit() {
                 VIRTUAL_KEY(b as u16)
             } else {
-                bail!("unsupported key name: {name:?}");
+                let scanned = unsafe { VkKeyScanW(b as u16) };
+                if scanned != -1 && (scanned & 0xFF) != 0 {
+                    VIRTUAL_KEY((scanned & 0xFF) as u16)
+                } else {
+                    bail!("unsupported key name: {name:?}");
+                }
             }
         }
-        _ => bail!("unsupported key name: {name:?}"),
+        _ => {
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if let Ok(code) = u16::try_from(ch as u32) {
+                    let scanned = unsafe { VkKeyScanW(code) };
+                    if scanned != -1 && (scanned & 0xFF) != 0 {
+                        return Ok(VIRTUAL_KEY((scanned & 0xFF) as u16));
+                    }
+                }
+            }
+            bail!("unsupported key name: {name:?}");
+        }
     };
     Ok(vk)
+}
+
+fn vk_press_release(vk: VIRTUAL_KEY) -> [INPUT; 2] {
+    [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: Default::default(), time: 0, dwExtraInfo: 0 },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+            },
+        },
+    ]
+}
+
+/// Encode text into Win32 `SendInput` keyboard events, translating `\r\n`,
+/// `\n`, and `\r` to real `VK_RETURN` presses and `\t` to `VK_TAB` so editors,
+/// browsers, and chat apps handle multiline and tabbed text reliably.
+fn encode_type_inputs(text: &str) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(text.len().saturating_mul(2));
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                events.extend(vk_press_release(VK_RETURN));
+            }
+            '\n' => {
+                events.extend(vk_press_release(VK_RETURN));
+            }
+            '\t' => {
+                events.extend(vk_press_release(VK_TAB));
+            }
+            other => {
+                let mut utf16 = [0u16; 2];
+                for unit in other.encode_utf16(&mut utf16).iter().copied() {
+                    events.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                    events.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Crop an RGBA8888 image buffer to `(crop_x, crop_y, crop_w, crop_h)`.
+fn crop_rgba_rect(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Option<Vec<u8>> {
+    if crop_w == 0
+        || crop_h == 0
+        || crop_x.checked_add(crop_w)? > src_w
+        || crop_y.checked_add(crop_h)? > src_h
+        || rgba.len() < (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 4);
+    for row in crop_y..(crop_y + crop_h) {
+        let start = ((row as usize) * (src_w as usize) + (crop_x as usize)) * 4;
+        let end = start + (crop_w as usize) * 4;
+        out.extend_from_slice(&rgba[start..end]);
+    }
+    Some(out)
+}
+
+fn read_reg_app_path(root: HKEY, exe_name: &str) -> Option<PathBuf> {
+    let subkey = to_wide_null(&format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"));
+    let mut bytes: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() || !(2..=65536).contains(&bytes) {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut read_bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut read_bytes),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let raw = String::from_utf16_lossy(&buf[..nul]).trim().trim_matches('"').to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_file().then_some(path)
+}
+
+fn find_on_path(app: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let has_ext = app.to_ascii_lowercase().ends_with(".exe");
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(app);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if !has_ext {
+            let with_exe = dir.join(format!("{app}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a short Windows app name (such as `"firefox"`, `"chrome"`,
+/// `"msedge"`, or `"winword"`) using `PATH` and the official Windows
+/// `App Paths` registry index (`HKCU` then `HKLM`), never invoking a shell.
+fn resolve_windows_app_path(app: &str) -> Option<PathBuf> {
+    let trimmed = app.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.contains(['\\', '/', ':']) {
+        return None;
+    }
+    if let Some(found) = find_on_path(trimmed) {
+        return Some(found);
+    }
+    let exe_name = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.exe")
+    };
+    read_reg_app_path(HKEY_CURRENT_USER, &exe_name)
+        .or_else(|| read_reg_app_path(HKEY_LOCAL_MACHINE, &exe_name))
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -1194,7 +1488,42 @@ impl Driver for WindowsDriver {
             }
         }
 
-        let img = encode_rgba_png(&rgba, width, height, max_width)?;
+        // Crop away invisible DWM shadow borders (`GetWindowRect` vs
+        // `DWMWA_EXTENDED_FRAME_BOUNDS`) so screenshot pixels align 1:1 with
+        // `info.bounds` used by `scale_coordinates`.
+        let mut ext = RECT::default();
+        let dwm_ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext as *mut RECT as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        let (final_rgba, final_w, final_h) = if dwm_ok
+            && ext.left >= rect.left
+            && ext.top >= rect.top
+            && ext.right <= rect.right
+            && ext.bottom <= rect.bottom
+        {
+            let cx = (ext.left - rect.left) as u32;
+            let cy = (ext.top - rect.top) as u32;
+            let cw = (ext.right - ext.left) as u32;
+            let ch = (ext.bottom - ext.top) as u32;
+            if (cx, cy, cw, ch) != (0, 0, width, height) {
+                match crop_rgba_rect(&rgba, width, height, cx, cy, cw, ch) {
+                    Some(cropped) => (cropped, cw, ch),
+                    None => (rgba, width, height),
+                }
+            } else {
+                (rgba, width, height)
+            }
+        } else {
+            (rgba, width, height)
+        };
+
+        let img = encode_rgba_png(&final_rgba, final_w, final_h, max_width)?;
         self.last_capture_dims.lock().unwrap().insert(window_id.to_string(), (img.width, img.height));
         Ok(img)
     }
@@ -1253,6 +1582,7 @@ impl Driver for WindowsDriver {
         let mut expected_cursor = None;
         let summary = match action {
             Action::Click { x, y, button, count } => {
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, false)?;
                 let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &info.bounds)?;
                 check_point_not_occluded_by_excluded(sx, sy, &all_pids, extra_excluded_apps)?;
                 let (nx, ny) = screen_to_abs(sx, sy);
@@ -1295,6 +1625,7 @@ impl Driver for WindowsDriver {
                 format!("Moved pointer to screen ({sx}, {sy})")
             }
             Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, false)?;
                 let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &info.bounds)?;
                 let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &info.bounds)?;
                 check_point_not_occluded_by_excluded(sx0, sy0, &all_pids, extra_excluded_apps)?;
@@ -1329,6 +1660,7 @@ impl Driver for WindowsDriver {
                 format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
             }
             Action::Scroll { x, y, dx, dy } => {
+                activate_window(hwnd, &info, &all_pids, extra_excluded_apps, false)?;
                 let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &info.bounds)?;
                 check_point_not_occluded_by_excluded(sx, sy, &all_pids, extra_excluded_apps)?;
                 let (nx, ny) = screen_to_abs(sx, sy);
@@ -1358,33 +1690,7 @@ impl Driver for WindowsDriver {
                         bail!("Refusing keyboard input because an excluded window has focus: {reason}");
                     }
                 }
-                let mut events = Vec::new();
-                for unit in text.encode_utf16() {
-                    events.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                    events.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                }
+                let events = encode_type_inputs(text);
                 send_inputs(&events)?;
                 format!("Typed {} characters into {}", text.chars().count(), info.title)
             }
@@ -1477,18 +1783,22 @@ impl Driver for WindowsDriver {
     }
 
     fn launch(&self, req: &LaunchRequest) -> Result<LaunchResult> {
-        if let Some(reason) = is_app_permanently_excluded(&req.app, &req.app, &[]) {
-            bail!("{reason}");
-        }
         if req.app.trim().is_empty() {
             bail!("application name must not be empty");
         }
+        let resolved = resolve_windows_app_path(&req.app);
+        let launch_exe =
+            resolved.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| req.app.clone());
+        if let Some(reason) = is_app_permanently_excluded(&req.app, &launch_exe, &[]) {
+            bail!("{reason}");
+        }
+        let expected_app = if resolved.is_some() { launch_exe.as_str() } else { req.app.as_str() };
 
         let before = self.list_windows(req.isolated).unwrap_or_default();
 
         if req.isolated {
             let desktop_name = self.ensure_virtual_desktop()?;
-            let mut cmdline = quote_win_arg(&req.app);
+            let mut cmdline = quote_win_arg(&launch_exe);
             for arg in &req.args {
                 cmdline.push(' ');
                 cmdline.push_str(&quote_win_arg(arg));
@@ -1527,7 +1837,7 @@ impl Driver for WindowsDriver {
                 thread::sleep(Duration::from_millis(100));
                 after = self.list_windows(true).unwrap_or_default();
                 if let Some(win) =
-                    crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, true)
+                    crate::find_new_launched_window(&before, &after, Some(launched_pid), expected_app, true)
                 {
                     return Ok(LaunchResult {
                         pid: Some(win.pid),
@@ -1541,7 +1851,7 @@ impl Driver for WindowsDriver {
                 }
             }
             if let Some(win) =
-                crate::select_launched_window(&before, &after, Some(launched_pid), &req.app, true)
+                crate::select_launched_window(&before, &after, Some(launched_pid), expected_app, true)
             {
                 return Ok(LaunchResult {
                     pid: Some(win.pid),
@@ -1558,7 +1868,7 @@ impl Driver for WindowsDriver {
             });
         }
 
-        let mut cmd = Command::new(&req.app);
+        let mut cmd = Command::new(&launch_exe);
         cmd.args(&req.args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         cmd.creation_flags(CREATE_NO_WINDOW);
         if let Some(cwd) = &req.cwd {
@@ -1572,7 +1882,7 @@ impl Driver for WindowsDriver {
             thread::sleep(Duration::from_millis(100));
             after = self.list_windows(false).unwrap_or_default();
             if let Some(win) =
-                crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+                crate::find_new_launched_window(&before, &after, Some(launched_pid), expected_app, false)
             {
                 return Ok(LaunchResult {
                     pid: Some(win.pid),
@@ -1585,7 +1895,7 @@ impl Driver for WindowsDriver {
                 thread::sleep(Duration::from_millis(150));
                 after = self.list_windows(false).unwrap_or_default();
                 if let Some(win) =
-                    crate::find_new_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+                    crate::find_new_launched_window(&before, &after, Some(launched_pid), expected_app, false)
                 {
                     return Ok(LaunchResult {
                         pid: Some(win.pid),
@@ -1597,7 +1907,8 @@ impl Driver for WindowsDriver {
                 break;
             }
         }
-        if let Some(win) = crate::select_launched_window(&before, &after, Some(launched_pid), &req.app, false)
+        if let Some(win) =
+            crate::select_launched_window(&before, &after, Some(launched_pid), expected_app, false)
         {
             return Ok(LaunchResult {
                 pid: Some(win.pid),
@@ -1768,7 +2079,45 @@ mod tests {
         assert_eq!(parse_virtual_key("ctrl").unwrap(), VK_CONTROL);
         assert_eq!(parse_virtual_key("a").unwrap(), VIRTUAL_KEY(b'A' as u16));
         assert_eq!(parse_virtual_key("7").unwrap(), VIRTUAL_KEY(b'7' as u16));
+        assert_eq!(parse_virtual_key("-").unwrap(), VK_OEM_MINUS);
+        assert_eq!(parse_virtual_key("=").unwrap(), VK_OEM_PLUS);
+        assert_eq!(parse_virtual_key("+").unwrap(), VK_OEM_PLUS);
+        assert_eq!(parse_virtual_key("/").unwrap(), VK_OEM_2);
+        assert_eq!(parse_virtual_key("`").unwrap(), VK_OEM_3);
+        assert_eq!(parse_virtual_key("insert").unwrap(), VK_INSERT);
+        assert_eq!(parse_virtual_key("printscreen").unwrap(), VK_SNAPSHOT);
+        assert_eq!(parse_virtual_key("f16").unwrap(), VK_F16);
         assert!(parse_virtual_key("unknown_key_xyz").is_err());
+    }
+
+    #[test]
+    fn encodes_newlines_and_tabs_as_real_virtual_keys_in_type_inputs() {
+        let inputs = encode_type_inputs("a\r\nb\nc\td");
+        // a (2) + Enter (2) + b (2) + Enter (2) + c (2) + Tab (2) + d (2) = 14 events.
+        assert_eq!(inputs.len(), 14);
+        unsafe {
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[6].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[10].Anonymous.ki.wVk, VK_TAB);
+            assert_eq!(inputs[0].Anonymous.ki.wScan, 'a' as u16);
+            assert_eq!(inputs[12].Anonymous.ki.wScan, 'd' as u16);
+        }
+    }
+
+    #[test]
+    fn crops_rgba_border_cleanly() {
+        // 4x4 image where each pixel holds (x, y, 0, 255).
+        let mut src = Vec::new();
+        for y in 0u8..4 {
+            for x in 0u8..4 {
+                src.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        let cropped = crop_rgba_rect(&src, 4, 4, 1, 1, 2, 2).unwrap();
+        assert_eq!(cropped, vec![1, 1, 0, 255, 2, 1, 0, 255, 1, 2, 0, 255, 2, 2, 0, 255]);
+        assert!(crop_rgba_rect(&src, 4, 4, 3, 0, 2, 2).is_none());
+        assert!(crop_rgba_rect(&src, 4, 4, 0, 0, 0, 2).is_none());
     }
 
     #[test]

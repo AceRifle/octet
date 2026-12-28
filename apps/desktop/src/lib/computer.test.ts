@@ -8,6 +8,7 @@ import {
   PERMANENT_EXCLUSIONS_SUMMARY,
   SANDBOX_BACKENDS,
   canUseComputerControl,
+  computerAsk,
   computerBanner,
   formatExcludedApps,
   holderSummary,
@@ -256,5 +257,59 @@ describe("keyToComputerInput", () => {
       modifiers: ["shift"],
     });
     expect(keyToComputerInput("c", { meta: true })).toEqual({ kind: "key", key: "c", modifiers: ["meta"] });
+  });
+});
+
+describe("computerAsk", () => {
+  it("returns null for non-Computer-Use tools", () => {
+    expect(computerAsk("shell", "ls", {})).toBeNull();
+    expect(computerAsk("browser_open", "Open site", {})).toBeNull();
+  });
+
+  it("formats regular read, act, and launch approval cards with per-app and thread-wide buttons", () => {
+    const act = computerAsk("computer_act", "Clicked in Firefox", {
+      app: "Firefox",
+      kind: "act",
+      action: "Clicked in Firefox",
+      window_title: "Google News — Mozilla Firefox",
+    });
+    expect(act).toEqual({
+      head: "Control Firefox",
+      app: "Firefox",
+      windowTitle: "Google News — Mozilla Firefox",
+      launchCommand: "",
+      action: "Clicked in Firefox",
+      sentinelWarning: null,
+      allow: "Allow Firefox",
+      allowAll: "Allow all apps in this thread",
+    });
+
+    const launch = computerAsk("mcp__octet__computer_launch", "Launch spotify", {
+      app: "spotify",
+      kind: "launch",
+      launch_app: "spotify",
+      args: ["--minimized"],
+    });
+    expect(launch?.head).toBe("Launch spotify");
+    expect(launch?.launchCommand).toBe("spotify --minimized");
+    expect(launch?.allow).toBe("Allow spotify");
+    expect(launch?.allowAll).toBe("Allow all apps in this thread");
+  });
+
+  it("omits thread-wide approval and shows Sentinel warning for high-privilege apps", () => {
+    const sentinel = computerAsk("computer_act", "High-privilege app", {
+      app: "WindowsTerminal",
+      kind: "act",
+      action: "Focused WindowsTerminal",
+      high_privilege: true,
+      sentinel_warning: "This is a terminal or command shell.",
+    });
+    expect(sentinel).toMatchObject({
+      head: "High-privilege app: control WindowsTerminal",
+      app: "WindowsTerminal",
+      sentinelWarning: "This is a terminal or command shell.",
+      allow: "Allow WindowsTerminal",
+      allowAll: null,
+    });
   });
 });

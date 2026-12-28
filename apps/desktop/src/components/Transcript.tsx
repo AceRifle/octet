@@ -3,6 +3,7 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { browserAsk, browserTool, type BrowserAskKind } from "../lib/browser";
+import { computerAsk, type ComputerAsk } from "../lib/computer";
 import { BY_OCTET, failureTitle } from "../lib/carryon";
 import { copyText } from "../lib/clipboard";
 import { toggleDictation } from "../lib/dictation";
@@ -727,6 +728,8 @@ function Approval({
   }
   const kind = browserTool(item.tool ?? "");
   if (kind !== null) return <BrowserApproval item={item} thread={thread} kind={kind} change={change} />;
+  const computer = computerAsk(item.tool ?? "", item.summary, item.detail);
+  if (computer !== null) return <ComputerApproval item={item} thread={thread} ask={computer} change={change} />;
   const server = serverAsk(item.tool ?? "", item.summary, item.detail);
   if (server !== null) return <ServerApproval item={item} thread={thread} ask={server} change={change} />;
   const secret = secretAsk(item.tool ?? "", item.summary, item.detail);
@@ -886,6 +889,56 @@ function SecretApproval({
         <Button kind="primary" size="small" onClick={() => approve(thread, item.id, "allow")}>
           Allow
         </Button>
+        <Button kind="quiet" size="small" onClick={() => approve(thread, item.id, "deny")}>
+          Deny
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Octet's question before the AI reads, controls, or launches a desktop app:
+ * shows the app name, window title or launch command, any high-privilege
+ * Sentinel warning, and per-app vs thread-wide buttons (high-privilege apps
+ * never offer thread-wide approval).
+ */
+function ComputerApproval({
+  item,
+  thread,
+  ask,
+  change,
+}: {
+  item: Extract<Item, { type: "approval" }>;
+  thread: string;
+  ask: ComputerAsk;
+  change: boolean;
+}) {
+  return (
+    <div className="item approval approval-computer" data-key={item.key}>
+      <div className="approval-question">
+        <Icon name={ask.sentinelWarning !== null ? "shield" : "monitor"} size={15} />
+        <span>{ask.head}</span>
+      </div>
+      {ask.app !== "" && <p className="approval-site">{ask.app}</p>}
+      {ask.windowTitle !== "" && <p className="approval-summary">{ask.windowTitle}</p>}
+      {ask.action !== "" && ask.action !== ask.head && <p className="approval-summary">{ask.action}</p>}
+      {ask.launchCommand !== "" && (
+        <pre className="approval-script" tabIndex={0} aria-label="Application to launch">
+          {ask.launchCommand}
+        </pre>
+      )}
+      {ask.sentinelWarning !== null && <p className="approval-first">{ask.sentinelWarning}</p>}
+      {!change && <p className="approval-elsewhere">It has to be answered on a device that may do more than look.</p>}
+      <div className="approval-actions" hidden={!change}>
+        <Button kind="primary" size="small" onClick={() => approve(thread, item.id, "allow")}>
+          {ask.allow}
+        </Button>
+        {ask.allowAll !== null && (
+          <Button size="small" onClick={() => approve(thread, item.id, "allow_session")}>
+            {ask.allowAll}
+          </Button>
+        )}
         <Button kind="quiet" size="small" onClick={() => approve(thread, item.id, "deny")}>
           Deny
         </Button>

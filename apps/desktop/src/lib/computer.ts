@@ -282,3 +282,80 @@ export function keyToComputerInput(
   const normalizedKey = key === " " ? "Space" : key.length === 1 ? key.toLowerCase() : key;
   return mods.length > 0 ? { kind: "key", key: normalizedKey, modifiers: mods } : { kind: "key", key: normalizedKey };
 }
+
+export interface ComputerAsk {
+  /** Short heading ("Control Firefox", "Read Notepad", "Launch Spotify"). */
+  head: string;
+  /** Target desktop app name when known. */
+  app: string;
+  /** Target window title when known (distinct from app). */
+  windowTitle: string;
+  /** Full launch command line when launching an app. */
+  launchCommand: string;
+  /** Plain-language summary of the specific action requested. */
+  action: string;
+  /** High-privilege Sentinel warning text when applicable. */
+  sentinelWarning: string | null;
+  /** Label for the primary single-app approval button. */
+  allow: string;
+  /** Label for the thread-wide approval button, or `null` for high-privilege apps (always per-app). */
+  allowAll: string | null;
+}
+
+/**
+ * Parse a Computer Use approval request (`computer_snapshot`, `computer_act`,
+ * `computer_screenshot`, `computer_wait`, `computer_launch`) into structured
+ * card copy. Returns `null` for non-Computer-Use approval cards.
+ */
+export function computerAsk(tool: string, summary: string, detail: unknown): ComputerAsk | null {
+  const bare = tool
+    .trim()
+    .replace(/^mcp__octet__/, "")
+    .replace(/^octet[./_]/, "")
+    .toLowerCase();
+  if (!bare.startsWith("computer_")) return null;
+
+  const d = detail !== null && typeof detail === "object" && !Array.isArray(detail) ? (detail as Record<string, unknown>) : {};
+  const str = (key: string) => (typeof d[key] === "string" ? d[key].trim() : "");
+  const kind = str("kind");
+  const app = str("app");
+  const windowTitle = str("window_title");
+  const action = str("action") || summary.trim();
+  const highPrivilege = d.high_privilege === true;
+  const sentinelWarning = str("sentinel_warning") || (highPrivilege ? "This is a high-privilege app." : null);
+
+  let launchCommand = "";
+  if (kind === "launch" || bare === "computer_launch") {
+    const launchApp = str("launch_app") || app;
+    const args = Array.isArray(d.args) ? d.args.filter((a): a is string => typeof a === "string") : [];
+    const parts = [launchApp, ...args].filter((p) => p !== "");
+    launchCommand = parts.join(" ");
+  }
+
+  const verb = kind === "read" ? "Read" : kind === "launch" ? "Launch" : "Control";
+  const head = highPrivilege
+    ? app !== ""
+      ? `High-privilege app: ${verb.toLowerCase()} ${app}`
+      : `High-privilege desktop action`
+    : app !== ""
+      ? `${verb} ${app}`
+      : "Desktop Computer Use";
+
+  const allow = app !== "" ? `Allow ${app}` : "Allow";
+  const allowAll = highPrivilege
+    ? null
+    : kind === "read"
+      ? "Allow reading any app in this thread"
+      : "Allow all apps in this thread";
+
+  return {
+    head,
+    app,
+    windowTitle: windowTitle !== app ? windowTitle : "",
+    launchCommand,
+    action,
+    sentinelWarning,
+    allow,
+    allowAll,
+  };
+}

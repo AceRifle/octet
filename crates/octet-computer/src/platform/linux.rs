@@ -59,10 +59,17 @@ nodes = []
 truncated = False
 queue = [(root, [], 0)]
 visited = 0
+STRUCTURAL = {
+    "control", "group", "grouping", "panel", "filler", "frame", "window",
+    "pane", "scroll_pane", "viewport", "document", "document_web", "section",
+    "paragraph", "tool_bar", "toolbar", "menu_bar", "menubar", "status_bar",
+    "statusbar", "page_tab_list", "tab", "list", "tree", "table",
+    "scroll_bar", "scrollbar", "image", "header", "text", "label", "separator",
+}
 while queue:
     elem, path, depth = queue.pop(0)
     visited += 1
-    if visited > max_nodes * 6:
+    if visited > max_nodes * 12:
         truncated = True
         break
     if depth > 0:
@@ -80,7 +87,7 @@ while queue:
             try:
                 text_if = elem.queryText()
                 t = text_if.getText(0, min(text_if.characterCount, 256))
-                if t:
+                if t and t.strip():
                     value = t
             except Exception:
                 pass
@@ -103,7 +110,8 @@ while queue:
                     bounds = {"x": ext.x, "y": ext.y, "width": ext.width, "height": ext.height}
             except Exception:
                 pass
-            if name.strip() or value or checked is not None or actions or focused:
+            has_identity = bool(name.strip() or value or checked is not None or focused)
+            if has_identity or (actions and role not in STRUCTURAL):
                 if len(nodes) >= max_nodes:
                     truncated = True
                     break

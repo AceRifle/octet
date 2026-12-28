@@ -143,6 +143,48 @@ fn parse_ref_id(input: &Value) -> Result<String, String> {
         .ok_or_else(|| "Give the control's `ref_id` from `computer_snapshot` (like \"e1\").".to_string())
 }
 
+fn is_modifier_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "alt"
+            | "option"
+            | "shift"
+            | "cmd"
+            | "command"
+            | "meta"
+            | "win"
+            | "windows"
+            | "super"
+    )
+}
+
+/// Split a combined shortcut string (such as `"ctrl+l"`, `"Ctrl+Shift+T"`, or
+/// `"ctrl++"`) into `(key, modifiers)` when `explicit_modifiers` is empty.
+/// Leaves lone `"+"` or non-modifier strings untouched.
+fn split_key_chord(raw_key: String, explicit_modifiers: Vec<String>) -> (String, Vec<String>) {
+    if !explicit_modifiers.is_empty() || raw_key == "+" || !raw_key.contains('+') {
+        return (raw_key, explicit_modifiers);
+    }
+    let mut mods = Vec::new();
+    let mut rest = raw_key.as_str();
+    while let Some((head, tail)) = rest.split_once('+') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if tail.is_empty() || !is_modifier_token(head) {
+            break;
+        }
+        mods.push(head.to_string());
+        rest = tail;
+    }
+    if mods.is_empty() {
+        (raw_key, explicit_modifiers)
+    } else {
+        (rest.to_string(), mods)
+    }
+}
+
 fn parse_action(input: &Value) -> Result<Action, String> {
     let Some(kind) = opt_text(input, "action") else {
         return Err(
@@ -228,6 +270,7 @@ fn parse_action(input: &Value) -> Result<Action, String> {
                 }
                 _ => return Err("`modifiers` must be a list of modifier names.".into()),
             };
+            let (key, modifiers) = split_key_chord(key, modifiers);
             Action::Key { key, modifiers }
         }
         other => {
@@ -1126,10 +1169,14 @@ impl Engine {
                         }
                         if let Some(ref text) = needle {
                             let snap = driver.snapshot(&win_id, SNAPSHOT_NODES_DEFAULT)?;
-                            let matched = snap.text_summary.contains(text.as_str())
+                            let needle_lower = text.to_lowercase();
+                            let matched = snap.window.title.to_lowercase().contains(&needle_lower)
+                                || snap.text_summary.to_lowercase().contains(&needle_lower)
                                 || snap.nodes.iter().any(|n| {
-                                    n.name.contains(text.as_str())
-                                        || n.value.as_deref().is_some_and(|v| v.contains(text.as_str()))
+                                    n.name.to_lowercase().contains(&needle_lower)
+                                        || n.value
+                                            .as_deref()
+                                            .is_some_and(|v| v.to_lowercase().contains(&needle_lower))
                                 });
                             if matched {
                                 return Ok(WaitOutcome::Matched(snap));
@@ -2022,5 +2069,38 @@ mod tests {
         );
         assert!(!min_zero_line.contains("0x0 at (0, 0)"));
         assert!(!min_zero_line.contains("[minimized"));
+    }
+
+    #[test]
+    fn split_key_chord_splits_combined_shortcuts_and_preserves_explicit_or_plain_keys() {
+        assert_eq!(split_key_chord("ctrl+l".into(), vec![]), ("l".to_string(), vec!["ctrl".to_string()]));
+        assert_eq!(
+            split_key_chord("Ctrl+Shift+T".into(), vec![]),
+            ("T".to_string(), vec!["Ctrl".to_string(), "Shift".to_string()])
+        );
+        assert_eq!(split_key_chord("ctrl++".into(), vec![]), ("+".to_string(), vec!["ctrl".to_string()]));
+        assert_eq!(split_key_chord("+".into(), vec![]), ("+".to_string(), Vec::<String>::new()));
+        assert_eq!(
+            split_key_chord("ctrl+l".into(), vec!["alt".to_string()]),
+            ("ctrl+l".to_string(), vec!["alt".to_string()])
+        );
+        assert_eq!(split_key_chord("Enter".into(), vec![]), ("Enter".to_string(), Vec::<String>::new()));
+
+        let parsed = parse_action(&json!({ "action": "key", "key": "ctrl+shift+n" })).unwrap();
+        assert_eq!(parsed, Action::Key { key: "n".into(), modifiers: vec!["ctrl".into(), "shift".into()] });
+    }
+
+    #[tokio::test]
+    async fn computer_wait_matches_contains_case_insensitively() {
+        let mut h = Harness::new();
+        let res = h
+            .run_tool(
+                "t1",
+                "computer_wait",
+                json!({ "window": "win-calc", "contains": "CALCULATOR", "seconds": 1 }),
+            )
+            .await;
+        assert!(!res.error, "{res:?}");
+        assert!(res.text.starts_with("Condition matched."), "{res:?}");
     }
 }

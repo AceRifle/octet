@@ -411,21 +411,57 @@ pub(crate) fn non_empty_value(raw: String) -> Option<String> {
     }
 }
 
+/// Structural/generic container roles that carry no useful identity on their
+/// own when unnamed, valueless, unchecked, and unfocused. Browsers such as
+/// Firefox frequently expose InvokePattern or ValuePattern on empty layout
+/// wrappers (`control`, `group`, `pane`, etc.), which would otherwise crowd
+/// out real controls in snapshots.
+#[allow(dead_code)]
+fn is_structural_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "control"
+            | "group"
+            | "pane"
+            | "window"
+            | "titlebar"
+            | "document"
+            | "toolbar"
+            | "menubar"
+            | "statusbar"
+            | "tab"
+            | "list"
+            | "tree"
+            | "table"
+            | "scrollbar"
+            | "scrollarea"
+            | "splitgroup"
+            | "layoutarea"
+            | "layoutitem"
+            | "webarea"
+            | "image"
+            | "header"
+            | "text"
+            | "statictext"
+    )
+}
+
 /// Determine whether an accessibility node carries meaningful information or
 /// supports interaction and should be included in a snapshot.
 #[allow(dead_code)]
 pub(crate) fn is_meaningful_ui_node(
+    role: &str,
     name: &str,
     value: Option<&str>,
     checked: Option<bool>,
     actions: &[String],
     focused: bool,
 ) -> bool {
-    !name.trim().is_empty()
-        || value.is_some_and(|v| !v.trim().is_empty())
-        || checked.is_some()
-        || !actions.is_empty()
-        || focused
+    if !name.trim().is_empty() || value.is_some_and(|v| !v.trim().is_empty()) || checked.is_some() || focused
+    {
+        return true;
+    }
+    !actions.is_empty() && !is_structural_container_role(role)
 }
 
 #[allow(dead_code)]
@@ -629,27 +665,53 @@ mod tests {
     }
 
     #[test]
-    fn is_meaningful_ui_node_prunes_empty_value_placeholders() {
+    fn is_meaningful_ui_node_prunes_empty_value_and_structural_container_placeholders() {
         assert_eq!(non_empty_value(String::new()), None);
         assert_eq!(non_empty_value("   \t\r\n  ".to_string()), None);
         assert_eq!(non_empty_value("hello".to_string()), Some("hello".to_string()));
 
         let empty_val = non_empty_value(String::new());
         let ws_val = non_empty_value("   ".to_string());
-        assert!(!is_meaningful_ui_node("", empty_val.as_deref(), None, &[], false));
-        assert!(!is_meaningful_ui_node("   ", ws_val.as_deref(), None, &[], false));
-        assert!(!is_meaningful_ui_node("", Some("   "), None, &[], false));
+        assert!(!is_meaningful_ui_node("control", "", empty_val.as_deref(), None, &[], false));
+        assert!(!is_meaningful_ui_node("control", "   ", ws_val.as_deref(), None, &[], false));
+        assert!(!is_meaningful_ui_node("group", "", Some("   "), None, &[], false));
 
-        // Editable empty control is kept.
-        assert!(is_meaningful_ui_node("", None, None, &["set_value".to_string()], false));
+        // Bare structural/generic containers (e.g. Firefox empty XUL/DOM wrappers)
+        // are pruned even if the app exposes InvokePattern or ValuePattern on them.
+        let click = vec!["click".to_string()];
+        let set_val = vec!["set_value".to_string()];
+        for role in ["control", "group", "pane", "toolbar", "tab", "list", "image", "document", "text"] {
+            assert!(!is_meaningful_ui_node(role, "", None, None, &click, false), "bare {role} with click");
+            assert!(
+                !is_meaningful_ui_node(role, "   ", Some("  "), None, &set_val, false),
+                "bare {role} with set_value"
+            );
+        }
+
+        // Named, valued, or focused containers are still kept.
+        assert!(is_meaningful_ui_node("toolbar", "Navigation", None, None, &[], false));
+        assert!(is_meaningful_ui_node(
+            "control",
+            "",
+            Some("Google News — Mozilla Firefox"),
+            None,
+            &[],
+            false
+        ));
+        assert!(is_meaningful_ui_node("document", "", None, None, &[], true));
+
+        // Interactive leaf controls without text/value are still kept when actionable.
+        assert!(is_meaningful_ui_node("edit", "", None, None, &set_val, false));
+        assert!(is_meaningful_ui_node("button", "", None, None, &click, false));
+        assert!(is_meaningful_ui_node("combobox", "", None, None, &set_val, false));
         // Named control is kept.
-        assert!(is_meaningful_ui_node("Submit", None, None, &[], false));
+        assert!(is_meaningful_ui_node("button", "Submit", None, None, &[], false));
         // Non-empty value is kept.
-        assert!(is_meaningful_ui_node("", Some("42"), None, &[], false));
+        assert!(is_meaningful_ui_node("edit", "", Some("42"), None, &[], false));
         // Checked/unchecked box is kept.
-        assert!(is_meaningful_ui_node("", None, Some(false), &[], false));
+        assert!(is_meaningful_ui_node("checkbox", "", None, Some(false), &[], false));
         // Focused control is kept.
-        assert!(is_meaningful_ui_node("", None, None, &[], true));
+        assert!(is_meaningful_ui_node("edit", "", None, None, &[], true));
     }
 
     #[test]

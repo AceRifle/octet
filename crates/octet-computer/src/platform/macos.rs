@@ -475,6 +475,17 @@ fn map_macos_key(name: &str) -> Result<CGKeyCode> {
         "7" => KeyCode::ANSI_7,
         "8" => KeyCode::ANSI_8,
         "9" => KeyCode::ANSI_9,
+        "-" | "minus" | "subtract" => KeyCode::ANSI_MINUS,
+        "=" | "equal" | "equals" | "+" | "plus" => KeyCode::ANSI_EQUAL,
+        "[" | "bracketleft" => KeyCode::ANSI_LEFT_BRACKET,
+        "]" | "bracketright" => KeyCode::ANSI_RIGHT_BRACKET,
+        "\\" | "backslash" => KeyCode::ANSI_BACKSLASH,
+        ";" | "semicolon" => KeyCode::ANSI_SEMICOLON,
+        "'" | "quote" | "apostrophe" => KeyCode::ANSI_QUOTE,
+        "," | "comma" => KeyCode::ANSI_COMMA,
+        "." | "period" | "dot" => KeyCode::ANSI_PERIOD,
+        "/" | "slash" => KeyCode::ANSI_SLASH,
+        "`" | "backquote" | "grave" | "tilde" => KeyCode::ANSI_GRAVE,
         _ => bail!("unsupported key name on macOS: {name:?}"),
     };
     Ok(code)
@@ -582,7 +593,7 @@ impl Driver for MacosDriver {
 
         let mut truncated = false;
         let mut visited = 0usize;
-        let visit_limit = cap.saturating_mul(6).max(600);
+        let visit_limit = cap.saturating_mul(12).max(1200);
 
         while let Some((elem, depth)) = queue.pop_front() {
             visited += 1;
@@ -599,7 +610,7 @@ impl Driver for MacosDriver {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| elem.copy_string("AXDescription"))
                     .unwrap_or_default();
-                let value = elem.copy_string("AXValue");
+                let value = elem.copy_string("AXValue").and_then(crate::non_empty_value);
                 let enabled = elem.copy_bool("AXEnabled").unwrap_or(true);
                 let focused = elem.copy_bool("AXFocused").unwrap_or(false);
                 let bounds = elem.copy_bounds();
@@ -620,11 +631,8 @@ impl Driver for MacosDriver {
                     None
                 };
 
-                let interesting = !name.trim().is_empty()
-                    || value.is_some()
-                    || checked.is_some()
-                    || !actions.is_empty()
-                    || focused;
+                let interesting =
+                    crate::is_meaningful_ui_node(&role, &name, value.as_deref(), checked, &actions, focused);
                 if interesting {
                     if nodes.len() >= cap {
                         truncated = true;
@@ -778,6 +786,13 @@ impl Driver for MacosDriver {
         let mut expected_cursor = None;
         let summary = match action {
             Action::Click { x, y, button, count } => {
+                if !win.focused {
+                    if let Some((app_el, ax_win)) = find_ax_window(win.pid, &win.title) {
+                        let _ = app_el.set_bool_attr("AXFrontmost", true);
+                        let _ = ax_win.perform_action("AXRaise");
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
                 let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &win.bounds)?;
                 self.check_point_not_occluded_by_excluded(window_id, sx, sy, &all_pids, extra_excluded_apps)?;
                 let pt = CGPoint::new(sx as f64, sy as f64);
@@ -818,6 +833,13 @@ impl Driver for MacosDriver {
                 format!("Moved pointer to screen ({sx}, {sy})")
             }
             Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                if !win.focused {
+                    if let Some((app_el, ax_win)) = find_ax_window(win.pid, &win.title) {
+                        let _ = app_el.set_bool_attr("AXFrontmost", true);
+                        let _ = ax_win.perform_action("AXRaise");
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
                 let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &win.bounds)?;
                 let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &win.bounds)?;
                 self.check_point_not_occluded_by_excluded(
@@ -870,6 +892,13 @@ impl Driver for MacosDriver {
                 format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
             }
             Action::Scroll { x, y, dx, dy } => {
+                if !win.focused {
+                    if let Some((app_el, ax_win)) = find_ax_window(win.pid, &win.title) {
+                        let _ = app_el.set_bool_attr("AXFrontmost", true);
+                        let _ = ax_win.perform_action("AXRaise");
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
                 let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &win.bounds)?;
                 self.check_point_not_occluded_by_excluded(window_id, sx, sy, &all_pids, extra_excluded_apps)?;
                 let pt = CGPoint::new(sx as f64, sy as f64);
@@ -944,6 +973,7 @@ impl Driver for MacosDriver {
         if req.app.trim().is_empty() {
             bail!("application name must not be empty");
         }
+        let before = self.list_windows(false).unwrap_or_default();
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg("-a").arg(&req.app);
         if !req.args.is_empty() {
@@ -958,14 +988,33 @@ impl Driver for MacosDriver {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("failed to open {}: {}", req.app, stderr.trim());
         }
-        Ok(LaunchResult {
-            pid: None,
-            window_id: None,
-            virtual_desktop: false,
-            note: if req.isolated {
-                format!("Launched {} (isolated virtual desktops are not available on macOS).", req.app)
-            } else {
-                format!("Launched {}.", req.app)
+        let mut after = Vec::new();
+        let mut matched = None;
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            after = self.list_windows(false).unwrap_or_default();
+            if let Some(win) = crate::find_new_launched_window(&before, &after, None, &req.app, false) {
+                matched = Some(win.clone());
+                break;
+            }
+        }
+        if matched.is_none() {
+            matched = crate::select_launched_window(&before, &after, None, &req.app, false).cloned();
+        }
+        let suffix =
+            if req.isolated { " (isolated virtual desktops are not available on macOS)" } else { "" };
+        Ok(match matched {
+            Some(win) => LaunchResult {
+                pid: Some(win.pid),
+                window_id: Some(win.id.clone()),
+                virtual_desktop: false,
+                note: format!("Launched {} ({}){suffix}.", req.app, win.id),
+            },
+            None => LaunchResult {
+                pid: None,
+                window_id: None,
+                virtual_desktop: false,
+                note: format!("Launched {}{suffix}.", req.app),
             },
         })
     }
