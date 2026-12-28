@@ -2042,8 +2042,8 @@ mod tests {
              mcp__octet__secret_list,mcp__octet__secret_run,mcp__octet__ask,mcp__octet__notify_user,\
              mcp__octet__thread_list,mcp__octet__thread_read,mcp__octet__thread_diff,\
              mcp__octet__thread_create,mcp__octet__thread_send,mcp__octet__thread_stop,\
-             mcp__octet__computer_windows,mcp__octet__computer_snapshot,mcp__octet__computer_act,\
-             mcp__octet__computer_screenshot,mcp__octet__computer_wait,mcp__octet__computer_launch,\
+             mcp__octet__computer_screenshot,mcp__octet__computer_act,mcp__octet__computer_wait,\
+             mcp__octet__computer_launch,mcp__octet__computer_windows,mcp__octet__computer_snapshot,\
              mcp__octet__computer_release"
         );
     }

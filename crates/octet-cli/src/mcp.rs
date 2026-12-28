@@ -2373,10 +2373,10 @@ mod tests {
         assert!(["window", "max_nodes", "screenshot"]
             .iter()
             .all(|f| fields("computer_snapshot").contains(&f.to_string())));
-        assert!(["window", "max_width"]
+        assert!(["display", "window", "max_width"]
             .iter()
             .all(|f| fields("computer_screenshot").contains(&f.to_string())));
-        assert!(["window", "contains", "seconds"]
+        assert!(["display", "window", "contains", "seconds", "max_width"]
             .iter()
             .all(|f| fields("computer_wait").contains(&f.to_string())));
         assert!(["app", "args", "cwd", "isolated"]
@@ -2385,7 +2385,7 @@ mod tests {
         assert_eq!(fields("computer_release"), Vec::<String>::new());
 
         let act = tools.iter().find(|tool| tool["name"] == "computer_act").unwrap();
-        assert_eq!(act["inputSchema"]["required"], json!(["window", "action"]));
+        assert!(act["inputSchema"].get("required").is_none());
         let actions: Vec<&str> = act["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap()
@@ -2395,11 +2395,6 @@ mod tests {
         assert_eq!(
             actions,
             [
-                "click_ref",
-                "set_value",
-                "toggle_ref",
-                "select_ref",
-                "focus",
                 "click",
                 "double_click",
                 "right_click",
@@ -2408,11 +2403,20 @@ mod tests {
                 "scroll",
                 "type",
                 "key",
+                "click_ref",
+                "set_value",
+                "toggle_ref",
+                "select_ref",
+                "focus",
             ]
         );
         for field in [
+            "display",
             "window",
             "action",
+            "steps",
+            "screenshot",
+            "max_width",
             "ref_id",
             "x",
             "y",
@@ -2764,7 +2768,7 @@ mod tests {
         assert_eq!(hit_names, octet_backend::COMPUTER_TOOLS);
         let note_count = computer_hits
             .iter()
-            .filter(|t| t["description"].as_str().unwrap_or_default().contains("opt-in per computer"))
+            .filter(|t| t["description"].as_str().unwrap_or_default().ends_with(COMPUTER_NOTE))
             .count();
         assert_eq!(note_count, 1, "COMPUTER_NOTE should appear once per batch, not on every tool");
 

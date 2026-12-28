@@ -291,16 +291,16 @@ pub const THREAD_TOOLS: [&str; 6] =
     ["thread_list", "thread_read", "thread_diff", "thread_create", "thread_send", "thread_stop"];
 /// The read-only subset of [`THREAD_TOOLS`], offered even to read-only threads.
 pub const THREAD_READ_TOOLS: [&str; 3] = ["thread_list", "thread_read", "thread_diff"];
-/// The AI's Computer Use tools for inspecting and controlling approved desktop
-/// windows on this computer. Octet enforces opt-in, per-app approval, and
+/// The AI's Computer Use tools for whole-screen and desktop-window control on
+/// this computer. Octet enforces opt-in, exclusions, danger/admin prompts, and
 /// takeover/pause rules itself, so the AI's program is not to ask again.
 pub const COMPUTER_TOOLS: [&str; 7] = [
-    "computer_windows",
-    "computer_snapshot",
-    "computer_act",
     "computer_screenshot",
+    "computer_act",
     "computer_wait",
     "computer_launch",
+    "computer_windows",
+    "computer_snapshot",
     "computer_release",
 ];
 
