@@ -1602,9 +1602,21 @@ impl Client {
         name: &str,
         input: serde_json::Value,
     ) -> Result<(String, bool)> {
+        let (text, error, _image) = self.computer_tool_rich(thread, name, input).await?;
+        Ok((text, error))
+    }
+
+    /// Run one of the AI's Computer Use tools and also receive any inline
+    /// screenshot image returned alongside its text answer.
+    pub async fn computer_tool_rich(
+        &self,
+        thread: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> Result<(String, bool, Option<octet_core::proto::ToolImage>)> {
         let request = Request::ComputerTool { thread: thread.to_string(), name: name.to_string(), input };
         match self.request(request).await? {
-            Response::ComputerTool { text, error } => Ok((text, error)),
+            Response::ComputerTool { text, error, image } => Ok((text, error, image)),
             other => Err(unexpected(&other)),
         }
     }

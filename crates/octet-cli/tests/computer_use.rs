@@ -126,47 +126,36 @@ async fn per_app_approval_exclusions_sentinel_and_plan_mode() {
     let thread = h.thread().await;
 
     // 1. Window enumeration filters Octet, 1Password, and Windows Security while
-    // returning calculator, canvas-studio, and wt (with Sentinel warning).
+    // returning calculator, canvas-studio, wt, and regedit (with Sentinel admin warning).
     let windows = h.client.computer_windows(Some(&thread), false).await.unwrap();
     let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
     assert!(ids.contains(&"win-calc"), "{ids:?}");
     assert!(ids.contains(&"win-canvas"), "{ids:?}");
     assert!(ids.contains(&"win-wt"), "{ids:?}");
+    assert!(ids.contains(&"win-regedit"), "{ids:?}");
     for excluded in ["win-octet", "win-1pass", "win-winsec"] {
         assert!(!ids.contains(&excluded), "excluded window `{excluded}` leaked into {ids:?}");
     }
-    let wt = windows.iter().find(|w| w.id == "win-wt").unwrap();
-    assert!(wt.sentinel.is_some(), "Windows Terminal must carry a Sentinel warning: {wt:?}");
+    let regedit = windows.iter().find(|w| w.id == "win-regedit").unwrap();
+    assert!(regedit.sentinel.is_some(), "Registry Editor must carry a Sentinel warning: {regedit:?}");
 
-    // 2. Ask mode: first `computer_act` on calculator creates an `octet-computer-` approval card;
-    // approving executes semantic `click_ref` via accessibility (zero cursor movement), and
-    // subsequent actions on calculator proceed without asking again.
-    h.client
-        .send(&thread, r#"[computer:act {"window":"win-calc","action":"click_ref","ref_id":"e1"}]"#)
-        .await
-        .unwrap();
-    let asked = h.until(&thread, |kind| matches!(kind, EventKind::ApprovalRequest { .. })).await;
-    let qs = computer_questions(&asked);
-    assert_eq!(qs.len(), 1, "{qs:?}");
-    let (id, tool, summary, _) = &qs[0];
-    assert!(id.starts_with("octet-computer-"), "{id}");
-    assert_eq!(tool, "computer_act");
-    assert!(summary.contains("calculator"), "{summary}");
-    h.client.approve(&thread, id, ApprovalDecision::Allow).await.unwrap();
-    let rest = h.turn(&thread).await;
-    let said = answer(&rest);
+    // 2. Smooth by default: ordinary apps (Calculator) and whole-screen screenshots run
+    // immediately without per-app approval popups even in Ask mode.
+    let first =
+        h.ask(&thread, r#"[computer:act {"window":"win-calc","action":"click_ref","ref_id":"e1"}]"#).await;
+    assert!(computer_questions(&first).is_empty(), "ordinary apps must not nag: {first:?}");
+    let said = answer(&first);
     assert!(said.contains("computer_act said:"), "{said}");
     assert!(said.contains("Clicked e1 in calculator (via accessibility)"), "{said}");
 
-    // Subsequent action on calculator succeeds without another approval prompt.
     let second =
         h.ask(&thread, r#"[computer:act {"window":"win-calc","action":"toggle_ref","ref_id":"e4"}]"#).await;
-    assert!(computer_questions(&second).is_empty(), "calculator should stay approved: {second:?}");
+    assert!(computer_questions(&second).is_empty(), "ordinary apps stay smooth: {second:?}");
     let second_said = answer(&second);
     assert!(second_said.contains("Toggled e4 in calculator (via accessibility)"), "{second_said}");
 
     // 3. FullAuto mode: excluded windows (Octet, 1Password) are STILL permanently refused,
-    // and Sentinel apps (Windows Terminal `win-wt`) STILL ask with a Sentinel warning!
+    // and system-admin tools (Registry Editor `win-regedit`) STILL ask with a Sentinel warning!
     h.wait_idle(&thread).await;
     h.client.set_permission(&thread, PermissionMode::FullAuto).await.unwrap();
 
@@ -183,23 +172,23 @@ async fn per_app_approval_exclusions_sentinel_and_plan_mode() {
         assert!(act_said.contains("computer_act failed:"), "{excluded}: {act_said}");
     }
 
-    // Sentinel app in FullAuto MUST still ask with high-privilege warning.
-    h.client.send(&thread, r#"[computer:act {"window":"win-wt","action":"focus"}]"#).await.unwrap();
-    let wt_asked = h.until(&thread, |kind| matches!(kind, EventKind::ApprovalRequest { .. })).await;
-    let wt_qs = computer_questions(&wt_asked);
-    assert_eq!(wt_qs.len(), 1, "{wt_qs:?}");
-    let (wt_id, wt_tool, wt_summary, wt_detail) = &wt_qs[0];
-    assert!(wt_id.starts_with("octet-computer-"), "{wt_id}");
-    assert_eq!(wt_tool, "computer_act");
-    assert!(wt_summary.contains("High-privilege app"), "{wt_summary}");
-    assert_eq!(wt_detail["high_privilege"], json!(true), "{wt_detail}");
-    assert!(wt_detail["sentinel_warning"].as_str().is_some_and(|s| !s.is_empty()), "{wt_detail}");
-    h.client.approve(&thread, wt_id, ApprovalDecision::Allow).await.unwrap();
-    let wt_rest = h.turn(&thread).await;
-    assert!(answer(&wt_rest).contains("Focused wt"), "{}", answer(&wt_rest));
+    // System-admin Sentinel app in FullAuto MUST still ask with high-privilege warning.
+    h.client.send(&thread, r#"[computer:act {"window":"win-regedit","action":"focus"}]"#).await.unwrap();
+    let reg_asked = h.until(&thread, |kind| matches!(kind, EventKind::ApprovalRequest { .. })).await;
+    let reg_qs = computer_questions(&reg_asked);
+    assert_eq!(reg_qs.len(), 1, "{reg_qs:?}");
+    let (reg_id, reg_tool, reg_summary, reg_detail) = &reg_qs[0];
+    assert!(reg_id.starts_with("octet-computer-"), "{reg_id}");
+    assert_eq!(reg_tool, "computer_act");
+    assert!(reg_summary.contains("High-privilege app"), "{reg_summary}");
+    assert_eq!(reg_detail["high_privilege"], json!(true), "{reg_detail}");
+    assert!(reg_detail["sentinel_warning"].as_str().is_some_and(|s| !s.is_empty()), "{reg_detail}");
+    h.client.approve(&thread, reg_id, ApprovalDecision::Allow).await.unwrap();
+    let reg_rest = h.turn(&thread).await;
+    assert!(answer(&reg_rest).contains("Focused regedit"), "{}", answer(&reg_rest));
 
     // 4. Plan / read-only mode: refuses `computer_act` and `computer_launch`,
-    // while still allowing `computer_windows` and `computer_snapshot` (after approval).
+    // while still allowing `computer_windows` and `computer_snapshot` smoothly.
     let plan_thread = h.thread().await;
     h.client.set_permission(&plan_thread, PermissionMode::Plan).await.unwrap();
 
@@ -218,13 +207,9 @@ async fn per_app_approval_exclusions_sentinel_and_plan_mode() {
     assert!(computer_questions(&launch_refused).is_empty(), "Plan mode must refuse launch without asking");
     assert!(answer(&launch_refused).contains("may only look"), "{}", answer(&launch_refused));
 
-    // `computer_snapshot` in Plan mode asks approval for calculator, then succeeds!
-    h.client.send(&plan_thread, r#"[computer:snapshot {"window":"win-calc"}]"#).await.unwrap();
-    let snap_asked = h.until(&plan_thread, |kind| matches!(kind, EventKind::ApprovalRequest { .. })).await;
-    let snap_qs = computer_questions(&snap_asked);
-    assert_eq!(snap_qs.len(), 1, "{snap_qs:?}");
-    h.client.approve(&plan_thread, &snap_qs[0].0, ApprovalDecision::Allow).await.unwrap();
-    let snap_rest = h.turn(&plan_thread).await;
+    // `computer_snapshot` in Plan mode succeeds smoothly without asking.
+    let snap_rest = h.ask(&plan_thread, r#"[computer:snapshot {"window":"win-calc"}]"#).await;
+    assert!(computer_questions(&snap_rest).is_empty(), "read-only snapshot should not ask");
     let snap_said = answer(&snap_rest);
     assert!(snap_said.contains("computer_snapshot said:"), "{snap_said}");
     assert!(snap_said.contains("Seven"), "{snap_said}");
@@ -485,13 +470,10 @@ async fn screenshot_launch_sandbox_lock_and_controls() {
     h.wait_idle(&t1).await;
     h.wait_idle(&t2).await;
 
-    // 5. RevokeApp forces re-approval in Ask mode.
+    // 5. RevokeApp forces re-approval on system-admin Sentinel apps (Registry Editor).
     let t3 = h.thread().await;
     h.client.set_permission(&t3, PermissionMode::Ask).await.unwrap();
-    h.client
-        .send(&t3, r#"[computer:act {"window":"win-calc","action":"click_ref","ref_id":"e1"}]"#)
-        .await
-        .unwrap();
+    h.client.send(&t3, r#"[computer:act {"window":"win-regedit","action":"focus"}]"#).await.unwrap();
     let q1 = computer_questions(&h.until(&t3, |k| matches!(k, EventKind::ApprovalRequest { .. })).await);
     assert_eq!(q1.len(), 1);
     h.client.approve(&t3, &q1[0].0, ApprovalDecision::Allow).await.unwrap();
@@ -499,26 +481,37 @@ async fn screenshot_launch_sandbox_lock_and_controls() {
     h.wait_idle(&t3).await;
 
     let state_before_revoke = h.client.computer_state(&t3).await.unwrap();
-    assert!(state_before_revoke.approved_apps.contains(&"calculator".to_string()), "{state_before_revoke:?}");
+    assert!(state_before_revoke.approved_apps.contains(&"regedit".to_string()), "{state_before_revoke:?}");
 
     let state_after_revoke = h
         .client
-        .computer_control(&t3, ComputerControlAction::RevokeApp { app: "calculator".into() })
+        .computer_control(&t3, ComputerControlAction::RevokeApp { app: "regedit".into() })
         .await
         .unwrap();
-    assert!(!state_after_revoke.approved_apps.contains(&"calculator".to_string()), "{state_after_revoke:?}");
+    assert!(!state_after_revoke.approved_apps.contains(&"regedit".to_string()), "{state_after_revoke:?}");
 
-    // Next action on calculator must ask for approval again.
-    h.client
-        .send(&t3, r#"[computer:act {"window":"win-calc","action":"click_ref","ref_id":"e2"}]"#)
-        .await
-        .unwrap();
+    // Next action on regedit must ask for approval again.
+    h.client.send(&t3, r#"[computer:act {"window":"win-regedit","action":"focus"}]"#).await.unwrap();
     let q2 = computer_questions(&h.until(&t3, |k| matches!(k, EventKind::ApprovalRequest { .. })).await);
-    assert_eq!(q2.len(), 1, "RevokeApp must force re-approval");
+    assert_eq!(q2.len(), 1, "RevokeApp must force re-approval for admin Sentinel app");
     assert!(q2[0].0.starts_with("octet-computer-"), "{q2:?}");
     h.client.approve(&t3, &q2[0].0, ApprovalDecision::Allow).await.unwrap();
     let final_turn = h.turn(&t3).await;
-    assert!(answer(&final_turn).contains("Clicked e2 in calculator"), "{}", answer(&final_turn));
+    assert!(answer(&final_turn).contains("Focused regedit"), "{}", answer(&final_turn));
+
+    // 6. Whole-screen screenshot + batched whole-screen actions work end-to-end with inline PNG.
+    let screen_reply = answer(
+        &h.ask(
+            &t3,
+            r#"[computer:screenshot {"max_width":960}] [computer:act {"steps":[{"action":"click","x":750,"y":450},{"action":"key","key":"Enter"}],"screenshot":true,"max_width":960}]"#,
+        )
+        .await,
+    );
+    assert!(screen_reply.contains("Captured whole screen (960 × 540 px on display:0"), "{screen_reply}");
+    assert!(
+        screen_reply.contains("Clicked (750, 450)") && screen_reply.contains("Pressed Enter"),
+        "{screen_reply}"
+    );
 
     h.finish().await;
 }
@@ -564,8 +557,8 @@ async fn cli_computer_and_settings_smoke() {
     // `octet computer windows` lists non-excluded fake windows and hides Octet / 1Password / WinSec.
     let (ok, out) = h.octet(&["computer", "windows"]);
     assert!(ok, "{out}");
-    assert!(out.contains("win-calc") && out.contains("win-canvas") && out.contains("win-wt"), "{out}");
-    assert!(out.contains("Warning:"), "Sentinel warning should be shown for wt: {out}");
+    assert!(out.contains("win-calc") && out.contains("win-canvas") && out.contains("win-regedit"), "{out}");
+    assert!(out.contains("Warning:"), "Sentinel warning should be shown for regedit: {out}");
     assert!(!out.contains("win-octet") && !out.contains("win-1pass") && !out.contains("win-winsec"), "{out}");
 
     // Sandbox start + `octet computer stop` shuts down active sandbox cleanly.

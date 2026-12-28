@@ -152,6 +152,7 @@ pub fn repair(messages: &mut Vec<Message>) {
                     name: call.name.clone(),
                     output: "This was interrupted before it finished.".into(),
                     is_error: true,
+                    image: None,
                 },
             );
             next += 1;
@@ -193,6 +194,7 @@ mod tests {
             name: "read_file".into(),
             output: "text".into(),
             is_error: false,
+            image: None,
         }
     }
 

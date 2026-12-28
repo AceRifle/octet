@@ -12,6 +12,7 @@
 pub mod fake;
 pub mod image;
 pub mod policy;
+pub mod safety;
 pub mod sandbox;
 
 mod platform;
@@ -186,12 +187,52 @@ pub struct ActionOutcome {
     pub settled_ms: u64,
 }
 
+/// Summary of a physical or combined virtual display/monitor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub bounds: Rect,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default = "default_scale_milli")]
+    pub scale_milli: u32,
+}
+
+/// Whole-screen PNG capture along with display bounds and mask count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenCapture {
+    pub display: DisplayInfo,
+    pub image: CapturedImage,
+    #[serde(default)]
+    pub masked_windows: usize,
+}
+
+/// Snapshot of what lies at a screen point (or currently holds keyboard focus),
+/// used before whole-screen input to enforce exclusions and danger prompts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointTarget {
+    #[serde(default)]
+    pub window: Option<WindowInfo>,
+    #[serde(default)]
+    pub elevated: bool,
+    #[serde(default)]
+    pub secure_prompt: bool,
+    #[serde(default)]
+    pub control_role: Option<String>,
+    #[serde(default)]
+    pub control_name: Option<String>,
+    #[serde(default)]
+    pub is_password_field: bool,
+}
+
 /// Reason a live Computer Use step was immediately stopped by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KillReason {
     EscapePressed,
     UserMovedMouse { delta_px: i32 },
+    UserInput,
 }
 
 /// Request to launch an application, optionally inside an isolated desktop.
@@ -276,9 +317,18 @@ pub struct SandboxState {
 /// Abstract platform driver for desktop inspection, screenshots, and actions.
 pub trait Driver: Send + Sync {
     fn capabilities(&self) -> PlatformCapabilities;
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>>;
     fn list_windows(&self, include_virtual: bool) -> Result<Vec<WindowInfo>>;
     fn snapshot(&self, window_id: &str, max_nodes: usize) -> Result<WindowSnapshot>;
     fn screenshot(&self, window_id: &str, max_width: u32) -> Result<CapturedImage>;
+    fn screenshot_screen(
+        &self,
+        display: Option<&str>,
+        max_width: u32,
+        excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ScreenCapture>;
+    fn inspect_screen_target(&self, screen_point: Option<(i32, i32)>) -> PointTarget;
     fn act(
         &self,
         window_id: &str,
@@ -286,8 +336,17 @@ pub trait Driver: Send + Sync {
         excluded_pids: &[u32],
         extra_excluded_apps: &[String],
     ) -> Result<ActionOutcome>;
+    fn act_screen(
+        &self,
+        display: Option<&str>,
+        action: &Action,
+        excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ActionOutcome>;
     fn launch(&self, req: &LaunchRequest) -> Result<LaunchResult>;
     fn check_kill_switch(&self, expected_cursor: Option<(i32, i32)>) -> Option<KillReason>;
+    fn begin_input_monitor(&self) {}
+    fn end_input_monitor(&self) {}
     fn sandbox_state(&self) -> SandboxState;
     fn sandbox_start(&self, req: &SandboxLaunch) -> Result<SandboxState>;
     fn sandbox_stop(&self) -> Result<SandboxState>;

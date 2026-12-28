@@ -43,6 +43,10 @@ pub enum Message {
         output: String,
         #[serde(default)]
         is_error: bool,
+        /// Ephemeral inline image (e.g. screenshot) held in memory for the live
+        /// turn and omitted from disk so saved session files stay compact.
+        #[serde(skip)]
+        image: Option<octet_core::proto::ToolImage>,
     },
     /// Stands in for the older part of the conversation after it was
     /// summarised to make room.
@@ -189,6 +193,7 @@ mod tests {
             name: "read_file".into(),
             output: "x".into(),
             is_error: false,
+            image: None,
         });
         session.prompt_tokens = 42;
         session.told = Some(Told { mode: "plan".into(), read_only: false, date: "2026-11-16".into() });

@@ -1,6 +1,6 @@
 //! Pure-Rust image scaling and PNG encoding for window-scoped screenshots.
 
-use crate::CapturedImage;
+use crate::{CapturedImage, Rect};
 use anyhow::{bail, Context, Result};
 use std::io::Cursor;
 
@@ -132,9 +132,79 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32, max_width: u32) -> 
     })
 }
 
-/// Decode an already-encoded PNG (such as from macOS `screencapture` or Linux
-/// `import` / `scrot`) and downscale it when wider than `max_width`.
-pub fn reencode_png_capped(raw_png: &[u8], max_width: u32) -> Result<CapturedImage> {
+/// Black out screen-space rectangles (such as password managers or user-excluded
+/// windows) inside an RGBA8 buffer whose top-left pixel sits at `origin`.
+/// Returns how many rectangles overlapped the buffer.
+pub fn mask_rgba_rects(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    rects: &[Rect],
+) -> usize {
+    if width == 0 || height == 0 || rects.is_empty() {
+        return 0;
+    }
+    let w = width as i64;
+    let h = height as i64;
+    let mut masked = 0usize;
+    for rect in rects {
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let x0 = ((rect.x as i64) - (origin.0 as i64)).clamp(0, w) as usize;
+        let y0 = ((rect.y as i64) - (origin.1 as i64)).clamp(0, h) as usize;
+        let x1 = ((rect.x as i64) + (rect.width as i64) - (origin.0 as i64)).clamp(0, w) as usize;
+        let y1 = ((rect.y as i64) + (rect.height as i64) - (origin.1 as i64)).clamp(0, h) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        masked += 1;
+        for y in y0..y1 {
+            let row = y * (width as usize) * 4;
+            for x in x0..x1 {
+                let i = row + x * 4;
+                rgba[i] = 16;
+                rgba[i + 1] = 18;
+                rgba[i + 2] = 24;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    masked
+}
+
+/// Detect an all-black (or nearly all-black) RGBA frame — a reliable sentinel
+/// that `PrintWindow` failed to read a GPU/DirectComposition UWP surface.
+pub fn is_mostly_black_rgba(rgba: &[u8]) -> bool {
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.is_empty() {
+        return true;
+    }
+    let step = (pixels.len() / 2048).max(1);
+    let mut sampled = 0usize;
+    let mut non_black = 0usize;
+    for px in pixels.iter().step_by(step) {
+        sampled += 1;
+        if px[0] > 4 || px[1] > 4 || px[2] > 4 {
+            non_black += 1;
+            if non_black * 100 >= sampled.max(1) && non_black >= 8 {
+                return false;
+            }
+        }
+    }
+    non_black == 0
+}
+
+/// Decode an already-encoded PNG, optionally black out screen-space rectangles
+/// mapped onto the image's pixel space (`origin` and `logical_bounds`), and
+/// downscale when wider than `max_width`.
+pub fn reencode_png_with_masks(
+    raw_png: &[u8],
+    max_width: u32,
+    logical_bounds: &Rect,
+    rects: &[Rect],
+) -> Result<(CapturedImage, usize)> {
     let mut decoder = png::Decoder::new(Cursor::new(raw_png));
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
@@ -147,19 +217,22 @@ pub fn reencode_png_capped(raw_png: &[u8], max_width: u32) -> Result<CapturedIma
     let orig_h = info.height;
     let cap = clamp_max_width(max_width);
 
-    if orig_w <= cap {
-        return Ok(CapturedImage {
-            width: orig_w,
-            height: orig_h,
-            orig_width: orig_w,
-            orig_height: orig_h,
-            mime: "image/png".to_string(),
-            png_bytes: raw_png.to_vec(),
-        });
+    if rects.is_empty() && orig_w <= cap {
+        return Ok((
+            CapturedImage {
+                width: orig_w,
+                height: orig_h,
+                orig_width: orig_w,
+                orig_height: orig_h,
+                mime: "image/png".to_string(),
+                png_bytes: raw_png.to_vec(),
+            },
+            0,
+        ));
     }
 
     let raw = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
+    let mut rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((orig_w as usize) * (orig_h as usize) * 4);
@@ -185,7 +258,34 @@ pub fn reencode_png_capped(raw_png: &[u8], max_width: u32) -> Result<CapturedIma
         other => bail!("unsupported decoded PNG color type: {other:?}"),
     };
 
-    encode_rgba_png(&rgba, orig_w, orig_h, max_width)
+    let masked = if !rects.is_empty() && logical_bounds.width > 0 && logical_bounds.height > 0 {
+        // Scale logical coordinates (e.g. macOS Retina points) into captured pixel space.
+        let sx = orig_w as f64 / logical_bounds.width as f64;
+        let sy = orig_h as f64 / logical_bounds.height as f64;
+        let pixel_rects: Vec<Rect> = rects
+            .iter()
+            .filter_map(|r| {
+                let rx = ((r.x - logical_bounds.x) as f64 * sx).floor() as i32;
+                let ry = ((r.y - logical_bounds.y) as f64 * sy).floor() as i32;
+                let rw = (r.width as f64 * sx).ceil().max(0.0) as u32;
+                let rh = (r.height as f64 * sy).ceil().max(0.0) as u32;
+                (rw > 0 && rh > 0).then_some(Rect { x: rx, y: ry, width: rw, height: rh })
+            })
+            .collect();
+        mask_rgba_rects(&mut rgba, orig_w, orig_h, (0, 0), &pixel_rects)
+    } else {
+        0
+    };
+
+    let img = encode_rgba_png(&rgba, orig_w, orig_h, max_width)?;
+    Ok((img, masked))
+}
+
+/// Decode an already-encoded PNG (such as from macOS `screencapture` or Linux
+/// `import` / `scrot`) and downscale it when wider than `max_width`.
+pub fn reencode_png_capped(raw_png: &[u8], max_width: u32) -> Result<CapturedImage> {
+    let (img, _) = reencode_png_with_masks(raw_png, max_width, &Rect::default(), &[])?;
+    Ok(img)
 }
 
 #[cfg(test)]
@@ -247,5 +347,27 @@ mod tests {
     fn rejects_invalid_buffer_sizes() {
         assert!(encode_rgba_png(&[0; 12], 2, 2, 1280).is_err());
         assert!(encode_rgba_png(&[], 0, 10, 1280).is_err());
+    }
+
+    #[test]
+    fn masks_excluded_rects_and_detects_black_frames() {
+        let mut rgba = vec![200u8; 10 * 10 * 4];
+        assert!(!is_mostly_black_rgba(&rgba));
+        let masked = mask_rgba_rects(
+            &mut rgba,
+            10,
+            10,
+            (100, 100),
+            &[Rect { x: 102, y: 103, width: 4, height: 3 }, Rect { x: 500, y: 500, width: 20, height: 20 }],
+        );
+        assert_eq!(masked, 1);
+        // Inside masked region -> dark mask color
+        let inside = (3 * 10 + 2) * 4;
+        assert_eq!(&rgba[inside..inside + 4], &[16, 18, 24, 255]);
+        // Outside masked region -> untouched
+        assert_eq!(&rgba[0..4], &[200, 200, 200, 200]);
+
+        let black = vec![0u8; 16 * 16 * 4];
+        assert!(is_mostly_black_rgba(&black));
     }
 }

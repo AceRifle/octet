@@ -30,19 +30,21 @@ const SEARCH_MAX: usize = 200;
 const SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
 const LINE_MAX_CHARS: usize = 300;
 
-/// What a tool call came to: the text the model is given.
+/// What a tool call came to: the text (and optional inline image, such as a
+/// Computer Use screenshot) the model is given.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub output: String,
     pub is_error: bool,
+    pub image: Option<octet_core::proto::ToolImage>,
 }
 
 impl Outcome {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { output: output.into(), is_error: false }
+        Self { output: output.into(), is_error: false, image: None }
     }
     pub fn error(output: impl Into<String>) -> Self {
-        Self { output: output.into(), is_error: true }
+        Self { output: output.into(), is_error: true, image: None }
     }
 }
 

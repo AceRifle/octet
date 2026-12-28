@@ -126,17 +126,15 @@ describe("what the search of Settings can find", () => {
       settingsIndex({ ...EVERYTHING, shown: (text) => textShown(text, can, true) }).map((entry) => entry.key);
     const computerKeys = [
       "computer:enabled",
-      "computer:mode",
       "computer:remote",
       "computer:excludedApps",
       "computer:readiness",
-      "computer:sandbox",
     ];
     expect(keys(() => true)).toEqual(expect.arrayContaining(computerKeys));
     expect(keys((capability) => capability !== COMPUTER_CAP).filter((key) => computerKeys.includes(key))).toEqual([]);
     expect(found("computer use").map((entry) => entry.tab)).toContain("computer");
     expect(found("blocklist").map((entry) => entry.key)).toEqual(["computer:excludedApps"]);
-    expect(found("virtual desktop").map((entry) => entry.key)).toContain("computer:mode");
+    expect(found("whole screen").map((entry) => entry.key)).toContain("computer:enabled");
   });
 
   it("leaves out a section that is not offered here, and a row that is not drawn", () => {

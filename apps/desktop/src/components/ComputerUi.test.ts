@@ -154,9 +154,32 @@ describe("Computer Use UI rendering and useStore selector stability", () => {
     expect(activeHtml).toContain('role="alert"');
     expect(activeHtml).toContain("Computer Use active in Notepad");
     expect(activeHtml).toContain("Typing release notes in Notepad");
-    expect(activeHtml).toContain("Open");
+    // On the local computer, there is no viewer pane to open — AI acts directly on screen.
+    expect(activeHtml).not.toContain(">Open<");
     expect(activeHtml).toContain("Pause");
     expect(activeHtml).toContain("Emergency stop");
+    expect(harness.unstableSelectors).toEqual([]);
+
+    // Paused local session shows Resume and Emergency stop in the top banner.
+    setMockState({
+      computerAlert: null,
+      computers: {
+        "t-cu": {
+          state: makeComputerState({
+            holder: "paused",
+            paused_reason: "Paused because Escape was pressed.",
+          }),
+          windows: [],
+          heard: 1,
+          problem: null,
+        },
+      },
+    });
+    const pausedHtml = renderToStaticMarkup(createElement(ComputerBanner));
+    expect(pausedHtml).toContain("Computer Use paused");
+    expect(pausedHtml).toContain("Paused because Escape was pressed.");
+    expect(pausedHtml).toContain("Resume");
+    expect(pausedHtml).toContain("Emergency stop");
     expect(harness.unstableSelectors).toEqual([]);
 
     // On a look-only Connect device viewing a remote machine, keep Open but hide Pause / Emergency stop.
@@ -218,15 +241,15 @@ describe("Computer Use UI rendering and useStore selector stability", () => {
     expect(harness.unstableSelectors).toEqual([]);
   });
 
-  it("ComputerSettings renders all settings, permanent exclusions, readiness (including Stay awake), and sandbox controls with zero unstable selectors", () => {
+  it("ComputerSettings renders simplified direct-screen settings, exclusions, and readiness (including Stay awake) with zero unstable selectors", () => {
     setMockState({
       capabilities: ["computer_use"],
       settings: SAMPLE_SETTINGS,
       computerStatuses: { "": SAMPLE_STATUS },
     });
     const html = renderToStaticMarkup(createElement(ComputerSettings));
-    expect(html).toContain("Allow AI threads to control desktop apps");
-    expect(html).toContain("Default isolation mode");
+    expect(html).toContain("Allow AI threads to use this computer");
+    expect(html).not.toContain("Default isolation mode");
     expect(html).toContain("Allow remote control through Octet Connect");
     expect(html).toContain("Extra excluded apps");
     expect(html).toContain(PERMANENT_EXCLUSIONS_SUMMARY);
@@ -234,9 +257,7 @@ describe("Computer Use UI rendering and useStore selector stability", () => {
     expect(html).toContain("Stay awake (PC &amp; display)");
     expect(html).toContain("On — keeps screen awake during Computer Use");
     expect(html).toContain("Change in General");
-    expect(html).toContain("Isolated desktop and sandbox");
-    expect(html).toContain("Start sandbox");
-    expect(html).toContain("Stop sandbox");
+    expect(html).not.toContain("Start sandbox");
     expect(harness.unstableSelectors).toEqual([]);
 
     // Also verify Stay awake off copy renders cleanly.

@@ -298,17 +298,64 @@ describe("computerAsk", () => {
 
   it("omits thread-wide approval and shows Sentinel warning for high-privilege apps", () => {
     const sentinel = computerAsk("computer_act", "High-privilege app", {
-      app: "WindowsTerminal",
+      app: "regedit",
       kind: "act",
-      action: "Focused WindowsTerminal",
+      action: "Focused regedit",
       high_privilege: true,
-      sentinel_warning: "This is a terminal or command shell.",
+      sentinel_warning: "This is a system settings or administration tool.",
     });
     expect(sentinel).toMatchObject({
-      head: "High-privilege app: control WindowsTerminal",
-      app: "WindowsTerminal",
-      sentinelWarning: "This is a terminal or command shell.",
-      allow: "Allow WindowsTerminal",
+      head: "High-privilege app: control regedit",
+      app: "regedit",
+      sentinelWarning: "This is a system settings or administration tool.",
+      allow: "Allow regedit",
+      allowAll: null,
+    });
+  });
+
+  it("formats UAC, elevated window, dangerous shortcut, and risky control danger prompts clearly", () => {
+    const uac = computerAsk("computer_act", "System security or admin prompt on screen.", {
+      kind: "uac_prompt",
+      high_privilege: true,
+      window_title: "User Account Control",
+    });
+    expect(uac).toMatchObject({
+      head: "System security or admin prompt",
+      allow: "Continue",
+      allowAll: null,
+    });
+
+    const elevated = computerAsk("computer_act", "Administrator window", {
+      kind: "elevated_window",
+      app: "Installer",
+      high_privilege: true,
+    });
+    expect(elevated).toMatchObject({
+      head: "Administrator window: Installer",
+      allow: "Continue",
+      allowAll: null,
+    });
+
+    const shortcut = computerAsk("computer_act", "Confirm shortcut (Shift+Delete)", {
+      kind: "dangerous_shortcut",
+      high_privilege: true,
+      reason: "Shift+Delete permanently deletes items.",
+    });
+    expect(shortcut).toMatchObject({
+      head: "Confirm keyboard shortcut",
+      allow: "Allow shortcut",
+      allowAll: null,
+    });
+
+    const risky = computerAsk("computer_act", "Confirm sensitive action: Deletes selected item(s)", {
+      kind: "risky_control",
+      high_privilege: true,
+      app: "Mail",
+      reason: "Sends a message or email (\"Send\").",
+    });
+    expect(risky).toMatchObject({
+      head: "Confirm sensitive action",
+      allow: "Allow action",
       allowAll: null,
     });
   });

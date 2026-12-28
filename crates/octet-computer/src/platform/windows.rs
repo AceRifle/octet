@@ -4,15 +4,19 @@
 //! `dwmapi.dll`, `ole32.dll`, `oleaut32.dll`, `kernel32.dll`) allowed by
 //! `.github/check-libraries.sh`.
 
-use crate::image::{bgra_to_rgba, encode_rgba_png};
-use crate::policy::{is_app_permanently_excluded, is_permanently_excluded, scale_coordinates};
+use crate::image::{bgra_to_rgba, encode_rgba_png, is_mostly_black_rgba, mask_rgba_rects};
+use crate::policy::{
+    is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded, scale_coordinates,
+    should_mask_in_screenshot,
+};
+use crate::safety::{InputArbiter, InputEvent, InputEventKind, EVENT_TAG};
 use crate::sandbox::{
     build_docker_desktop_args, build_windows_sandbox_wsb, detect_docker, detect_windows_sandbox,
 };
 use crate::{
-    summarize_snapshot, Action, ActionOutcome, CapturedImage, Driver, KillReason, LaunchRequest,
-    LaunchResult, MouseButton, PlatformCapabilities, Rect, SandboxBackend, SandboxLaunch, SandboxState,
-    SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
+    summarize_snapshot, Action, ActionOutcome, CapturedImage, DisplayInfo, Driver, KillReason, LaunchRequest,
+    LaunchResult, MouseButton, PlatformCapabilities, PointTarget, Rect, SandboxBackend, SandboxLaunch,
+    SandboxState, ScreenCapture, SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
@@ -21,32 +25,37 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use windows::core::{BOOL, BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use std::time::{Duration, Instant};
+use windows::core::{Interface, BOOL, BSTR, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetWindowDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetDIBits, GetMonitorInfoW, GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
 };
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CreateDesktopW, EnumDesktopWindows, DESKTOP_CONTROL_FLAGS, HDESK,
+    CloseDesktop, CreateDesktopW, EnumDesktopWindows, OpenInputDesktop, DESKTOP_ACCESS_FLAGS,
+    DESKTOP_CONTROL_FLAGS, HDESK,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CreateProcessW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    STARTUPINFOW,
+    AttachThreadInput, CreateProcessW, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Expanded, IUIAutomation, IUIAutomationElement,
@@ -80,24 +89,204 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems, IShellItem,
+    IShellItem2, SHCreateItemFromParsingName, AO_NONE, SIGDN_NORMALDISPLAY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, DrawIconEx, EnumWindows,
+    GetAncestor, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetMessageW,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    WindowFromPoint, ASFW_ANY, GA_ROOT, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostThreadMessageW, SetForegroundWindow,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, ASFW_ANY,
+    CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GA_ROOT, GWL_EXSTYLE, ICONINFO, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x0000_0002);
 const DESKTOP_ACCESS_ALL: u32 = 0x000F_01FF;
-const SETTLE_MS: u64 = 150;
+const DESKTOP_READOBJECTS: u32 = 0x0001;
+const MONITORINFOF_PRIMARY_FLAG: u32 = 0x0000_0001;
+const SETTLE_MS: u64 = 120;
 const KILL_DRIFT_PX: i32 = 40;
 const MAX_UIA_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 200;
 const HARD_MAX_NODES: usize = 500;
 const WHEEL_DELTA: i32 = 120;
+
+/// `PKEY_AppUserModel_ID` (System.AppUserModel.ID) for `shell:AppsFolder` UWP resolution.
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY =
+    PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct InputHookState {
+    active: bool,
+    start: Instant,
+    arbiter: InputArbiter,
+}
+
+fn input_hook_state() -> &'static Mutex<InputHookState> {
+    static STATE: OnceLock<Mutex<InputHookState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(InputHookState { active: false, start: Instant::now(), arbiter: InputArbiter::new() })
+    })
+}
+
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let msg = wparam.0 as u32;
+        let kind = match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                Some(InputEventKind::KeyDown { escape: info.vkCode == VK_ESCAPE.0 as u32 })
+            }
+            WM_KEYUP | WM_SYSKEYUP => Some(InputEventKind::KeyUp),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if let Ok(mut st) = input_hook_state().try_lock() {
+                let active = st.active;
+                let t = st.start.elapsed().as_secs_f64();
+                let _ = st.arbiter.observe(InputEvent { kind, tag: info.dwExtraInfo, time_s: t }, active);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let msg = wparam.0 as u32;
+        let kind = match msg {
+            WM_MOUSEMOVE => Some(InputEventKind::MouseMove),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                Some(InputEventKind::MouseDown)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => Some(InputEventKind::MouseUp),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(InputEventKind::Scroll),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if let Ok(mut st) = input_hook_state().try_lock() {
+                let active = st.active;
+                let t = st.start.elapsed().as_secs_f64();
+                let _ = st.arbiter.observe(InputEvent { kind, tag: info.dwExtraInfo, time_s: t }, active);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+struct WindowsInputMonitor {
+    thread_id: std::sync::Arc<AtomicU32>,
+    running: std::sync::Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WindowsInputMonitor {
+    fn start() -> Option<Self> {
+        {
+            let mut st = input_hook_state().lock().unwrap();
+            st.arbiter.reset();
+            st.active = true;
+        }
+        let thread_id = std::sync::Arc::new(AtomicU32::new(0));
+        let running = std::sync::Arc::new(AtomicBool::new(false));
+        let tid_clone = thread_id.clone();
+        let run_clone = running.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+
+        let join = thread::Builder::new()
+            .name("octet-computer-input-monitor".to_string())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                tid_clone.store(tid, Ordering::SeqCst);
+                let kb = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) };
+                let ms = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) };
+                let (kb_hook, ms_hook) = match (kb, ms) {
+                    (Ok(k), Ok(m)) => (k, m),
+                    (k, m) => {
+                        if let Ok(h) = k {
+                            let _ = unsafe { UnhookWindowsHookEx(h) };
+                        }
+                        if let Ok(h) = m {
+                            let _ = unsafe { UnhookWindowsHookEx(h) };
+                        }
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                };
+                run_clone.store(true, Ordering::SeqCst);
+                let _ = ready_tx.send(true);
+
+                let mut msg = MSG::default();
+                loop {
+                    let res = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+                    if res <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                let _ = unsafe { UnhookWindowsHookEx(kb_hook) };
+                let _ = unsafe { UnhookWindowsHookEx(ms_hook) };
+                run_clone.store(false, Ordering::SeqCst);
+            })
+            .ok()?;
+
+        let installed = ready_rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false);
+        if !installed {
+            let mut st = input_hook_state().lock().unwrap();
+            st.active = false;
+            let _ = join.join();
+            return None;
+        }
+        Some(Self { thread_id, running, join: Some(join) })
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn stop(&mut self) {
+        {
+            let mut st = input_hook_state().lock().unwrap();
+            st.active = false;
+            st.arbiter.reset();
+        }
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for WindowsInputMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 struct OwnedHandle(HANDLE);
 impl Drop for OwnedHandle {
@@ -180,6 +369,13 @@ enum UiaRequest {
         action: Action,
         reply: mpsc::Sender<Result<ActionOutcome>>,
     },
+    InspectTarget {
+        point: Option<(i32, i32)>,
+        reply: mpsc::Sender<(Option<String>, Option<String>, bool)>,
+    },
+    FocusedPasswordRect {
+        reply: mpsc::Sender<Option<Rect>>,
+    },
 }
 
 struct UiaWorker {
@@ -218,6 +414,24 @@ impl UiaWorker {
             .send(UiaRequest::Act { window_id, action, reply: reply_tx })
             .map_err(|_| anyhow::anyhow!("UI Automation worker channel closed"))?;
         reply_rx.recv().context("receive UI Automation action result")?
+    }
+
+    fn inspect_target(&self, point: Option<(i32, i32)>) -> (Option<String>, Option<String>, bool) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let Some(tx) = self.tx.as_ref() else {
+            return (None, None, false);
+        };
+        if tx.send(UiaRequest::InspectTarget { point, reply: reply_tx }).is_err() {
+            return (None, None, false);
+        }
+        reply_rx.recv_timeout(Duration::from_millis(250)).unwrap_or((None, None, false))
+    }
+
+    fn focused_password_rect(&self) -> Option<Rect> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let tx = self.tx.as_ref()?;
+        tx.send(UiaRequest::FocusedPasswordRect { reply: reply_tx }).ok()?;
+        reply_rx.recv_timeout(Duration::from_millis(150)).ok().flatten()
     }
 }
 
@@ -276,6 +490,43 @@ fn uia_sta_loop(rx: mpsc::Receiver<UiaRequest>, init_tx: mpsc::Sender<Result<()>
             UiaRequest::Act { window_id, action, reply } => {
                 let res = uia_perform_action(&window_id, &action, &cache);
                 let _ = reply.send(res);
+            }
+            UiaRequest::InspectTarget { point, reply } => {
+                let elem = match point {
+                    Some((x, y)) => unsafe { uia.ElementFromPoint(POINT { x, y }) }.ok(),
+                    None => unsafe { uia.GetFocusedElement() }.ok(),
+                };
+                let info = elem
+                    .map(|el| {
+                        let role = unsafe { el.CurrentControlType() }
+                            .ok()
+                            .map(|ct| control_type_name(ct).to_string());
+                        let name = unsafe { el.CurrentName() }
+                            .ok()
+                            .map(|b| b.to_string())
+                            .filter(|s| !s.trim().is_empty());
+                        let is_pw = unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false);
+                        (role, name, is_pw)
+                    })
+                    .unwrap_or((None, None, false));
+                let _ = reply.send(info);
+            }
+            UiaRequest::FocusedPasswordRect { reply } => {
+                let rect = unsafe { uia.GetFocusedElement() }.ok().and_then(|el| {
+                    if !unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false) {
+                        return None;
+                    }
+                    let r = unsafe { el.CurrentBoundingRectangle() }.ok()?;
+                    let w = r.right.saturating_sub(r.left);
+                    let h = r.bottom.saturating_sub(r.top);
+                    (w > 0 && h > 0).then_some(Rect {
+                        x: r.left,
+                        y: r.top,
+                        width: w as u32,
+                        height: h as u32,
+                    })
+                });
+                let _ = reply.send(rect);
             }
         }
     }
@@ -590,6 +841,8 @@ pub struct WindowsDriver {
     own_pids: Vec<u32>,
     uia: Mutex<Option<UiaWorker>>,
     last_capture_dims: Mutex<HashMap<String, (u32, u32)>>,
+    last_screen_capture: Mutex<HashMap<String, (u32, u32, Rect)>>,
+    input_monitor: Mutex<Option<WindowsInputMonitor>>,
     virtual_desktop: Mutex<Option<VirtualDesktopHandle>>,
     sandbox: Mutex<WindowsSandboxRuntime>,
 }
@@ -612,6 +865,8 @@ impl WindowsDriver {
             own_pids,
             uia: Mutex::new(None),
             last_capture_dims: Mutex::new(HashMap::new()),
+            last_screen_capture: Mutex::new(HashMap::new()),
+            input_monitor: Mutex::new(None),
             virtual_desktop: Mutex::new(None),
             sandbox: Mutex::new(WindowsSandboxRuntime {
                 state: SandboxState {
@@ -666,6 +921,11 @@ impl WindowsDriver {
 
 impl Drop for WindowsDriver {
     fn drop(&mut self) {
+        if let Ok(mut mon) = self.input_monitor.lock() {
+            if let Some(mut m) = mon.take() {
+                m.stop();
+            }
+        }
         let _ = self.sandbox_stop();
         if let Ok(mut vd) = self.virtual_desktop.lock() {
             vd.take();
@@ -995,7 +1255,7 @@ fn mouse_input(
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx, dy, mouseData: mouse_data, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            mi: MOUSEINPUT { dx, dy, mouseData: mouse_data, dwFlags: flags, time: 0, dwExtraInfo: EVENT_TAG },
         },
     }
 }
@@ -1007,7 +1267,8 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         bail!(
-            "SendInput delivered {sent} of {} events (target window may run at higher privilege)",
+            "Windows blocked input ({sent} of {} events delivered). An administrator window or UAC prompt \
+             may have focus — ask the user to handle it on screen.",
             inputs.len()
         );
     }
@@ -1112,13 +1373,25 @@ fn vk_press_release(vk: VIRTUAL_KEY) -> [INPUT; 2] {
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: Default::default(), time: 0, dwExtraInfo: 0 },
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
             },
         },
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
             },
         },
     ]
@@ -1155,7 +1428,7 @@ fn encode_type_inputs(text: &str) -> Vec<INPUT> {
                                 wScan: unit,
                                 dwFlags: KEYEVENTF_UNICODE,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: EVENT_TAG,
                             },
                         },
                     });
@@ -1167,7 +1440,7 @@ fn encode_type_inputs(text: &str) -> Vec<INPUT> {
                                 wScan: unit,
                                 dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: EVENT_TAG,
                             },
                         },
                     });
@@ -1311,6 +1584,459 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+unsafe extern "system" fn enum_monitors_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<(Rect, bool)>);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
+        let r = mi.rcMonitor;
+        let w = r.right.saturating_sub(r.left).max(0) as u32;
+        let h = r.bottom.saturating_sub(r.top).max(0) as u32;
+        if w > 0 && h > 0 {
+            let primary = (mi.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            out.push((Rect { x: r.left, y: r.top, width: w, height: h }, primary));
+        }
+    }
+    BOOL(1)
+}
+
+fn enumerate_windows_displays() -> Vec<DisplayInfo> {
+    let mut raw: Vec<(Rect, bool)> = Vec::new();
+    unsafe {
+        let _ =
+            EnumDisplayMonitors(None, None, Some(enum_monitors_proc), LPARAM(&mut raw as *mut _ as isize));
+    }
+    // Primary display first, then left-to-right, top-to-bottom.
+    raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.x.cmp(&b.0.x)).then_with(|| a.0.y.cmp(&b.0.y)));
+    if raw.is_empty() {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32;
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as u32;
+        return vec![DisplayInfo {
+            id: "display:0".to_string(),
+            name: "Primary display".to_string(),
+            bounds: Rect { x: 0, y: 0, width: w, height: h },
+            primary: true,
+            scale_milli: 1000,
+        }];
+    }
+    raw.into_iter()
+        .enumerate()
+        .map(|(idx, (bounds, primary))| DisplayInfo {
+            id: format!("display:{idx}"),
+            name: if primary { "Primary display".to_string() } else { format!("Display {}", idx + 1) },
+            bounds,
+            primary,
+            scale_milli: 1000,
+        })
+        .collect()
+}
+
+fn virtual_screen_display() -> DisplayInfo {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
+    DisplayInfo {
+        id: "all".to_string(),
+        name: "All displays".to_string(),
+        bounds: Rect { x: vx, y: vy, width: vw, height: vh },
+        primary: false,
+        scale_milli: 1000,
+    }
+}
+
+fn resolve_windows_display(display: Option<&str>) -> Result<DisplayInfo> {
+    let displays = enumerate_windows_displays();
+    let Some(raw) = display.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(displays.into_iter().next().unwrap_or_else(virtual_screen_display));
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "all" || lower == "virtual" {
+        return Ok(virtual_screen_display());
+    }
+    if lower == "primary" || lower == "main" {
+        return Ok(displays
+            .iter()
+            .find(|d| d.primary)
+            .cloned()
+            .unwrap_or_else(|| displays.into_iter().next().unwrap_or_else(virtual_screen_display)));
+    }
+    if let Some(found) = displays.iter().find(|d| d.id.eq_ignore_ascii_case(&lower)) {
+        return Ok(found.clone());
+    }
+    if let Ok(idx) = lower.parse::<usize>() {
+        if let Some(found) = displays.get(idx) {
+            return Ok(found.clone());
+        }
+    }
+    bail!(
+        "Unknown display \"{raw}\". Available displays: {}",
+        displays.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(", ")
+    );
+}
+
+struct MaskEnumCtx<'a> {
+    extra_excluded: &'a [String],
+    rects: Vec<Rect>,
+}
+
+unsafe extern "system" fn enum_masked_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut MaskEnumCtx<'_>);
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL(1);
+    }
+    let fg = GetForegroundWindow();
+    if let Some(info) = inspect_hwnd(hwnd, fg, false, true) {
+        if info.bounds.width > 0
+            && info.bounds.height > 0
+            && should_mask_in_screenshot(&info, ctx.extra_excluded)
+        {
+            ctx.rects.push(info.bounds);
+        }
+    }
+    BOOL(1)
+}
+
+fn collect_masked_window_rects(extra_excluded: &[String]) -> Vec<Rect> {
+    let mut ctx = MaskEnumCtx { extra_excluded, rects: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(enum_masked_windows_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.rects
+}
+
+fn capture_desktop_rect_rgba(bounds: &Rect, draw_cursor: bool) -> Result<Vec<u8>> {
+    if bounds.width == 0 || bounds.height == 0 {
+        bail!("capture region has empty dimensions ({}x{})", bounds.width, bounds.height);
+    }
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.0.is_null() {
+        bail!("GetDC(NULL) failed");
+    }
+    let _screen_guard = ScreenDcGuard(screen_dc);
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.0.is_null() {
+        bail!("CreateCompatibleDC failed");
+    }
+    let _mem_guard = MemDcGuard(mem_dc);
+
+    let bmp = unsafe { CreateCompatibleBitmap(screen_dc, bounds.width as i32, bounds.height as i32) };
+    if bmp.0.is_null() {
+        bail!("CreateCompatibleBitmap failed");
+    }
+    let _bmp_guard = BitmapGuard(bmp);
+
+    let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(bmp.0)) };
+    unsafe {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            bounds.width as i32,
+            bounds.height as i32,
+            Some(screen_dc),
+            bounds.x,
+            bounds.y,
+            SRCCOPY | CAPTUREBLT,
+        )
+        .context("BitBlt desktop capture failed")?;
+    }
+
+    if draw_cursor {
+        draw_live_cursor_onto_dc(mem_dc, bounds.x, bounds.y);
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bounds.width as i32,
+            biHeight: -(bounds.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (bounds.width as usize) * (bounds.height as usize) * 4];
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            bounds.height,
+            Some(bgra.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        let _ = SelectObject(mem_dc, prev_obj);
+    }
+    if lines == 0 {
+        bail!("GetDIBits failed for screen capture");
+    }
+    let mut rgba = bgra_to_rgba(&bgra);
+    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    Ok(rgba)
+}
+
+/// Paint the live system cursor onto a captured screen DC (Cua technique) so
+/// vision models always know exactly where the pointer is.
+fn draw_live_cursor_onto_dc(mem_dc: HDC, origin_x: i32, origin_y: i32) {
+    let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err()
+        || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+        || ci.hCursor.0.is_null()
+    {
+        return;
+    }
+    let mut icon_info = ICONINFO::default();
+    let (hot_x, hot_y) = if unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok() {
+        if !icon_info.hbmMask.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+            }
+        }
+        if !icon_info.hbmColor.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+            }
+        }
+        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
+    } else {
+        (0, 0)
+    };
+    let draw_x = ci.ptScreenPos.x - origin_x - hot_x;
+    let draw_y = ci.ptScreenPos.y - origin_y - hot_y;
+    unsafe {
+        let _ = DrawIconEx(mem_dc, draw_x, draw_y, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
+    }
+}
+
+fn is_secure_desktop_active() -> bool {
+    let res = unsafe {
+        OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS))
+    };
+    match res {
+        Ok(hdesk) => {
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn is_process_elevated(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        // Access denied on a real PID is a strong signal that the process runs
+        // at a higher integrity / privilege level than Octet.
+        return true;
+    };
+    let _proc_guard = OwnedHandle(proc_handle);
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let _tok_guard = OwnedHandle(token);
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    ok.is_ok() && elev.TokenIsElevated != 0
+}
+
+fn pwstr_to_string_and_free(ptr: PWSTR) -> Option<String> {
+    if ptr.0.is_null() {
+        return None;
+    }
+    let s = unsafe { ptr.to_string().ok() };
+    unsafe {
+        CoTaskMemFree(Some(ptr.0 as *const c_void));
+    }
+    s
+}
+
+/// Resolve and launch a Start Menu / Microsoft Store / Win11 packaged app via
+/// `shell:AppsFolder` + `IApplicationActivationManager::ActivateApplication`
+/// (inspired by Cua `launch_uwp.rs`), returning the real launched process PID.
+fn launch_via_apps_folder(query: &str, args: &[String]) -> Result<Option<u32>> {
+    let needle = query.trim().to_ascii_lowercase();
+    let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
+    if needle_stem.is_empty() {
+        return Ok(None);
+    }
+
+    let co_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = co_init.is_ok();
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _co = CoGuard(need_uninit);
+
+    let folder: IShellItem = unsafe { SHCreateItemFromParsingName(&HSTRING::from("shell:AppsFolder"), None) }
+        .context("open shell:AppsFolder")?;
+    let enumerator: IEnumShellItems =
+        unsafe { folder.BindToHandler(None, &BHID_EnumItems) }.context("enumerate shell:AppsFolder")?;
+
+    let mut exact_aumid: Option<String> = None;
+    let mut prefix_aumid: Option<String> = None;
+    loop {
+        let mut items: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        let hr = unsafe { enumerator.Next(&mut items, Some(&mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = items[0].take() else { break };
+        let display = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }
+            .ok()
+            .and_then(pwstr_to_string_and_free)
+            .unwrap_or_default();
+        let display_lower = display.trim().to_ascii_lowercase();
+        if display_lower.is_empty() {
+            continue;
+        }
+        let Ok(item2) = item.cast::<IShellItem2>() else { continue };
+        let aumid =
+            unsafe { item2.GetString(&PKEY_APP_USER_MODEL_ID) }.ok().and_then(pwstr_to_string_and_free);
+        let Some(aumid) = aumid.filter(|s| !s.trim().is_empty()) else { continue };
+        if display_lower == needle || display_lower == needle_stem {
+            exact_aumid = Some(aumid);
+            break;
+        }
+        if prefix_aumid.is_none()
+            && (display_lower.starts_with(needle_stem) || aumid.to_ascii_lowercase().contains(needle_stem))
+        {
+            prefix_aumid = Some(aumid);
+        }
+    }
+
+    let Some(aumid) = exact_aumid.or(prefix_aumid) else {
+        return Ok(None);
+    };
+    let activator: IApplicationActivationManager =
+        unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }
+            .context("create IApplicationActivationManager")?;
+    let arg_str = args.iter().map(|a| quote_win_arg(a)).collect::<Vec<_>>().join(" ");
+    let aumid_w = to_wide_null(&aumid);
+    let args_w = to_wide_null(&arg_str);
+    let pid = unsafe {
+        activator.ActivateApplication(
+            PCWSTR(aumid_w.as_ptr()),
+            if arg_str.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) },
+            AO_NONE,
+        )
+    }
+    .with_context(|| format!("ActivateApplication({aumid})"))?;
+    Ok(Some(pid))
+}
+
+fn send_key_chord(key: &str, modifiers: &[String]) -> Result<String> {
+    let mut mod_vks = Vec::with_capacity(modifiers.len());
+    for m in modifiers {
+        mod_vks.push(parse_virtual_key(m)?);
+    }
+    let main_vk = parse_virtual_key(key)?;
+    let mut events = Vec::new();
+    for &vk in &mod_vks {
+        events.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
+            },
+        });
+    }
+    events.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: main_vk,
+                wScan: 0,
+                dwFlags: Default::default(),
+                time: 0,
+                dwExtraInfo: EVENT_TAG,
+            },
+        },
+    });
+    events.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: main_vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: EVENT_TAG,
+            },
+        },
+    });
+    for &vk in mod_vks.iter().rev() {
+        events.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
+            },
+        });
+    }
+    send_inputs(&events)?;
+    if modifiers.is_empty() {
+        Ok(format!("Pressed key {key}"))
+    } else {
+        Ok(format!("Pressed {}+{key}", modifiers.join("+")))
+    }
+}
+
 impl Driver for WindowsDriver {
     fn capabilities(&self) -> PlatformCapabilities {
         let mut sandbox_backends = vec!["virtual_desktop".to_string()];
@@ -1330,6 +2056,10 @@ impl Driver for WindowsDriver {
             missing_tools: Vec::new(),
             permissions_hint: None,
         }
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        Ok(enumerate_windows_displays())
     }
 
     fn list_windows(&self, include_virtual: bool) -> Result<Vec<WindowInfo>> {
@@ -1501,7 +2231,7 @@ impl Driver for WindowsDriver {
             )
         }
         .is_ok();
-        let (final_rgba, final_w, final_h) = if dwm_ok
+        let (mut final_rgba, final_w, final_h) = if dwm_ok
             && ext.left >= rect.left
             && ext.top >= rect.top
             && ext.right <= rect.right
@@ -1523,9 +2253,91 @@ impl Driver for WindowsDriver {
             (rgba, width, height)
         };
 
+        // UWP / DirectComposition / GPU-accelerated windows often return an
+        // all-black surface from `PrintWindow` (Cua `capture.rs`). Fall back
+        // to screen-region `BitBlt` over the visible window bounds.
+        if is_mostly_black_rgba(&final_rgba) && info.bounds.width == final_w && info.bounds.height == final_h
+        {
+            if let Ok(fallback) = capture_desktop_rect_rgba(&info.bounds, false) {
+                if !is_mostly_black_rgba(&fallback) {
+                    final_rgba = fallback;
+                }
+            }
+        }
+
         let img = encode_rgba_png(&final_rgba, final_w, final_h, max_width)?;
         self.last_capture_dims.lock().unwrap().insert(window_id.to_string(), (img.width, img.height));
         Ok(img)
+    }
+
+    fn screenshot_screen(
+        &self,
+        display: Option<&str>,
+        max_width: u32,
+        _excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ScreenCapture> {
+        let disp = resolve_windows_display(display)?;
+        // Freefall before-and-after blackout: collect excluded windows before
+        // grabbing pixels AND right after so a password vault opening mid-grab
+        // is still blacked out before encoding.
+        let mut mask_rects = collect_masked_window_rects(extra_excluded_apps);
+        if let Ok(Some(pw_rect)) = self.with_uia(|uia| Ok(uia.focused_password_rect())) {
+            mask_rects.push(pw_rect);
+        }
+
+        let mut rgba = capture_desktop_rect_rgba(&disp.bounds, true)?;
+
+        mask_rects.extend(collect_masked_window_rects(extra_excluded_apps));
+        if let Ok(Some(pw_rect)) = self.with_uia(|uia| Ok(uia.focused_password_rect())) {
+            mask_rects.push(pw_rect);
+        }
+        let masked_windows = mask_rgba_rects(
+            &mut rgba,
+            disp.bounds.width,
+            disp.bounds.height,
+            (disp.bounds.x, disp.bounds.y),
+            &mask_rects,
+        );
+
+        let img = encode_rgba_png(&rgba, disp.bounds.width, disp.bounds.height, max_width)?;
+        {
+            let mut cache = self.last_screen_capture.lock().unwrap();
+            cache.insert(disp.id.clone(), (img.width, img.height, disp.bounds));
+            cache.insert("_latest".to_string(), (img.width, img.height, disp.bounds));
+        }
+        Ok(ScreenCapture { display: disp, image: img, masked_windows })
+    }
+
+    fn inspect_screen_target(&self, screen_point: Option<(i32, i32)>) -> PointTarget {
+        if is_secure_desktop_active() {
+            return PointTarget { secure_prompt: true, ..Default::default() };
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let target_hwnd = match screen_point {
+            Some((sx, sy)) => {
+                let hit = unsafe { WindowFromPoint(POINT { x: sx, y: sy }) };
+                if hit.0.is_null() {
+                    fg
+                } else {
+                    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+                    if root.0.is_null() {
+                        hit
+                    } else {
+                        root
+                    }
+                }
+            }
+            None => fg,
+        };
+
+        let window = if !target_hwnd.0.is_null() { inspect_hwnd(target_hwnd, fg, false, true) } else { None };
+        let secure_prompt = window.as_ref().is_some_and(|w| is_os_security_prompt(&w.app, &w.exe, &w.title));
+        let elevated = window.as_ref().is_some_and(|w| is_process_elevated(w.pid));
+        let (control_role, control_name, is_password_field) =
+            self.with_uia(|uia| Ok(uia.inspect_target(screen_point))).unwrap_or((None, None, false));
+
+        PointTarget { window, elevated, secure_prompt, control_role, control_name, is_password_field }
     }
 
     fn act(
@@ -1702,70 +2514,7 @@ impl Driver for WindowsDriver {
                         bail!("Refusing keyboard input because an excluded window has focus: {reason}");
                     }
                 }
-                let mut mod_vks = Vec::with_capacity(modifiers.len());
-                for m in modifiers {
-                    mod_vks.push(parse_virtual_key(m)?);
-                }
-                let main_vk = parse_virtual_key(key)?;
-                let mut events = Vec::new();
-                for &vk in &mod_vks {
-                    events.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                wScan: 0,
-                                dwFlags: Default::default(),
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                }
-                events.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: main_vk,
-                            wScan: 0,
-                            dwFlags: Default::default(),
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                });
-                events.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: main_vk,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                });
-                for &vk in mod_vks.iter().rev() {
-                    events.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                wScan: 0,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                }
-                send_inputs(&events)?;
-                if modifiers.is_empty() {
-                    format!("Pressed key {key}")
-                } else {
-                    format!("Pressed {}+{key}", modifiers.join("+"))
-                }
+                send_key_chord(key, modifiers)?
             }
             Action::Focus
             | Action::ClickRef { .. }
@@ -1779,6 +2528,193 @@ impl Driver for WindowsDriver {
             bail!("Stopped by user kill switch ({reason:?}).");
         }
 
+        Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
+    }
+
+    fn act_screen(
+        &self,
+        display: Option<&str>,
+        action: &Action,
+        excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ActionOutcome> {
+        if let Some(reason) = self.check_kill_switch(None) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        if is_secure_desktop_active() {
+            bail!(
+                "A Windows security or UAC prompt is active on the Secure Desktop. Ask the user to approve \
+                 or dismiss it on screen, then continue."
+            );
+        }
+
+        let all_pids = self.all_excluded_pids(excluded_pids);
+        let (img_w, img_h, bounds) = {
+            let cache = self.last_screen_capture.lock().unwrap();
+            let key = display.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+            if let Some(ref k) = key {
+                if let Some(&entry) = cache.get(k) {
+                    entry
+                } else {
+                    let disp = resolve_windows_display(display)?;
+                    (disp.bounds.width, disp.bounds.height, disp.bounds)
+                }
+            } else if let Some(&entry) = cache.get("_latest") {
+                entry
+            } else {
+                let disp = resolve_windows_display(None)?;
+                (disp.bounds.width, disp.bounds.height, disp.bounds)
+            }
+        };
+
+        let mut expected_cursor = None;
+        let summary = match action {
+            Action::Click { x, y, button, count } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_point_not_occluded_by_excluded(sx, sy, &all_pids, extra_excluded_apps)?;
+                let (nx, ny) = screen_to_abs(sx, sy);
+                let (down, up) = match button {
+                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                };
+                let clicks = (*count).clamp(1, 3);
+                let mut events = vec![mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )];
+                for _ in 0..clicks {
+                    events.push(mouse_input(
+                        nx,
+                        ny,
+                        0,
+                        down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ));
+                    events.push(mouse_input(nx, ny, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+                }
+                send_inputs(&events)?;
+                expected_cursor = Some((sx, sy));
+                format!("Clicked {button:?} ({clicks}x) at screen ({sx}, {sy})")
+            }
+            Action::Move { x, y } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_point_not_occluded_by_excluded(sx, sy, &all_pids, extra_excluded_apps)?;
+                let (nx, ny) = screen_to_abs(sx, sy);
+                send_inputs(&[mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )])?;
+                expected_cursor = Some((sx, sy));
+                format!("Moved pointer to screen ({sx}, {sy})")
+            }
+            Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &bounds)?;
+                let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &bounds)?;
+                check_point_not_occluded_by_excluded(sx0, sy0, &all_pids, extra_excluded_apps)?;
+                check_point_not_occluded_by_excluded(sx1, sy1, &all_pids, extra_excluded_apps)?;
+                let (nx0, ny0) = screen_to_abs(sx0, sy0);
+                let (nx1, ny1) = screen_to_abs(sx1, sy1);
+                let (down, up) = match button {
+                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                };
+                send_inputs(&[
+                    mouse_input(
+                        nx0,
+                        ny0,
+                        0,
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ),
+                    mouse_input(nx0, ny0, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
+                ])?;
+                thread::sleep(Duration::from_millis(30));
+                send_inputs(&[
+                    mouse_input(
+                        nx1,
+                        ny1,
+                        0,
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ),
+                    mouse_input(nx1, ny1, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
+                ])?;
+                expected_cursor = Some((sx1, sy1));
+                format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_point_not_occluded_by_excluded(sx, sy, &all_pids, extra_excluded_apps)?;
+                let (nx, ny) = screen_to_abs(sx, sy);
+                let mut events = vec![mouse_input(
+                    nx,
+                    ny,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )];
+                if *dy != 0 {
+                    let delta = (*dy).saturating_mul(WHEEL_DELTA) as u32;
+                    events.push(mouse_input(0, 0, delta, MOUSEEVENTF_WHEEL));
+                }
+                if *dx != 0 {
+                    let delta = (*dx).saturating_mul(WHEEL_DELTA) as u32;
+                    events.push(mouse_input(0, 0, delta, MOUSEEVENTF_HWHEEL));
+                }
+                send_inputs(&events)?;
+                expected_cursor = Some((sx, sy));
+                format!("Scrolled ({dx}, {dy}) at screen ({sx}, {sy})")
+            }
+            Action::Type { text } => {
+                let active_fg = unsafe { GetForegroundWindow() };
+                if let Some(fg_info) = inspect_hwnd(active_fg, active_fg, false, true) {
+                    if let Some(reason) = is_permanently_excluded(&fg_info, &all_pids, extra_excluded_apps) {
+                        bail!("Refusing keyboard input because an excluded window has focus: {reason}");
+                    }
+                }
+                let events = encode_type_inputs(text);
+                send_inputs(&events)?;
+                format!("Typed {} characters", text.chars().count())
+            }
+            Action::Key { key, modifiers } => {
+                let active_fg = unsafe { GetForegroundWindow() };
+                if let Some(fg_info) = inspect_hwnd(active_fg, active_fg, false, true) {
+                    if let Some(reason) = is_permanently_excluded(&fg_info, &all_pids, extra_excluded_apps) {
+                        // Allow Alt+Tab / Win switching out of Octet, while still
+                        // blocking ordinary typing or shortcuts inside Octet.
+                        let is_window_switch = key.eq_ignore_ascii_case("tab")
+                            && modifiers.iter().any(|m| m.eq_ignore_ascii_case("alt"))
+                            || key.eq_ignore_ascii_case("win")
+                            || key.eq_ignore_ascii_case("meta")
+                            || key.eq_ignore_ascii_case("super")
+                            || modifiers.iter().any(|m| {
+                                matches!(
+                                    m.trim().to_ascii_lowercase().as_str(),
+                                    "win" | "windows" | "super" | "meta"
+                                )
+                            });
+                        if !is_window_switch {
+                            bail!("Refusing keyboard input because an excluded window has focus: {reason}");
+                        }
+                    }
+                }
+                send_key_chord(key, modifiers)?
+            }
+            Action::Focus
+            | Action::ClickRef { .. }
+            | Action::SetValue { .. }
+            | Action::ToggleRef { .. }
+            | Action::SelectRef { .. } => {
+                bail!("Accessibility ref and focus actions require a `window` id.");
+            }
+        };
+
+        thread::sleep(Duration::from_millis(SETTLE_MS));
+        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }
 
@@ -1874,8 +2810,23 @@ impl Driver for WindowsDriver {
         if let Some(cwd) = &req.cwd {
             cmd.current_dir(cwd);
         }
-        let mut child = cmd.spawn().with_context(|| format!("launch {}", req.app))?;
-        let launched_pid = child.id();
+        let spawned = cmd.spawn();
+        let (launched_pid, mut child_opt) = match spawned {
+            Ok(child) => (child.id(), Some(child)),
+            Err(spawn_err) => {
+                // Fall back to Windows 11 Start Menu / Store packaged apps via
+                // `shell:AppsFolder` + `IApplicationActivationManager` (Cua technique).
+                match launch_via_apps_folder(&req.app, &req.args) {
+                    Ok(Some(pid)) => (pid, None),
+                    Ok(None) => return Err(spawn_err).with_context(|| format!("launch {}", req.app)),
+                    Err(uwp_err) => {
+                        return Err(spawn_err).with_context(|| {
+                            format!("launch {} (AppsFolder fallback: {uwp_err:#})", req.app)
+                        });
+                    }
+                }
+            }
+        };
 
         let mut after = Vec::new();
         for _ in 0..15 {
@@ -1891,7 +2842,7 @@ impl Driver for WindowsDriver {
                     note: format!("Launched {} on the active desktop ({}).", req.app, win.id),
                 });
             }
-            if child.try_wait().ok().flatten().is_some() {
+            if child_opt.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
                 thread::sleep(Duration::from_millis(150));
                 after = self.list_windows(false).unwrap_or_default();
                 if let Some(win) =
@@ -1925,7 +2876,40 @@ impl Driver for WindowsDriver {
         })
     }
 
+    fn begin_input_monitor(&self) {
+        let mut guard = self.input_monitor.lock().unwrap();
+        if guard.as_ref().is_some_and(|m| m.is_running()) {
+            let mut st = input_hook_state().lock().unwrap();
+            st.arbiter.reset();
+            st.active = true;
+            return;
+        }
+        *guard = WindowsInputMonitor::start();
+    }
+
+    fn end_input_monitor(&self) {
+        let mut guard = self.input_monitor.lock().unwrap();
+        if let Some(mut mon) = guard.take() {
+            mon.stop();
+        }
+    }
+
     fn check_kill_switch(&self, expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
+        let hook_running =
+            self.input_monitor.lock().ok().and_then(|g| g.as_ref().map(|m| m.is_running())).unwrap_or(false);
+        if hook_running {
+            if let Ok(st) = input_hook_state().lock() {
+                if let Some(reason) = st.arbiter.triggered() {
+                    return Some(reason);
+                }
+            }
+            let esc_state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
+            if (esc_state & 0x8000) != 0 {
+                return Some(KillReason::EscapePressed);
+            }
+            return None;
+        }
+
         let esc_state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
         if (esc_state & 0x8000) != 0 {
             return Some(KillReason::EscapePressed);
@@ -2143,5 +3127,25 @@ mod tests {
 
         let left_monitor = Rect { x: -1920, y: 0, width: 1280, height: 720 };
         assert_eq!(sanitize_minimized_bounds(true, left_monitor), left_monitor);
+    }
+
+    #[test]
+    #[ignore = "live Windows desktop smoke test (run manually with --ignored)"]
+    fn live_windows_whole_screen_capture_and_input_monitor_smoke() {
+        let driver = WindowsDriver::new(vec![std::process::id()]);
+        let displays = driver.list_displays().expect("list real displays");
+        assert!(!displays.is_empty(), "expected at least one display");
+        assert!(displays[0].bounds.width > 0 && displays[0].bounds.height > 0);
+
+        let cap = driver.screenshot_screen(None, 1280, &[], &[]).expect("capture whole screen");
+        assert!(cap.image.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(cap.image.width <= 1280 && cap.image.height > 0);
+
+        let _target = driver.inspect_screen_target(None);
+
+        driver.begin_input_monitor();
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = driver.check_kill_switch(None);
+        driver.end_input_monitor();
     }
 }

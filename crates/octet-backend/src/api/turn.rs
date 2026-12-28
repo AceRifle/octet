@@ -296,6 +296,7 @@ impl Worker {
     fn has_pictures(&self) -> bool {
         self.session.messages.iter().any(|message| match message {
             Message::User { attachments, .. } => attachments.iter().any(Attachment::is_image),
+            Message::ToolResult { image, .. } => image.is_some(),
             _ => false,
         })
     }
@@ -305,10 +306,16 @@ impl Worker {
     /// requests then carry none. `said` is the service's own reason.
     fn drop_pictures(&mut self, said: &str) {
         for message in &mut self.session.messages {
-            if let Message::User { attachments, .. } = message {
-                for attachment in attachments.iter_mut().filter(|attachment| attachment.is_image()) {
-                    attachment.kind = AttachmentKind::File;
+            match message {
+                Message::User { attachments, .. } => {
+                    for attachment in attachments.iter_mut().filter(|attachment| attachment.is_image()) {
+                        attachment.kind = AttachmentKind::File;
+                    }
                 }
+                Message::ToolResult { image, .. } => {
+                    *image = None;
+                }
+                _ => {}
             }
         }
         self.session.save();
@@ -545,11 +552,27 @@ impl Worker {
                     });
                     outcome
                 };
+                // Keep at most the 2 newest tool-result images in live context
+                // so multi-step Computer Use turns stay fast and token-efficient.
+                if outcome.image.is_some() {
+                    let mut kept = 0usize;
+                    for prev in self.session.messages.iter_mut().rev() {
+                        if let Message::ToolResult { image, .. } = prev {
+                            if image.is_some() {
+                                kept += 1;
+                                if kept >= 2 {
+                                    *image = None;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.session.push(Message::ToolResult {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     output: outcome.output,
                     is_error: outcome.is_error,
+                    image: outcome.image,
                 });
             }
         }

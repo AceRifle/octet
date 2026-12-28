@@ -48,9 +48,9 @@ export const SANDBOX_BACKENDS: readonly { id: SandboxBackendId; label: string; d
   },
 ] as const;
 
-/** Concise plain-language summary of apps and prompts that can never be controlled. */
+/** Concise plain-language summary of protections and danger prompts. */
 export const PERMANENT_EXCLUSIONS_SUMMARY =
-  "Octet itself, password managers (such as 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, and Keychain Access), and system security or UAC prompts are permanently excluded and can never be read or controlled.";
+  "The AI sees and uses your real screen directly. Password managers (1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Keychain Access) and extra excluded apps are automatically blacked out of screenshots and blocked from input, Octet itself is protected, and Octet asks before admin/UAC prompts, system-admin tools, or irreversible actions (Delete, Pay, Send).";
 
 export interface HolderSummary {
   tone: "idle" | "ai" | "user" | "paused";
@@ -322,7 +322,9 @@ export function computerAsk(tool: string, summary: string, detail: unknown): Com
   const windowTitle = str("window_title");
   const action = str("action") || summary.trim();
   const highPrivilege = d.high_privilege === true;
-  const sentinelWarning = str("sentinel_warning") || (highPrivilege ? "This is a high-privilege app." : null);
+  const reason = str("reason");
+  const sentinelWarning =
+    str("sentinel_warning") || reason || (highPrivilege ? "This is a sensitive or high-privilege action." : null);
 
   let launchCommand = "";
   if (kind === "launch" || bare === "computer_launch") {
@@ -330,6 +332,55 @@ export function computerAsk(tool: string, summary: string, detail: unknown): Com
     const args = Array.isArray(d.args) ? d.args.filter((a): a is string => typeof a === "string") : [];
     const parts = [launchApp, ...args].filter((p) => p !== "");
     launchCommand = parts.join(" ");
+  }
+
+  if (kind === "uac_prompt") {
+    return {
+      head: "System security or admin prompt",
+      app,
+      windowTitle,
+      launchCommand: "",
+      action: summary.trim() || action,
+      sentinelWarning: "Accept or dismiss the OS security/admin prompt directly on screen, then click Continue.",
+      allow: "Continue",
+      allowAll: null,
+    };
+  }
+  if (kind === "elevated_window") {
+    return {
+      head: app !== "" ? `Administrator window: ${app}` : "Administrator window",
+      app,
+      windowTitle: windowTitle !== app ? windowTitle : "",
+      launchCommand: "",
+      action,
+      sentinelWarning: "Windows restricts automated input into elevated apps. Handle on screen or click Continue.",
+      allow: "Continue",
+      allowAll: null,
+    };
+  }
+  if (kind === "dangerous_shortcut") {
+    return {
+      head: "Confirm keyboard shortcut",
+      app,
+      windowTitle: "",
+      launchCommand: "",
+      action: summary.trim() || action,
+      sentinelWarning: reason || "This keyboard shortcut can delete data or lock/interrupt your session.",
+      allow: "Allow shortcut",
+      allowAll: null,
+    };
+  }
+  if (kind === "risky_control") {
+    return {
+      head: "Confirm sensitive action",
+      app,
+      windowTitle: windowTitle !== app ? windowTitle : "",
+      launchCommand: "",
+      action: summary.trim() || action,
+      sentinelWarning: reason || "This control looks irreversible or security-sensitive.",
+      allow: "Allow action",
+      allowAll: null,
+    };
   }
 
   const verb = kind === "read" ? "Read" : kind === "launch" ? "Launch" : "Control";

@@ -127,8 +127,18 @@ fn messages(history: &[Message]) -> Vec<Value> {
                 };
                 push("assistant", blocks);
             }
-            Message::ToolResult { id, output, is_error, .. } => {
-                let mut block = json!({ "type": "tool_result", "tool_use_id": id, "content": output });
+            Message::ToolResult { id, output, is_error, image, .. } => {
+                let content = match image {
+                    Some(img) => json!([
+                        { "type": "text", "text": output },
+                        {
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": img.mime, "data": img.data },
+                        },
+                    ]),
+                    None => json!(output),
+                };
+                let mut block = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
                 if *is_error {
                     block["is_error"] = json!(true);
                 }
@@ -466,12 +476,14 @@ mod tests {
                 name: "read_file".into(),
                 output: "1\tx".into(),
                 is_error: false,
+                image: None,
             },
             Message::ToolResult {
                 id: "b".into(),
                 name: "run_command".into(),
                 output: "no".into(),
                 is_error: true,
+                image: None,
             },
             // Typed while the AI was working: goes in after the results.
             Message::user("and the tests"),
@@ -673,5 +685,51 @@ mod tests {
         );
         let (_, reply) = decode(stream);
         assert_eq!(reply.unwrap().stop, Stop::PauseTurn);
+    }
+
+    #[test]
+    fn tool_result_with_inline_image_sends_text_and_base64_image_blocks() {
+        let history = vec![
+            Message::user("look at my screen"),
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![ToolCall {
+                    id: "toolu_shot".into(),
+                    name: "computer_screenshot".into(),
+                    input: json!({}),
+                    extra: None,
+                }],
+                raw: None,
+            },
+            Message::ToolResult {
+                id: "toolu_shot".into(),
+                name: "computer_screenshot".into(),
+                output: "Captured whole screen (1280 x 720 px).".into(),
+                is_error: false,
+                image: Some(octet_core::proto::ToolImage {
+                    mime: "image/png".into(),
+                    data: "iVBORw0=".into(),
+                }),
+            },
+        ];
+        let body = super::body(&Ask {
+            model: "claude-sonnet-4-6",
+            effort: None,
+            system: "You are Octet.",
+            messages: &history,
+            tools: &[],
+            anthropic_tool_search: false,
+        });
+        assert_eq!(
+            body["messages"][2]["content"][0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "toolu_shot",
+                "content": [
+                    { "type": "text", "text": "Captured whole screen (1280 x 720 px)." },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0=" } },
+                ],
+            })
+        );
     }
 }

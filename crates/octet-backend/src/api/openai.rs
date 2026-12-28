@@ -14,7 +14,24 @@ pub fn body(ask: &Ask) -> Value {
     if !ask.system.is_empty() {
         messages.push(json!({ "role": "system", "content": ask.system }));
     }
+    let mut pending_tool_images: Vec<(String, String)> = Vec::new();
+    let flush_tool_images = |messages: &mut Vec<Value>, pending: &mut Vec<(String, String)>| {
+        if pending.is_empty() {
+            return;
+        }
+        let mut parts = vec![json!({ "type": "text", "text": "Screenshot returned by tool:" })];
+        for (mime, data) in pending.drain(..) {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime};base64,{data}") },
+            }));
+        }
+        messages.push(json!({ "role": "user", "content": parts }));
+    };
     for message in ask.messages {
+        if !matches!(message, Message::ToolResult { .. }) {
+            flush_tool_images(&mut messages, &mut pending_tool_images);
+        }
         match message {
             Message::User { text, attachments } => {
                 let images: Vec<_> = attachments.iter().filter(|attachment| attachment.is_image()).collect();
@@ -49,12 +66,16 @@ pub fn body(ask: &Ask) -> Value {
                 }
                 messages.push(out);
             }
-            Message::ToolResult { id, output, .. } => {
-                messages.push(json!({ "role": "tool", "tool_call_id": id, "content": output }))
+            Message::ToolResult { id, output, image, .. } => {
+                messages.push(json!({ "role": "tool", "tool_call_id": id, "content": output }));
+                if let Some(img) = image {
+                    pending_tool_images.push((img.mime.clone(), img.data.clone()));
+                }
             }
             Message::Unknown => {}
         }
     }
+    flush_tool_images(&mut messages, &mut pending_tool_images);
     let mut body = json!({
         "model": ask.model,
         "messages": messages,
@@ -364,6 +385,7 @@ mod tests {
                 name: "read_file".into(),
                 output: "1\tb".into(),
                 is_error: false,
+                image: None,
             },
             Message::user("and the tests"),
         ];
@@ -438,5 +460,54 @@ mod tests {
             "\n\ndata: [DONE]\n\n",
         );
         assert_eq!(decode(missing).1.unwrap().cost_usd, None);
+    }
+
+    #[test]
+    fn tool_result_with_inline_image_emits_followup_user_image_url_part() {
+        let history = vec![
+            Message::user("look at my screen"),
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![ToolCall {
+                    id: "call_shot".into(),
+                    name: "computer_screenshot".into(),
+                    input: json!({}),
+                    extra: None,
+                }],
+                raw: None,
+            },
+            Message::ToolResult {
+                id: "call_shot".into(),
+                name: "computer_screenshot".into(),
+                output: "Captured whole screen.".into(),
+                is_error: false,
+                image: Some(octet_core::proto::ToolImage {
+                    mime: "image/png".into(),
+                    data: "iVBORw0=".into(),
+                }),
+            },
+        ];
+        let body = super::body(&Ask {
+            model: "gpt-4o",
+            effort: None,
+            system: "",
+            messages: &history,
+            tools: &[],
+            anthropic_tool_search: false,
+        });
+        assert_eq!(
+            body["messages"][2],
+            json!({ "role": "tool", "tool_call_id": "call_shot", "content": "Captured whole screen." })
+        );
+        assert_eq!(
+            body["messages"][3],
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Screenshot returned by tool:" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0=" } },
+                ],
+            })
+        );
     }
 }

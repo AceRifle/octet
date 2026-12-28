@@ -214,19 +214,31 @@ impl McpClient {
             return Outcome::error(error["message"].as_str().unwrap_or("The tool failed.").to_string());
         }
         let result = &answer["result"];
-        let text: Vec<&str> = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block["text"].as_str())
-            .collect();
+        let blocks = result["content"].as_array();
+        let text: Vec<&str> =
+            blocks.into_iter().flatten().filter_map(|block| block["text"].as_str()).collect();
+        // Preserve the first inline MCP `image` content block (e.g. a Computer
+        // Use screenshot) up to 8 MiB of base64 so vision models see it in one turn.
+        const MAX_IMAGE_B64: usize = 8 * 1024 * 1024;
+        let image = blocks.into_iter().flatten().find_map(|block| {
+            if block["type"].as_str() != Some("image") {
+                return None;
+            }
+            let data = block["data"].as_str()?.trim();
+            if data.is_empty() || data.len() > MAX_IMAGE_B64 {
+                return None;
+            }
+            let mime =
+                block["mimeType"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("image/png");
+            Some(octet_core::proto::ToolImage { mime: mime.to_string(), data: data.to_string() })
+        });
         let output = if text.is_empty() && !result["structuredContent"].is_null() {
             result["structuredContent"].to_string()
         } else {
             text.join("\n")
         };
         let output = octet_core::event::cap_text(&output, 30_000);
-        Outcome { output, is_error: result["isError"].as_bool().unwrap_or(false) }
+        Outcome { output, is_error: result["isError"].as_bool().unwrap_or(false), image }
     }
 
     pub async fn stop(mut self) {

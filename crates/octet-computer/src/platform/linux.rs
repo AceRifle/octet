@@ -5,13 +5,16 @@
 //! execution of standard desktop utilities (`Xvfb`, `wmctrl`, `xdotool`,
 //! `import` / `scrot` / `grim`, `python3` AT-SPI2, and `docker`).
 
-use crate::image::reencode_png_capped;
-use crate::policy::{is_app_permanently_excluded, is_permanently_excluded, scale_coordinates};
+use crate::image::{reencode_png_capped, reencode_png_with_masks};
+use crate::policy::{
+    is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded, scale_coordinates,
+    should_mask_in_screenshot,
+};
 use crate::sandbox::{build_docker_desktop_args, detect_docker};
 use crate::{
-    summarize_snapshot, Action, ActionOutcome, CapturedImage, Driver, KillReason, LaunchRequest,
-    LaunchResult, MouseButton, PlatformCapabilities, Rect, SandboxBackend, SandboxLaunch, SandboxState,
-    SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
+    summarize_snapshot, Action, ActionOutcome, CapturedImage, DisplayInfo, Driver, KillReason, LaunchRequest,
+    LaunchResult, MouseButton, PlatformCapabilities, PointTarget, Rect, SandboxBackend, SandboxLaunch,
+    SandboxState, ScreenCapture, SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -219,6 +222,7 @@ pub struct LinuxDriver {
     own_pids: Vec<u32>,
     atspi_paths: Mutex<HashMap<String, HashMap<String, Vec<usize>>>>,
     last_capture_dims: Mutex<HashMap<String, (u32, u32)>>,
+    last_screen_capture: Mutex<HashMap<String, (u32, u32, Rect)>>,
     sandbox: Mutex<LinuxSandboxRuntime>,
 }
 
@@ -228,6 +232,7 @@ impl LinuxDriver {
             own_pids,
             atspi_paths: Mutex::new(HashMap::new()),
             last_capture_dims: Mutex::new(HashMap::new()),
+            last_screen_capture: Mutex::new(HashMap::new()),
             sandbox: Mutex::new(LinuxSandboxRuntime {
                 state: SandboxState {
                     active: false,
@@ -273,6 +278,48 @@ impl LinuxDriver {
 
         rt.xvfb = Some(XvfbInstance { display: display.clone(), child });
         Ok(display)
+    }
+
+    fn primary_display_bounds(&self) -> Rect {
+        if has_tool("xdotool") && std::env::var_os("DISPLAY").is_some() {
+            if let Ok(out) = Command::new("xdotool")
+                .arg("getdisplaygeometry")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let mut parts = s.split_whitespace();
+                    if let (Some(w), Some(h)) = (
+                        parts.next().and_then(|v| v.parse::<u32>().ok()),
+                        parts.next().and_then(|v| v.parse::<u32>().ok()),
+                    ) {
+                        if w > 0 && h > 0 {
+                            return Rect { x: 0, y: 0, width: w, height: h };
+                        }
+                    }
+                }
+            }
+        }
+        Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    }
+
+    fn collect_masked_rects(&self, extra_excluded: &[String]) -> Vec<Rect> {
+        let mut cmd = Command::new("wmctrl");
+        cmd.args(["-l", "-p", "-G", "-x"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(out) = cmd.output() else { return Vec::new() };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let active_wid = active_x11_window(None);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| parse_wmctrl_line(line, None, false, active_wid))
+            .filter(|w| should_mask_in_screenshot(w, extra_excluded))
+            .map(|w| w.bounds)
+            .collect()
     }
 
     fn list_windows_on_display(&self, display: Option<&str>, virtual_desktop: bool) -> Vec<WindowInfo> {
@@ -529,6 +576,17 @@ impl Driver for LinuxDriver {
         }
     }
 
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        let bounds = self.primary_display_bounds();
+        Ok(vec![DisplayInfo {
+            id: "display:0".to_string(),
+            name: "Primary display".to_string(),
+            bounds,
+            primary: true,
+            scale_milli: 1000,
+        }])
+    }
+
     fn list_windows(&self, include_virtual: bool) -> Result<Vec<WindowInfo>> {
         let mut out = if std::env::var_os("DISPLAY").is_some() {
             self.list_windows_on_display(None, false)
@@ -677,6 +735,95 @@ impl Driver for LinuxDriver {
         let img = reencode_png_capped(&raw_png, max_width)?;
         self.last_capture_dims.lock().unwrap().insert(window_id.to_string(), (img.width, img.height));
         Ok(img)
+    }
+
+    fn screenshot_screen(
+        &self,
+        _display: Option<&str>,
+        max_width: u32,
+        _excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ScreenCapture> {
+        let bounds = self.primary_display_bounds();
+        let disp = DisplayInfo {
+            id: "display:0".to_string(),
+            name: "Primary display".to_string(),
+            bounds,
+            primary: true,
+            scale_milli: 1000,
+        };
+        let mut mask_rects = self.collect_masked_rects(extra_excluded_apps);
+
+        let raw_png = if has_tool("import") {
+            let out = Command::new("import")
+                .args(["-window", "root", "png:-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .context("run ImageMagick import")?;
+            if !out.status.success() {
+                bail!("import screenshot failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            out.stdout
+        } else if has_tool("scrot") {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!("octet-screen-{}-{seq}.png", std::process::id()));
+            let out = Command::new("scrot")
+                .arg("-p")
+                .arg(&tmp)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .context("run scrot")?;
+            let read_res = std::fs::read(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+            if !out.status.success() {
+                bail!("scrot screenshot failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            read_res.context("read temporary scrot PNG")?
+        } else if has_tool("grim") {
+            let out = Command::new("grim")
+                .args(["-c", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .context("run grim")?;
+            if !out.status.success() {
+                bail!("grim screenshot failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            out.stdout
+        } else {
+            bail!("No Linux screenshot tool found (install ImageMagick `import`, `scrot`, or `grim`).");
+        };
+
+        mask_rects.extend(self.collect_masked_rects(extra_excluded_apps));
+        let (img, masked_windows) = reencode_png_with_masks(&raw_png, max_width, &disp.bounds, &mask_rects)?;
+        let actual_bounds =
+            Rect { x: disp.bounds.x, y: disp.bounds.y, width: img.orig_width, height: img.orig_height };
+        let disp = DisplayInfo { bounds: actual_bounds, ..disp };
+        {
+            let mut cache = self.last_screen_capture.lock().unwrap();
+            cache.insert(disp.id.clone(), (img.width, img.height, actual_bounds));
+            cache.insert("_latest".to_string(), (img.width, img.height, actual_bounds));
+        }
+        Ok(ScreenCapture { display: disp, image: img, masked_windows })
+    }
+
+    fn inspect_screen_target(&self, screen_point: Option<(i32, i32)>) -> PointTarget {
+        let wins = self.list_windows_on_display(None, false);
+        let window = match screen_point {
+            Some((sx, sy)) => wins.into_iter().find(|w| {
+                let xr = w.bounds.x..w.bounds.x.saturating_add(w.bounds.width as i32);
+                let yr = w.bounds.y..w.bounds.y.saturating_add(w.bounds.height as i32);
+                xr.contains(&sx) && yr.contains(&sy)
+            }),
+            None => wins.into_iter().find(|w| w.focused),
+        };
+        let secure_prompt = window.as_ref().is_some_and(|w| is_os_security_prompt(&w.app, &w.exe, &w.title));
+        PointTarget { window, elevated: false, secure_prompt, ..Default::default() }
     }
 
     fn act(
@@ -885,6 +1032,154 @@ impl Driver for LinuxDriver {
             if let Some(reason) = self.check_kill_switch(expected_cursor) {
                 bail!("Stopped by user kill switch ({reason:?}).");
             }
+        }
+        Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
+    }
+
+    fn act_screen(
+        &self,
+        display: Option<&str>,
+        action: &Action,
+        _excluded_pids: &[u32],
+        _extra_excluded_apps: &[String],
+    ) -> Result<ActionOutcome> {
+        if let Some(reason) = self.check_kill_switch(None) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        let (img_w, img_h, bounds) = {
+            let cache = self.last_screen_capture.lock().unwrap();
+            let key = display.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+            if let Some(ref k) = key {
+                cache.get(k).copied().unwrap_or_else(|| {
+                    let b = self.primary_display_bounds();
+                    (b.width, b.height, b)
+                })
+            } else if let Some(&entry) = cache.get("_latest") {
+                entry
+            } else {
+                let b = self.primary_display_bounds();
+                (b.width, b.height, b)
+            }
+        };
+
+        let mut expected_cursor = None;
+        let summary = match action {
+            Action::Click { x, y, button, count } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                let btn = match button {
+                    MouseButton::Left => "1",
+                    MouseButton::Middle => "2",
+                    MouseButton::Right => "3",
+                };
+                let clicks = (*count).clamp(1, 3);
+                run_xdotool(
+                    None,
+                    &[
+                        "mousemove".into(),
+                        "--sync".into(),
+                        sx.to_string(),
+                        sy.to_string(),
+                        "click".into(),
+                        "--repeat".into(),
+                        clicks.to_string(),
+                        btn.into(),
+                    ],
+                )?;
+                expected_cursor = Some((sx, sy));
+                format!("Clicked {button:?} ({clicks}x) at screen ({sx}, {sy})")
+            }
+            Action::Move { x, y } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                run_xdotool(None, &["mousemove".into(), "--sync".into(), sx.to_string(), sy.to_string()])?;
+                expected_cursor = Some((sx, sy));
+                format!("Moved pointer to screen ({sx}, {sy})")
+            }
+            Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &bounds)?;
+                let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &bounds)?;
+                let btn = match button {
+                    MouseButton::Left => "1",
+                    MouseButton::Middle => "2",
+                    MouseButton::Right => "3",
+                };
+                run_xdotool(
+                    None,
+                    &[
+                        "mousemove".into(),
+                        "--sync".into(),
+                        sx0.to_string(),
+                        sy0.to_string(),
+                        "mousedown".into(),
+                        btn.into(),
+                        "mousemove".into(),
+                        "--sync".into(),
+                        sx1.to_string(),
+                        sy1.to_string(),
+                        "mouseup".into(),
+                        btn.into(),
+                    ],
+                )?;
+                expected_cursor = Some((sx1, sy1));
+                format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                let mut args = vec!["mousemove".into(), "--sync".into(), sx.to_string(), sy.to_string()];
+                if *dy != 0 {
+                    let btn = if *dy > 0 { "4" } else { "5" };
+                    args.extend([
+                        "click".into(),
+                        "--repeat".into(),
+                        dy.unsigned_abs().max(1).to_string(),
+                        btn.into(),
+                    ]);
+                }
+                if *dx != 0 {
+                    let btn = if *dx > 0 { "7" } else { "6" };
+                    args.extend([
+                        "click".into(),
+                        "--repeat".into(),
+                        dx.unsigned_abs().max(1).to_string(),
+                        btn.into(),
+                    ]);
+                }
+                run_xdotool(None, &args)?;
+                expected_cursor = Some((sx, sy));
+                format!("Scrolled ({dx}, {dy}) at screen ({sx}, {sy})")
+            }
+            Action::Type { text } => {
+                run_xdotool(
+                    None,
+                    &[
+                        "type".into(),
+                        "--delay".into(),
+                        "12".into(),
+                        "--clearmodifiers".into(),
+                        "--".into(),
+                        text.clone(),
+                    ],
+                )?;
+                format!("Typed {} characters", text.chars().count())
+            }
+            Action::Key { key, modifiers } => {
+                let mut combo: Vec<String> = modifiers.iter().map(|m| map_x11_key(m)).collect();
+                combo.push(map_x11_key(key));
+                let chord = combo.join("+");
+                run_xdotool(None, &["key".into(), "--clearmodifiers".into(), "--".into(), chord.clone()])?;
+                format!("Pressed {chord}")
+            }
+            Action::Focus
+            | Action::ClickRef { .. }
+            | Action::SetValue { .. }
+            | Action::ToggleRef { .. }
+            | Action::SelectRef { .. } => {
+                bail!("Accessibility ref and focus actions require a `window` id.");
+            }
+        };
+
+        thread::sleep(Duration::from_millis(SETTLE_MS));
+        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+            bail!("Stopped by user kill switch ({reason:?}).");
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }

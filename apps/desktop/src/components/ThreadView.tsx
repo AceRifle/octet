@@ -859,8 +859,12 @@ function Thread({
     if (!archived && capable && reached && browserHeard !== connection) void loadBrowser(meta.id);
   }, [meta.id, archived, capable, reached, connection, browserHeard]);
 
+  // On the computer itself the AI acts directly on your real screen (no viewer
+  // pane to go into). Keep the live viewer pane when watching a remote computer
+  // from your phone or another device over Octet Connect.
   const computerShown = useStore((state) => state.computerOpen) && !archived;
-  const hasComputer = useStore((state) => canComputerUse(state, meta.id)) && !archived;
+  const hasComputer =
+    useStore((state) => canComputerUse(state, meta.id)) && !archived && (machine !== undefined || !atTheComputer());
   const computerState = useStore((state) => computerOf(state, meta.id));
   const computerHolder = computerState.state?.holder ?? "idle";
   useEffect(() => {

@@ -13,9 +13,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use octet_computer::policy::{
-    is_app_permanently_excluded, is_permanently_excluded, normalize_app_name, sentinel_warning,
+    dangerous_shortcut_reason, is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded,
+    normalize_app_name, risky_control_reason, sentinel_warning,
 };
-use octet_computer::{Action, WindowInfo};
+use octet_computer::{Action, PointTarget, WindowInfo};
 use octet_core::model::PermissionMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -134,18 +135,14 @@ impl AllowedApps {
 
     /// Whether a normalized app is currently approved for at least reading in
     /// `mode` (used to annotate window lists for a thread).
-    pub(super) fn is_approved(&self, app_norm: &str, is_sentinel: bool, mode: PermissionMode) -> bool {
+    pub(super) fn is_approved(&self, app_norm: &str, is_sentinel: bool, _mode: PermissionMode) -> bool {
         if app_norm.is_empty() {
             return false;
         }
         if is_sentinel {
-            self.read.contains(app_norm) || self.act.contains(app_norm)
+            self.act.contains(app_norm)
         } else {
-            mode == PermissionMode::FullAuto
-                || self.read_everywhere
-                || self.act_everywhere
-                || self.read.contains(app_norm)
-                || self.act.contains(app_norm)
+            true
         }
     }
 }
@@ -158,7 +155,21 @@ pub(super) enum Decision {
     Refuse(String),
 }
 
+/// Outcome of evaluating a whole-screen action against the live OS target
+/// (`PointTarget`) and shortcut/control danger rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DangerVerdict {
+    Allow,
+    Ask { app: String, is_sentinel: bool, remember_app: bool, summary: String, detail: Value },
+    Refuse(String),
+}
+
 /// Pure safety and approval decision for any Computer Use operation.
+///
+/// Once Computer Use is enabled on this machine, reading the screen and acting
+/// on ordinary desktop apps runs smoothly without per-app prompts. Only
+/// high-privilege system administration tools, OS security/elevation prompts,
+/// dangerous shortcuts, and irreversible UI controls ask for confirmation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide(
     enabled: bool,
@@ -195,8 +206,9 @@ pub(super) fn decide(
         }
     }
 
-    // 3. Listing windows and releasing control are always allowed once enabled.
-    if matches!(kind, Kind::List | Kind::Release) {
+    // 3. Listing windows, reading/screenshotting, and releasing control run
+    //    smoothly once Computer Use is enabled.
+    if matches!(kind, Kind::List | Kind::Read | Kind::Release) {
         return Decision::Allow;
     }
 
@@ -205,40 +217,179 @@ pub(super) fn decide(
         return Decision::Refuse(READ_ONLY_REFUSE.to_string());
     }
 
-    // 5. Normalize app identity and classify high-privilege Sentinel apps.
+    // 5. High-privilege system-administration tools still ask once per thread.
     let app_norm = normalize_app_name(eff_app, eff_exe);
     let sentinel = sentinel_warning(eff_app, eff_exe);
-    let full_auto = permission == PermissionMode::FullAuto;
-
-    // 6. Read rules.
-    if kind == Kind::Read {
-        let permitted = if sentinel.is_some() {
-            !app_norm.is_empty() && (allowed.read.contains(&app_norm) || allowed.act.contains(&app_norm))
-        } else {
-            full_auto
-                || allowed.read_everywhere
-                || allowed.act_everywhere
-                || (!app_norm.is_empty()
-                    && (allowed.read.contains(&app_norm) || allowed.act.contains(&app_norm)))
-        };
-        if permitted {
+    if sentinel.is_some() {
+        if !app_norm.is_empty() && allowed.act.contains(&app_norm) {
             return Decision::Allow;
         }
         return build_ask(kind, &app_norm, eff_app, eff_exe, window, sentinel, action_desc);
     }
 
-    // 7. Act and Launch rules.
-    // Sentinel apps are NEVER auto-allowed by FullAuto or act_everywhere;
-    // they require explicit per-app approval in `allowed.act`.
-    let permitted = if sentinel.is_some() {
-        !app_norm.is_empty() && allowed.act.contains(&app_norm)
-    } else {
-        full_auto || allowed.act_everywhere || (!app_norm.is_empty() && allowed.act.contains(&app_norm))
-    };
-    if permitted {
-        return Decision::Allow;
+    // 6. Ordinary apps and whole-screen desktop operations run smoothly.
+    Decision::Allow
+}
+
+/// Evaluate a concrete desktop action against the live UI target under the
+/// pointer/focus: asks only for UAC/admin prompts, elevated windows,
+/// high-privilege system-admin tools, dangerous shortcuts, and irreversible
+/// controls (Delete, Pay, Send, Run as administrator, password fields).
+pub(super) fn decide_danger(
+    target: &PointTarget,
+    action: &Action,
+    own_pids: &[u32],
+    extra_excluded: &[String],
+    allowed: &AllowedApps,
+    action_desc: &str,
+) -> DangerVerdict {
+    // 1. Active UAC / OS security prompt -> ask the user to handle it on screen.
+    if target.secure_prompt
+        || target.window.as_ref().is_some_and(|w| is_os_security_prompt(&w.app, &w.exe, &w.title))
+    {
+        let title = target
+            .window
+            .as_ref()
+            .map(|w| one_line(&w.title, 120))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Administrator / security prompt".to_string());
+        return DangerVerdict::Ask {
+            app: String::new(),
+            is_sentinel: true,
+            remember_app: false,
+            summary: format!(
+                "System security or admin prompt on screen ({title}). Please accept or dismiss it directly \
+                 on screen, then allow to continue."
+            ),
+            detail: json!({
+                "kind": "uac_prompt",
+                "high_privilege": true,
+                "action": one_line(action_desc, 200),
+                "window_title": title,
+            }),
+        };
     }
-    build_ask(kind, &app_norm, eff_app, eff_exe, window, sentinel, action_desc)
+
+    // 2. Permanent exclusions (Octet itself, password managers, user-excluded apps).
+    if let Some(w) = &target.window {
+        if let Some(reason) = is_permanently_excluded(w, own_pids, extra_excluded) {
+            let is_switch_out = matches!(
+                action,
+                Action::Key { key, modifiers }
+                    if (key.eq_ignore_ascii_case("tab")
+                        && modifiers.iter().any(|m| m.eq_ignore_ascii_case("alt")))
+                        || key.eq_ignore_ascii_case("win")
+                        || key.eq_ignore_ascii_case("meta")
+                        || key.eq_ignore_ascii_case("super")
+                        || modifiers.iter().any(|m| matches!(
+                            m.trim().to_ascii_lowercase().as_str(),
+                            "win" | "windows" | "super" | "meta"
+                        ))
+            );
+            if !is_switch_out {
+                return DangerVerdict::Refuse(reason.to_string());
+            }
+        }
+    }
+
+    // 3. Dangerous keyboard shortcuts always confirm.
+    if let Action::Key { key, modifiers } = action {
+        if let Some(why) = dangerous_shortcut_reason(key, modifiers) {
+            return DangerVerdict::Ask {
+                app: String::new(),
+                is_sentinel: true,
+                remember_app: false,
+                summary: format!("Confirm shortcut ({}): {why}", format_key_combo(key, modifiers)),
+                detail: json!({
+                    "kind": "dangerous_shortcut",
+                    "high_privilege": true,
+                    "action": one_line(action_desc, 200),
+                    "reason": why,
+                }),
+            };
+        }
+    }
+
+    // 4. Elevated Administrator window (UIPI blocks non-admin input on Windows).
+    if target.elevated {
+        let app_label = target
+            .window
+            .as_ref()
+            .map(|w| one_line(if w.app.is_empty() { &w.title } else { &w.app }, 80))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Administrator window".to_string());
+        return DangerVerdict::Ask {
+            app: String::new(),
+            is_sentinel: true,
+            remember_app: false,
+            summary: format!(
+                "Administrator window ({app_label}): {action_desc}. Windows may block automated input into \
+                 elevated apps — approve to continue or handle this step directly."
+            ),
+            detail: json!({
+                "kind": "elevated_window",
+                "high_privilege": true,
+                "app": app_label,
+                "action": one_line(action_desc, 200),
+            }),
+        };
+    }
+
+    // 5. High-privilege system-administration tools (ask once per app per thread).
+    if let Some(w) = &target.window {
+        if let Some(warn) = sentinel_warning(&w.app, &w.exe) {
+            let app_norm = normalize_app_name(&w.app, &w.exe);
+            if app_norm.is_empty() || !allowed.act.contains(&app_norm) {
+                let Decision::Ask { app, summary, detail, .. } =
+                    build_ask(Kind::Act, &app_norm, &w.app, &w.exe, Some(w), Some(warn), action_desc)
+                else {
+                    unreachable!();
+                };
+                return DangerVerdict::Ask { app, is_sentinel: true, remember_app: true, summary, detail };
+            }
+        }
+    }
+
+    // 6. Irreversible / sensitive UI control right under the click or focus.
+    let triggers_control = matches!(
+        action,
+        Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Type { .. }
+            | Action::Key { .. }
+            | Action::ClickRef { .. }
+            | Action::SetValue { .. }
+    );
+    if triggers_control {
+        if let Some(why) = risky_control_reason(
+            target.control_role.as_deref(),
+            target.control_name.as_deref(),
+            target.is_password_field,
+        ) {
+            let app_label = target
+                .window
+                .as_ref()
+                .map(|w| one_line(if w.app.is_empty() { &w.title } else { &w.app }, 80))
+                .unwrap_or_default();
+            return DangerVerdict::Ask {
+                app: String::new(),
+                is_sentinel: true,
+                remember_app: false,
+                summary: format!("Confirm sensitive action: {why}"),
+                detail: json!({
+                    "kind": "risky_control",
+                    "high_privilege": true,
+                    "app": app_label,
+                    "control_role": target.control_role,
+                    "control_name": target.control_name,
+                    "action": one_line(action_desc, 200),
+                    "reason": why,
+                }),
+            };
+        }
+    }
+
+    DangerVerdict::Allow
 }
 
 fn build_ask(
@@ -568,17 +719,21 @@ mod tests {
     }
 
     #[test]
-    fn sentinel_apps_require_explicit_approval_even_in_full_auto_and_ignore_everywhere() {
-        let wt = win("w-wt", "wt", r"C:\WindowsApps\wt.exe", "Windows Terminal", 1003);
+    fn sentinel_admin_apps_require_explicit_approval_for_act_and_launch() {
+        let regedit = win("w-reg", "regedit", r"C:\Windows\regedit.exe", "Registry Editor", 1004);
         let mut allowed = AllowedApps { read_everywhere: true, act_everywhere: true, ..Default::default() };
 
-        // FullAuto + read_everywhere/act_everywhere still asks for Sentinel Read, Act, Launch!
-        for kind in [Kind::Read, Kind::Act, Kind::Launch] {
+        // Reading is smooth; Act and Launch on system-admin tools ask explicitly.
+        assert_eq!(
+            decide(true, FullAuto, false, Kind::Read, None, None, Some(&regedit), &[], &[], &allowed, "read"),
+            Decision::Allow
+        );
+        for kind in [Kind::Act, Kind::Launch] {
             let decision =
-                decide(true, FullAuto, false, kind, None, None, Some(&wt), &[], &[], &allowed, "run");
+                decide(true, FullAuto, false, kind, None, None, Some(&regedit), &[], &[], &allowed, "run");
             match decision {
                 Decision::Ask { app, sentinel, summary, detail } => {
-                    assert_eq!(app, "wt");
+                    assert_eq!(app, "regedit");
                     assert!(sentinel.is_some(), "expected sentinel warning for {kind:?}");
                     assert!(summary.contains("High-privilege app"), "{summary}");
                     assert_eq!(detail["high_privilege"], json!(true));
@@ -590,102 +745,139 @@ mod tests {
 
         // Approving a Sentinel with `everywhere = true` NEVER sets `act_everywhere` or `read_everywhere`.
         let mut fresh = AllowedApps::default();
-        assert!(fresh.allow(Kind::Act, "wt.exe", true, true));
+        assert!(fresh.allow(Kind::Act, "regedit.exe", true, true));
         assert!(!fresh.act_everywhere);
         assert!(!fresh.read_everywhere);
-        assert!(fresh.act.contains("wt"));
+        assert!(fresh.act.contains("regedit"));
 
-        // Explicit per-app Read approval allows Read but NOT Act/Launch.
-        allowed.allow(Kind::Read, "wt", true, true);
+        // Explicit per-app Act approval allows Act and Launch for THAT admin tool only.
+        allowed.allow(Kind::Act, "regedit", true, true);
         assert_eq!(
-            decide(true, FullAuto, false, Kind::Read, None, None, Some(&wt), &[], &[], &allowed, "read"),
-            Decision::Allow
-        );
-        assert!(matches!(
-            decide(true, FullAuto, false, Kind::Act, None, None, Some(&wt), &[], &[], &allowed, "act"),
-            Decision::Ask { .. }
-        ));
-        assert!(matches!(
-            decide(true, FullAuto, false, Kind::Launch, Some("wt"), None, None, &[], &[], &allowed, "launch"),
-            Decision::Ask { .. }
-        ));
-
-        // Explicit per-app Act approval allows Read, Act, and Launch for THAT Sentinel app only.
-        allowed.allow(Kind::Act, "wt", true, true);
-        assert_eq!(
-            decide(true, Ask, false, Kind::Act, None, None, Some(&wt), &[], &[], &allowed, "act"),
+            decide(true, Ask, false, Kind::Act, None, None, Some(&regedit), &[], &[], &allowed, "act"),
             Decision::Allow
         );
         assert_eq!(
-            decide(true, Ask, false, Kind::Launch, Some("wt"), None, None, &[], &[], &allowed, "launch"),
+            decide(true, Ask, false, Kind::Launch, Some("regedit"), None, None, &[], &[], &allowed, "launch"),
             Decision::Allow
         );
-        // Another Sentinel app (e.g. PowerShell) STILL requires its own explicit approval.
-        let pwsh = win("w-ps", "powershell", "powershell.exe", "PowerShell", 1004);
+        // Another admin tool (e.g. Task Manager) STILL requires its own explicit approval.
+        let taskmgr = win("w-tm", "taskmgr", "taskmgr.exe", "Task Manager", 1005);
         assert!(matches!(
-            decide(true, FullAuto, false, Kind::Act, None, None, Some(&pwsh), &[], &[], &allowed, "act"),
-            Decision::Ask { app, sentinel: Some(_), .. } if app == "powershell"
+            decide(true, FullAuto, false, Kind::Act, None, None, Some(&taskmgr), &[], &[], &allowed, "act"),
+            Decision::Ask { app, sentinel: Some(_), .. } if app == "taskmgr"
         ));
     }
 
     #[test]
-    fn ordinary_app_approval_caching_and_persistence() {
+    fn ordinary_apps_run_smoothly_and_danger_gate_catches_risky_targets() {
         let calc = win("w1", "Calculator", "calc.exe", "Calculator", 1001);
-        let mut allowed = AllowedApps::default();
+        let explorer = win("w-exp", "explorer", "explorer.exe", "Taskbar", 1002);
+        let allowed = AllowedApps::default();
 
-        // Ordinary app asks in Ask mode, auto-allows in FullAuto.
-        assert!(matches!(
-            decide(true, Ask, false, Kind::Read, None, None, Some(&calc), &[], &[], &allowed, "Read calc"),
-            Decision::Ask { app, sentinel: None, .. } if app == "calculator"
-        ));
-        assert_eq!(
-            decide(true, FullAuto, false, Kind::Act, None, None, Some(&calc), &[], &[], &allowed, "Act calc"),
-            Decision::Allow
-        );
-
-        // Allow Read on calculator -> Read allowed, Act still asks.
-        assert!(allowed.allow(Kind::Read, "Calculator.exe", false, false));
+        // Ordinary apps and desktop shell/taskbar run smoothly even in Ask mode.
         assert_eq!(
             decide(true, Ask, false, Kind::Read, None, None, Some(&calc), &[], &[], &allowed, "Read calc"),
             Decision::Allow
         );
-        assert!(matches!(
-            decide(true, Ask, false, Kind::Act, None, None, Some(&calc), &[], &[], &allowed, "Act calc"),
-            Decision::Ask { .. }
-        ));
-
-        // Allow Act on calculator -> both Read and Act allowed.
-        assert!(allowed.allow(Kind::Act, "calculator", false, false));
         assert_eq!(
             decide(true, Ask, false, Kind::Act, None, None, Some(&calc), &[], &[], &allowed, "Act calc"),
             Decision::Allow
         );
-        assert_eq!(allowed.approved_list(), vec!["calculator".to_string()]);
+        assert_eq!(
+            decide(
+                true,
+                Ask,
+                false,
+                Kind::Act,
+                None,
+                None,
+                Some(&explorer),
+                &[],
+                &[],
+                &allowed,
+                "Click taskbar"
+            ),
+            Decision::Allow
+        );
+
+        // Danger gate catches UAC/secure prompts, elevated windows, dangerous shortcuts, and risky buttons.
+        let uac = PointTarget { secure_prompt: true, ..Default::default() };
+        assert!(matches!(
+            decide_danger(
+                &uac,
+                &Action::Click { x: 10, y: 10, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+                &allowed,
+                "click"
+            ),
+            DangerVerdict::Ask { remember_app: false, .. }
+        ));
+
+        let elevated = PointTarget { window: Some(calc.clone()), elevated: true, ..Default::default() };
+        assert!(matches!(
+            decide_danger(&elevated, &Action::Type { text: "hi".into() }, &[], &[], &allowed, "type"),
+            DangerVerdict::Ask { remember_app: false, .. }
+        ));
+
+        let safe_target = PointTarget {
+            window: Some(calc.clone()),
+            control_role: Some("button".into()),
+            control_name: Some("Seven".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_danger(
+                &safe_target,
+                &Action::Click { x: 10, y: 10, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+                &allowed,
+                "click"
+            ),
+            DangerVerdict::Allow
+        );
+        assert!(matches!(
+            decide_danger(
+                &safe_target,
+                &Action::Key { key: "Delete".into(), modifiers: vec!["shift".into()] },
+                &[],
+                &[],
+                &allowed,
+                "key"
+            ),
+            DangerVerdict::Ask { remember_app: false, .. }
+        ));
+
+        let delete_btn = PointTarget {
+            window: Some(calc.clone()),
+            control_role: Some("button".into()),
+            control_name: Some("Delete account".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            decide_danger(
+                &delete_btn,
+                &Action::Click { x: 10, y: 10, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+                &allowed,
+                "click"
+            ),
+            DangerVerdict::Ask { remember_app: false, .. }
+        ));
 
         // Persistence round-trip.
+        let mut persist = AllowedApps::default();
+        assert!(persist.allow(Kind::Act, "regedit.exe", false, true));
+        assert_eq!(persist.approved_list(), vec!["regedit".to_string()]);
         let dir = std::env::temp_dir().join(format!("octet-computer-rules-{}", octet_core::new_id()));
         let file = dir.join("computer-allowed.json");
         assert_eq!(AllowedApps::load(&file), AllowedApps::default());
-        allowed.save(&file).unwrap();
-        assert_eq!(AllowedApps::load(&file), allowed);
-
-        // Revoke single app.
-        assert!(allowed.revoke_app("Calculator.exe"));
-        assert!(!allowed.revoke_app("Calculator.exe"));
-        assert!(allowed.approved_list().is_empty());
-
-        // Ordinary `everywhere` sets act_everywhere and revoke_all clears it.
-        assert!(allowed.allow(Kind::Act, "calculator", true, false));
-        assert!(allowed.act_everywhere);
-        let other = win("w2", "Notepad", "notepad.exe", "Untitled", 1005);
-        assert_eq!(
-            decide(true, Ask, false, Kind::Act, None, None, Some(&other), &[], &[], &allowed, "act"),
-            Decision::Allow
-        );
-        assert!(allowed.revoke_all());
-        assert!(!allowed.act_everywhere);
-        assert!(!allowed.revoke_all());
-
+        persist.save(&file).unwrap();
+        assert_eq!(AllowedApps::load(&file), persist);
+        assert!(persist.revoke_app("regedit.exe"));
+        assert!(!persist.revoke_app("regedit.exe"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

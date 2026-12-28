@@ -4551,7 +4551,18 @@ pub enum Response {
         text: String,
         #[serde(default)]
         error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<ToolImage>,
     },
+}
+
+/// Optional inline image returned by an AI tool (such as a Computer Use
+/// screenshot), forwarded as an MCP `image` content block so models can see the
+/// screen immediately without a second file-read tool call.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolImage {
+    pub mime: String,
+    pub data: String,
 }
 
 /// What Octet's own self-updater is doing right now (`OctetUpdateStatus::phase`).
@@ -10315,7 +10326,12 @@ mod tests {
             Response::ComputerStatus(status.clone()),
             Response::ComputerWindows { windows: vec![window.clone()] },
             Response::ComputerState(state.clone()),
-            Response::ComputerTool { text: "Clicked button.".into(), error: false },
+            Response::ComputerTool { text: "Clicked button.".into(), error: false, image: None },
+            Response::ComputerTool {
+                text: "Captured screenshot.".into(),
+                error: false,
+                image: Some(ToolImage { mime: "image/png".into(), data: "iVBORw0=".into() }),
+            },
         ];
         for resp in responses {
             let serialized = written(&resp);

@@ -249,7 +249,11 @@ pub(crate) async fn run(cwd: &Path, input: &Value, cancel: &Cancel, held: Option
         End::Exited(code) => {
             let code_text =
                 code.map(|code| code.to_string()).unwrap_or_else(|| "none (it was stopped)".into());
-            Outcome { output: format!("Exit code: {code_text}\n{body}"), is_error: code != Some(0) }
+            Outcome {
+                output: format!("Exit code: {code_text}\n{body}"),
+                is_error: code != Some(0),
+                image: None,
+            }
         }
         End::TimedOut => Outcome::error(format!(
             "The command was stopped: it was still running after {seconds} seconds.\n{body}"

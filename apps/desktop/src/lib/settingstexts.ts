@@ -392,42 +392,29 @@ export const SECRETS_TEXTS = table("secrets", {
 
 export const COMPUTER = table("computer", {
   enabled: {
-    title: "Allow AI threads to control desktop apps",
+    title: "Allow AI threads to use this computer",
     about:
-      "Off by default. When on, an AI thread asks your permission per app before reading or controlling its windows. Octet itself, password managers, and system security prompts are permanently excluded.",
+      "Off by default. When on, an AI thread can see your whole screen and use your mouse and keyboard directly—asking you only for admin/UAC prompts, system-admin tools, or dangerous actions. Press Escape or use your mouse/keyboard to pause at any time.",
     needs: COMPUTER_CAP,
-    words: "computer use desktop screen mouse keyboard gui automation",
-  },
-  mode: {
-    title: "Default isolation mode",
-    about:
-      "Choose whether approved apps run on your desktop, in an isolated virtual desktop, or in a sandboxed desktop backend.",
-    needs: COMPUTER_CAP,
-    words: "scoped virtual desktop sandbox isolation",
+    words: "computer use desktop whole screen mouse keyboard gui automation",
   },
   remote: {
     title: "Allow remote control through Octet Connect",
     about:
-      "Off by default. Let your other full-access devices watch and take over Computer Use on this computer. Emergency stop and pause always remain available.",
+      "Off by default. Let your other full-access devices watch and control Computer Use on this computer. Emergency stop and pause always remain available.",
     needs: COMPUTER_CAP,
     words: "remote connect phone watch take over",
   },
   excludedApps: {
     title: "Extra excluded apps",
     about:
-      "App names that Computer Use may never see or control, in addition to Octet, password managers, and system security prompts.",
+      "App names to black out of screenshots and block from input, in addition to password managers and Octet itself.",
     needs: COMPUTER_CAP,
-    words: "blocklist exclude ignore private apps",
+    words: "blocklist exclude ignore private apps mask",
   },
   readiness: {
     title: "Platform readiness and permissions",
-    about: "What this computer supports for accessibility trees, window capture, input, and virtual desktops.",
-    heading: true,
-    needs: COMPUTER_CAP,
-  },
-  sandbox: {
-    title: "Isolated desktop and sandbox",
-    about: "Start or stop an isolated virtual desktop or sandbox backend on this computer.",
+    about: "What this computer supports for whole-screen capture, input, and accessibility.",
     heading: true,
     needs: COMPUTER_CAP,
   },

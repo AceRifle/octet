@@ -70,11 +70,27 @@ import {
 
 export function ComputerBanner({ drags }: { drags?: ReturnType<typeof dragRegion> }) {
   const alert = useStore((state) => state.computerAlert);
+  const pausedThread = useStore((state) => {
+    if (state.computerAlert?.active) return null;
+    for (const [id, entry] of Object.entries(state.computers)) {
+      if (entry.state?.holder === "paused") return id;
+    }
+    return null;
+  });
+  const pausedReason = useStore((state) =>
+    pausedThread !== null ? (state.computers[pausedThread]?.state?.paused_reason ?? null) : null,
+  );
+  const pausedMachineId = useStore((state) => (pausedThread !== null ? (state.home[pausedThread] ?? null) : null));
   const rights = useStore((state) => state.connect?.rights ?? null);
-  const machine = useStore((state) => (alert?.machine ? state.machines[alert.machine] : undefined));
+  const machineId = alert?.active ? (alert.machine ?? null) : pausedMachineId;
+  const machine = useStore((state) => (machineId !== null ? state.machines[machineId] : undefined));
   const banner = computerBanner(alert);
-  if (!banner.visible) return null;
-  const thread = banner.thread;
+
+  const isPaused = !banner.visible && pausedThread !== null;
+  if (!banner.visible && !isPaused) return null;
+
+  const thread = banner.visible ? banner.thread : pausedThread;
+  const isRemote = machineId !== null || !atTheComputer();
   const canStop = machine !== undefined ? offeredFor(machine, rights).change : atTheComputer() || rights !== "look";
   const openPane = () => {
     if (thread === null) return;
@@ -85,23 +101,42 @@ export function ComputerBanner({ drags }: { drags?: ReturnType<typeof dragRegion
     selectThread(thread);
     showComputer(true);
   };
+
+  const title = isPaused ? "Computer Use paused" : banner.title;
+  const detail = isPaused
+    ? pausedReason || "Paused. Click Resume to let the AI continue on your screen, or Emergency stop to cancel."
+    : banner.detail;
+
   return (
     <div className="banner banner-computer" role="alert" {...(drags ?? {})}>
       <Icon name="monitor" size={16} className="banner-computer-icon" />
       <div className="banner-text banner-computer-text">
-        <strong className="banner-computer-title">{banner.title}</strong>
-        <span className="banner-computer-detail">{banner.detail}</span>
+        <strong className="banner-computer-title">{title}</strong>
+        <span className="banner-computer-detail">{detail}</span>
       </div>
       {thread !== null && (
         <div className="banner-computer-actions">
-          <Button size="small" onClick={openPane}>
-            Open
-          </Button>
+          {isRemote && (
+            <Button size="small" onClick={openPane}>
+              Open
+            </Button>
+          )}
           {canStop && (
             <>
-              <Button size="small" icon="pause" onClick={() => void controlComputer(thread, { action: "pause" })}>
-                Pause
-              </Button>
+              {isPaused ? (
+                <Button
+                  kind="primary"
+                  size="small"
+                  icon="play"
+                  onClick={() => void controlComputer(thread, { action: "hand_back" })}
+                >
+                  Resume
+                </Button>
+              ) : (
+                <Button size="small" icon="pause" onClick={() => void controlComputer(thread, { action: "pause" })}>
+                  Pause
+                </Button>
+              )}
               <Button
                 kind="danger"
                 size="small"

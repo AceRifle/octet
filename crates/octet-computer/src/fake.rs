@@ -1,15 +1,16 @@
 //! Deterministic in-memory desktop simulation (`FakeDriver`) for unit and
 //! integration tests.
 
-use crate::image::encode_rgba_png;
+use crate::image::{encode_rgba_png, mask_rgba_rects};
 use crate::policy::{
-    is_app_permanently_excluded, is_permanently_excluded, normalize_app_name, scale_coordinates,
+    is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded, normalize_app_name,
+    scale_coordinates, should_mask_in_screenshot,
 };
 use crate::sandbox::{build_docker_desktop_args, build_windows_sandbox_wsb};
 use crate::{
-    summarize_snapshot, Action, ActionOutcome, CapturedImage, Driver, KillReason, LaunchRequest,
-    LaunchResult, PlatformCapabilities, Rect, SandboxBackend, SandboxLaunch, SandboxState, SnapshotSource,
-    UiNode, WindowInfo, WindowSnapshot,
+    summarize_snapshot, Action, ActionOutcome, CapturedImage, DisplayInfo, Driver, KillReason, LaunchRequest,
+    LaunchResult, PlatformCapabilities, PointTarget, Rect, SandboxBackend, SandboxLaunch, SandboxState,
+    ScreenCapture, SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
 };
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -25,10 +26,13 @@ struct FakeWindow {
 }
 
 struct FakeState {
+    displays: Vec<DisplayInfo>,
     windows: Vec<FakeWindow>,
     last_capture_dims: HashMap<String, (u32, u32)>,
+    last_screen_capture: HashMap<String, (u32, u32, Rect)>,
     cursor: (i32, i32),
     pending_kill: Option<KillReason>,
+    simulated_target: Option<PointTarget>,
     sandbox: SandboxState,
     next_pid: u32,
     next_launch_id: u32,
@@ -161,6 +165,32 @@ impl FakeDriver {
                     actions: vec!["set_value".to_string()],
                 }],
             },
+            FakeWindow {
+                info: WindowInfo {
+                    id: "win-regedit".to_string(),
+                    app: "regedit".to_string(),
+                    exe: r"C:\Windows\regedit.exe".to_string(),
+                    title: "Registry Editor".to_string(),
+                    pid: 1004,
+                    bounds: Rect { x: 300, y: 200, width: 900, height: 600 },
+                    focused: false,
+                    minimized: false,
+                    virtual_desktop: false,
+                    scale_milli: 1000,
+                },
+                source: SnapshotSource::Accessibility,
+                nodes: vec![UiNode {
+                    ref_id: "e1".to_string(),
+                    role: "treeitem".to_string(),
+                    name: "HKEY_LOCAL_MACHINE".to_string(),
+                    value: None,
+                    enabled: true,
+                    checked: None,
+                    focused: true,
+                    bounds: Some(Rect { x: 320, y: 260, width: 220, height: 24 }),
+                    actions: vec!["select".to_string()],
+                }],
+            },
             // Permanently excluded windows kept in state to prove they are always
             // filtered from enumeration and refused on snapshot, screenshot, and act.
             FakeWindow {
@@ -226,10 +256,19 @@ impl FakeDriver {
         Self {
             own_pids,
             state: Mutex::new(FakeState {
+                displays: vec![DisplayInfo {
+                    id: "display:0".to_string(),
+                    name: "Primary display".to_string(),
+                    bounds: Rect { x: 0, y: 0, width: 1920, height: 1080 },
+                    primary: true,
+                    scale_milli: 1000,
+                }],
                 windows,
                 last_capture_dims: HashMap::new(),
+                last_screen_capture: HashMap::new(),
                 cursor: (10, 10),
                 pending_kill: None,
+                simulated_target: None,
                 sandbox: SandboxState {
                     active: false,
                     backend: None,
@@ -263,6 +302,12 @@ impl FakeDriver {
         self.state.lock().unwrap().cursor
     }
 
+    /// Override what `inspect_screen_target` reports (for testing UAC,
+    /// elevated windows, password fields, or risky UI buttons).
+    pub fn set_simulated_target(&self, target: Option<PointTarget>) {
+        self.state.lock().unwrap().simulated_target = target;
+    }
+
     /// Return all actions accepted by this fake driver in order.
     pub fn recorded_actions(&self) -> Vec<(String, Action)> {
         self.state.lock().unwrap().action_log.clone()
@@ -291,6 +336,10 @@ impl Driver for FakeDriver {
             missing_tools: Vec::new(),
             permissions_hint: None,
         }
+    }
+
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        Ok(self.state.lock().unwrap().displays.clone())
     }
 
     fn list_windows(&self, include_virtual: bool) -> Result<Vec<WindowInfo>> {
@@ -364,6 +413,87 @@ impl Driver for FakeDriver {
         let img = encode_rgba_png(&rgba, w, h, max_width)?;
         st.last_capture_dims.insert(window_id.to_string(), (img.width, img.height));
         Ok(img)
+    }
+
+    fn screenshot_screen(
+        &self,
+        display: Option<&str>,
+        max_width: u32,
+        _excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ScreenCapture> {
+        let mut st = self.state.lock().unwrap();
+        let disp = match display.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("primary") | Some("0") | Some("display:0") => st.displays[0].clone(),
+            Some(other) => st
+                .displays
+                .iter()
+                .find(|d| d.id.eq_ignore_ascii_case(other))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown display \"{other}\"."))?,
+        };
+        let w = disp.bounds.width.clamp(1, 2560);
+        let h = disp.bounds.height.clamp(1, 2560);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[idx] = 30;
+                rgba[idx + 1] = 40;
+                rgba[idx + 2] = 56;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let mask_rects: Vec<Rect> = st
+            .windows
+            .iter()
+            .filter(|win| !win.info.minimized && !win.info.virtual_desktop)
+            .filter(|win| should_mask_in_screenshot(&win.info, extra_excluded_apps))
+            .map(|win| win.info.bounds)
+            .collect();
+        let masked_windows = mask_rgba_rects(&mut rgba, w, h, (disp.bounds.x, disp.bounds.y), &mask_rects);
+        let img = encode_rgba_png(&rgba, w, h, max_width)?;
+        st.last_screen_capture.insert(disp.id.clone(), (img.width, img.height, disp.bounds));
+        st.last_screen_capture.insert("_latest".to_string(), (img.width, img.height, disp.bounds));
+        Ok(ScreenCapture { display: disp, image: img, masked_windows })
+    }
+
+    fn inspect_screen_target(&self, screen_point: Option<(i32, i32)>) -> PointTarget {
+        let st = self.state.lock().unwrap();
+        if let Some(ref custom) = st.simulated_target {
+            return custom.clone();
+        }
+        let hit_win = match screen_point {
+            Some((sx, sy)) => st.windows.iter().rev().find(|w| {
+                !w.info.minimized
+                    && !w.info.virtual_desktop
+                    && (w.info.bounds.x..w.info.bounds.x.saturating_add(w.info.bounds.width as i32))
+                        .contains(&sx)
+                    && (w.info.bounds.y..w.info.bounds.y.saturating_add(w.info.bounds.height as i32))
+                        .contains(&sy)
+            }),
+            None => st.windows.iter().find(|w| w.info.focused),
+        };
+        let Some(win) = hit_win else {
+            return PointTarget::default();
+        };
+        let hit_node = match screen_point {
+            Some((sx, sy)) => win.nodes.iter().find(|n| {
+                n.bounds.is_some_and(|b| {
+                    (b.x..b.x.saturating_add(b.width as i32)).contains(&sx)
+                        && (b.y..b.y.saturating_add(b.height as i32)).contains(&sy)
+                })
+            }),
+            None => win.nodes.iter().find(|n| n.focused),
+        };
+        PointTarget {
+            window: Some(win.info.clone()),
+            elevated: false,
+            secure_prompt: is_os_security_prompt(&win.info.app, &win.info.exe, &win.info.title),
+            control_role: hit_node.map(|n| n.role.clone()),
+            control_name: hit_node.map(|n| n.name.clone()),
+            is_password_field: false,
+        }
     }
 
     fn act(
@@ -571,6 +701,126 @@ impl Driver for FakeDriver {
         };
 
         st.action_log.push((window_id.to_string(), action.clone()));
+        Ok(outcome)
+    }
+
+    fn act_screen(
+        &self,
+        display: Option<&str>,
+        action: &Action,
+        excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ActionOutcome> {
+        let all_pids = self.all_excluded_pids(excluded_pids);
+        let mut st = self.state.lock().unwrap();
+        if let Some(reason) = st.pending_kill {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        let key = display.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+        let (img_w, img_h, bounds) = if let Some(ref k) = key {
+            st.last_screen_capture.get(k).copied().unwrap_or_else(|| {
+                let d = &st.displays[0];
+                (d.bounds.width, d.bounds.height, d.bounds)
+            })
+        } else if let Some(&entry) = st.last_screen_capture.get("_latest") {
+            entry
+        } else {
+            let d = &st.displays[0];
+            (d.bounds.width, d.bounds.height, d.bounds)
+        };
+
+        let check_pt = |windows: &[FakeWindow], sx: i32, sy: i32| -> Result<()> {
+            if let Some(win) = windows.iter().rev().find(|w| {
+                !w.info.minimized
+                    && !w.info.virtual_desktop
+                    && (w.info.bounds.x..w.info.bounds.x.saturating_add(w.info.bounds.width as i32))
+                        .contains(&sx)
+                    && (w.info.bounds.y..w.info.bounds.y.saturating_add(w.info.bounds.height as i32))
+                        .contains(&sy)
+            }) {
+                if let Some(reason) = is_permanently_excluded(&win.info, &all_pids, extra_excluded_apps) {
+                    bail!("Refusing pointer action because an excluded window covers ({sx}, {sy}): {reason}");
+                }
+            }
+            Ok(())
+        };
+
+        let outcome = match action {
+            Action::Click { x, y, button, count } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_pt(&st.windows, sx, sy)?;
+                st.cursor = (sx, sy);
+                let clicks = (*count).clamp(1, 3);
+                ActionOutcome {
+                    summary: format!("Clicked {button:?} ({clicks}x) at screen ({sx}, {sy})"),
+                    used_accessibility: false,
+                    settled_ms: 10,
+                }
+            }
+            Action::Move { x, y } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_pt(&st.windows, sx, sy)?;
+                st.cursor = (sx, sy);
+                ActionOutcome {
+                    summary: format!("Moved pointer to screen ({sx}, {sy})"),
+                    used_accessibility: false,
+                    settled_ms: 5,
+                }
+            }
+            Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &bounds)?;
+                let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &bounds)?;
+                check_pt(&st.windows, sx0, sy0)?;
+                check_pt(&st.windows, sx1, sy1)?;
+                st.cursor = (sx1, sy1);
+                ActionOutcome {
+                    summary: format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})"),
+                    used_accessibility: false,
+                    settled_ms: 15,
+                }
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_pt(&st.windows, sx, sy)?;
+                st.cursor = (sx, sy);
+                ActionOutcome {
+                    summary: format!("Scrolled ({dx}, {dy}) at screen ({sx}, {sy})"),
+                    used_accessibility: false,
+                    settled_ms: 10,
+                }
+            }
+            Action::Type { text } => {
+                if let Some(front) = st.windows.iter().find(|w| w.info.focused) {
+                    if let Some(reason) = is_permanently_excluded(&front.info, &all_pids, extra_excluded_apps)
+                    {
+                        bail!("Refusing keyboard input because an excluded window has focus: {reason}");
+                    }
+                }
+                ActionOutcome {
+                    summary: format!("Typed {} characters", text.chars().count()),
+                    used_accessibility: false,
+                    settled_ms: 10,
+                }
+            }
+            Action::Key { key, modifiers } => ActionOutcome {
+                summary: if modifiers.is_empty() {
+                    format!("Pressed key {key}")
+                } else {
+                    format!("Pressed {}+{key}", modifiers.join("+"))
+                },
+                used_accessibility: false,
+                settled_ms: 10,
+            },
+            Action::Focus
+            | Action::ClickRef { .. }
+            | Action::SetValue { .. }
+            | Action::ToggleRef { .. }
+            | Action::SelectRef { .. } => {
+                bail!("Accessibility ref and focus actions require a `window` id.");
+            }
+        };
+
+        st.action_log.push(("screen".to_string(), action.clone()));
         Ok(outcome)
     }
 
@@ -886,5 +1136,58 @@ mod tests {
         // `.cargo/config.toml` sets OCTET_COMPUTER_DRIVER = "fake".
         let driver = crate::default_driver(vec![]);
         assert_eq!(driver.capabilities().os, "fake");
+    }
+
+    #[test]
+    fn whole_screen_capture_masks_excluded_and_scales_actions() {
+        let driver = FakeDriver::new(vec![]);
+        let displays = driver.list_displays().unwrap();
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0].id, "display:0");
+
+        // 1920x1080 downscaled to 960x540; win-1pass + win-winsec are masked out!
+        let cap = driver.screenshot_screen(None, 960, &[], &[]).unwrap();
+        assert_eq!(cap.image.width, 960);
+        assert_eq!(cap.image.height, 540);
+        assert!(cap.masked_windows >= 2, "expected password manager and security prompt masked");
+        assert!(cap.image.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Click at (750, 450) in 960x540 -> (1500, 900) on 1920x1080 (outside excluded windows).
+        let out = driver
+            .act_screen(
+                None,
+                &Action::Click { x: 750, y: 450, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(!out.used_accessibility);
+        assert_eq!(driver.cursor(), (1500, 900));
+
+        // Clicking inside Octet's own window (50..1150, 50..810) -> (480, 270) must be refused.
+        assert!(driver
+            .act_screen(
+                None,
+                &Action::Click { x: 480, y: 270, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+            )
+            .is_err());
+
+        // Clicking inside Windows Security bounds (400..860, 300..640) -> (250, 200) must also fail.
+        assert!(driver
+            .act_screen(
+                None,
+                &Action::Click { x: 250, y: 200, button: MouseButton::Left, count: 1 },
+                &[],
+                &[],
+            )
+            .is_err());
+
+        // Global shortcut without a window works smoothly.
+        let key_out = driver
+            .act_screen(None, &Action::Key { key: "r".into(), modifiers: vec!["win".into()] }, &[], &[])
+            .unwrap();
+        assert!(key_out.summary.contains("win+r"));
     }
 }

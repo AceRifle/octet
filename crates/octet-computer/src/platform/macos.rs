@@ -2,13 +2,17 @@
 //! (`CoreFoundation`, `CoreGraphics`, `ApplicationServices`) plus
 //! `/usr/sbin/screencapture` and `/usr/bin/open`.
 
-use crate::image::reencode_png_capped;
-use crate::policy::{is_app_permanently_excluded, is_permanently_excluded, scale_coordinates};
+use crate::image::{reencode_png_capped, reencode_png_with_masks};
+use crate::policy::{
+    is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded, scale_coordinates,
+    should_mask_in_screenshot,
+};
+use crate::safety::EVENT_TAG;
 use crate::sandbox::{build_docker_desktop_args, detect_docker};
 use crate::{
-    summarize_snapshot, Action, ActionOutcome, CapturedImage, Driver, KillReason, LaunchRequest,
-    LaunchResult, MouseButton, PlatformCapabilities, Rect, SandboxBackend, SandboxLaunch, SandboxState,
-    SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
+    summarize_snapshot, Action, ActionOutcome, CapturedImage, DisplayInfo, Driver, KillReason, LaunchRequest,
+    LaunchResult, MouseButton, PlatformCapabilities, PointTarget, Rect, SandboxBackend, SandboxLaunch,
+    SandboxState, ScreenCapture, SnapshotSource, UiNode, WindowInfo, WindowSnapshot,
 };
 use anyhow::{bail, Context, Result};
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -17,6 +21,7 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
+use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField, KeyCode,
     ScrollEventUnit,
@@ -240,6 +245,7 @@ pub struct MacosDriver {
     own_pids: Vec<u32>,
     ax_cache: Mutex<HashMap<String, HashMap<String, AxElement>>>,
     last_capture_dims: Mutex<HashMap<String, (u32, u32)>>,
+    last_screen_capture: Mutex<HashMap<String, (u32, u32, Rect)>>,
     sandbox: Mutex<MacosSandboxRuntime>,
 }
 
@@ -249,6 +255,7 @@ impl MacosDriver {
             own_pids,
             ax_cache: Mutex::new(HashMap::new()),
             last_capture_dims: Mutex::new(HashMap::new()),
+            last_screen_capture: Mutex::new(HashMap::new()),
             sandbox: Mutex::new(MacosSandboxRuntime {
                 state: SandboxState {
                     active: false,
@@ -334,6 +341,82 @@ impl MacosDriver {
             .find(|w| w.id == window_id)
             .ok_or_else(|| anyhow::anyhow!("window not found or not on screen: {window_id}"))?;
         Ok((wid, win))
+    }
+
+    fn enumerate_displays(&self) -> Vec<(u32, DisplayInfo)> {
+        let ids = CGDisplay::active_displays().unwrap_or_else(|_| vec![CGDisplay::main().id]);
+        let main_id = CGDisplay::main().id;
+        let mut out = Vec::new();
+        for (idx, cg_id) in ids.into_iter().enumerate() {
+            let d = CGDisplay::new(cg_id);
+            let b = d.bounds();
+            let w = b.size.width.round().max(1.0) as u32;
+            let h = b.size.height.round().max(1.0) as u32;
+            let primary = cg_id == main_id;
+            out.push((
+                (idx + 1) as u32,
+                DisplayInfo {
+                    id: format!("display:{idx}"),
+                    name: if primary {
+                        "Primary display".to_string()
+                    } else {
+                        format!("Display {}", idx + 1)
+                    },
+                    bounds: Rect {
+                        x: b.origin.x.round() as i32,
+                        y: b.origin.y.round() as i32,
+                        width: w,
+                        height: h,
+                    },
+                    primary,
+                    scale_milli: 1000,
+                },
+            ));
+        }
+        out.sort_by(|a, b| b.1.primary.cmp(&a.1.primary));
+        for (i, (_, info)) in out.iter_mut().enumerate() {
+            info.id = format!("display:{i}");
+            if !info.primary {
+                info.name = format!("Display {}", i + 1);
+            }
+        }
+        out
+    }
+
+    fn resolve_display(&self, display: Option<&str>) -> Result<(Option<u32>, DisplayInfo)> {
+        let displays = self.enumerate_displays();
+        let Some(raw) = display.map(str::trim).filter(|s| !s.is_empty()) else {
+            let (cg_idx, info) = displays
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no active macOS display found"))?;
+            return Ok((Some(cg_idx), info));
+        };
+        let lower = raw.to_ascii_lowercase();
+        if lower == "primary" || lower == "main" {
+            let (cg_idx, info) = displays
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no active macOS display found"))?;
+            return Ok((Some(cg_idx), info));
+        }
+        if let Some((cg_idx, info)) = displays.iter().find(|(_, d)| d.id.eq_ignore_ascii_case(&lower)) {
+            return Ok((Some(*cg_idx), info.clone()));
+        }
+        if let Ok(idx) = lower.parse::<usize>() {
+            if let Some((cg_idx, info)) = displays.get(idx) {
+                return Ok((Some(*cg_idx), info.clone()));
+            }
+        }
+        bail!("Unknown display \"{raw}\".");
+    }
+
+    fn collect_masked_rects(&self, extra_excluded: &[String]) -> Vec<Rect> {
+        self.enumerate_all_windows()
+            .into_iter()
+            .filter(|w| should_mask_in_screenshot(w, extra_excluded))
+            .map(|w| w.bounds)
+            .collect()
     }
 
     fn check_point_not_occluded_by_excluded(
@@ -546,6 +629,10 @@ impl Driver for MacosDriver {
         }
     }
 
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+        Ok(self.enumerate_displays().into_iter().map(|(_, d)| d).collect())
+    }
+
     fn list_windows(&self, _include_virtual: bool) -> Result<Vec<WindowInfo>> {
         Ok(self
             .enumerate_all_windows()
@@ -701,6 +788,57 @@ impl Driver for MacosDriver {
         let img = reencode_png_capped(&raw_png, max_width)?;
         self.last_capture_dims.lock().unwrap().insert(window_id.to_string(), (img.width, img.height));
         Ok(img)
+    }
+
+    fn screenshot_screen(
+        &self,
+        display: Option<&str>,
+        max_width: u32,
+        _excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ScreenCapture> {
+        let (cg_idx, disp) = self.resolve_display(display)?;
+        let mut mask_rects = self.collect_masked_rects(extra_excluded_apps);
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("octet-screen-{}-{seq}.png", std::process::id()));
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        cmd.args(["-x", "-C"]);
+        if let Some(d) = cg_idx {
+            cmd.args(["-D", &d.to_string()]);
+        }
+        cmd.arg(&tmp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let status = cmd.output().context("run /usr/sbin/screencapture")?;
+        let read_res = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        if !status.status.success() {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            bail!("screencapture failed (check Screen Recording permission): {}", stderr.trim());
+        }
+        let raw_png = read_res.context("read temporary screencapture PNG")?;
+        mask_rects.extend(self.collect_masked_rects(extra_excluded_apps));
+        let (img, masked_windows) = reencode_png_with_masks(&raw_png, max_width, &disp.bounds, &mask_rects)?;
+        {
+            let mut cache = self.last_screen_capture.lock().unwrap();
+            cache.insert(disp.id.clone(), (img.width, img.height, disp.bounds));
+            cache.insert("_latest".to_string(), (img.width, img.height, disp.bounds));
+        }
+        Ok(ScreenCapture { display: disp, image: img, masked_windows })
+    }
+
+    fn inspect_screen_target(&self, screen_point: Option<(i32, i32)>) -> PointTarget {
+        let wins = self.enumerate_all_windows();
+        let window = match screen_point {
+            Some((sx, sy)) => wins.into_iter().find(|w| {
+                let xr = w.bounds.x..w.bounds.x.saturating_add(w.bounds.width as i32);
+                let yr = w.bounds.y..w.bounds.y.saturating_add(w.bounds.height as i32);
+                xr.contains(&sx) && yr.contains(&sy)
+            }),
+            None => wins.into_iter().find(|w| w.focused),
+        };
+        let secure_prompt = window.as_ref().is_some_and(|w| is_os_security_prompt(&w.app, &w.exe, &w.title));
+        PointTarget { window, elevated: false, secure_prompt, ..Default::default() }
     }
 
     fn act(
@@ -957,6 +1095,207 @@ impl Driver for MacosDriver {
             | Action::SetValue { .. }
             | Action::ToggleRef { .. }
             | Action::SelectRef { .. } => unreachable!(),
+        };
+
+        thread::sleep(Duration::from_millis(SETTLE_MS));
+        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
+    }
+
+    fn act_screen(
+        &self,
+        display: Option<&str>,
+        action: &Action,
+        excluded_pids: &[u32],
+        extra_excluded_apps: &[String],
+    ) -> Result<ActionOutcome> {
+        if let Some(reason) = self.check_kill_switch(None) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        let all_pids = self.all_excluded_pids(excluded_pids);
+        let (img_w, img_h, bounds) = {
+            let cache = self.last_screen_capture.lock().unwrap();
+            let key = display.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+            if let Some(ref k) = key {
+                if let Some(&entry) = cache.get(k) {
+                    entry
+                } else {
+                    let (_, disp) = self.resolve_display(display)?;
+                    (disp.bounds.width, disp.bounds.height, disp.bounds)
+                }
+            } else if let Some(&entry) = cache.get("_latest") {
+                entry
+            } else {
+                let (_, disp) = self.resolve_display(None)?;
+                (disp.bounds.width, disp.bounds.height, disp.bounds)
+            }
+        };
+
+        let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| {
+            anyhow::anyhow!("failed to create CGEventSource (check Accessibility permission)")
+        })?;
+        let tag = EVENT_TAG as i64;
+        let check_screen_pt = |sx: i32, sy: i32| -> Result<()> {
+            self.check_point_not_occluded_by_excluded("", sx, sy, &all_pids, extra_excluded_apps)
+        };
+
+        let mut expected_cursor = None;
+        let summary = match action {
+            Action::Click { x, y, button, count } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_screen_pt(sx, sy)?;
+                let pt = CGPoint::new(sx as f64, sy as f64);
+                let (down_ty, up_ty, btn) = match button {
+                    MouseButton::Left => {
+                        (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left)
+                    }
+                    MouseButton::Right => {
+                        (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right)
+                    }
+                    MouseButton::Middle => {
+                        (CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, CGMouseButton::Center)
+                    }
+                };
+                let clicks = (*count).clamp(1, 3);
+                for n in 1..=clicks {
+                    let down = CGEvent::new_mouse_event(src.clone(), down_ty, pt, btn)
+                        .map_err(|_| anyhow::anyhow!("CGEvent mouse down failed"))?;
+                    down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, n as i64);
+                    down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                    down.post(CGEventTapLocation::HID);
+
+                    let up = CGEvent::new_mouse_event(src.clone(), up_ty, pt, btn)
+                        .map_err(|_| anyhow::anyhow!("CGEvent mouse up failed"))?;
+                    up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, n as i64);
+                    up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                    up.post(CGEventTapLocation::HID);
+                }
+                expected_cursor = Some((sx, sy));
+                format!("Clicked {button:?} ({clicks}x) at screen ({sx}, {sy})")
+            }
+            Action::Move { x, y } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_screen_pt(sx, sy)?;
+                let ev = CGEvent::new_mouse_event(
+                    src,
+                    CGEventType::MouseMoved,
+                    CGPoint::new(sx as f64, sy as f64),
+                    CGMouseButton::Left,
+                )
+                .map_err(|_| anyhow::anyhow!("CGEvent mouse move failed"))?;
+                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                ev.post(CGEventTapLocation::HID);
+                expected_cursor = Some((sx, sy));
+                format!("Moved pointer to screen ({sx}, {sy})")
+            }
+            Action::Drag { from_x, from_y, to_x, to_y, button } => {
+                let (sx0, sy0) = scale_coordinates(*from_x, *from_y, img_w, img_h, &bounds)?;
+                let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &bounds)?;
+                check_screen_pt(sx0, sy0)?;
+                check_screen_pt(sx1, sy1)?;
+                let (down_ty, drag_ty, up_ty, btn) = match button {
+                    MouseButton::Left => (
+                        CGEventType::LeftMouseDown,
+                        CGEventType::LeftMouseDragged,
+                        CGEventType::LeftMouseUp,
+                        CGMouseButton::Left,
+                    ),
+                    MouseButton::Right => (
+                        CGEventType::RightMouseDown,
+                        CGEventType::RightMouseDragged,
+                        CGEventType::RightMouseUp,
+                        CGMouseButton::Right,
+                    ),
+                    MouseButton::Middle => (
+                        CGEventType::OtherMouseDown,
+                        CGEventType::OtherMouseDragged,
+                        CGEventType::OtherMouseUp,
+                        CGMouseButton::Center,
+                    ),
+                };
+                let p0 = CGPoint::new(sx0 as f64, sy0 as f64);
+                let p1 = CGPoint::new(sx1 as f64, sy1 as f64);
+                for (ty, pt) in [(down_ty, p0), (drag_ty, p1), (up_ty, p1)] {
+                    let ev = CGEvent::new_mouse_event(src.clone(), ty, pt, btn)
+                        .map_err(|_| anyhow::anyhow!("CGEvent drag failed"))?;
+                    ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                    ev.post(CGEventTapLocation::HID);
+                    if ty == down_ty {
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                }
+                expected_cursor = Some((sx1, sy1));
+                format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
+            }
+            Action::Scroll { x, y, dx, dy } => {
+                let (sx, sy) = scale_coordinates(*x, *y, img_w, img_h, &bounds)?;
+                check_screen_pt(sx, sy)?;
+                let mv = CGEvent::new_mouse_event(
+                    src.clone(),
+                    CGEventType::MouseMoved,
+                    CGPoint::new(sx as f64, sy as f64),
+                    CGMouseButton::Left,
+                )
+                .map_err(|_| anyhow::anyhow!("CGEvent move failed"))?;
+                mv.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                mv.post(CGEventTapLocation::HID);
+                let sc = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, *dy, *dx, 0)
+                    .map_err(|_| anyhow::anyhow!("CGEvent scroll failed"))?;
+                sc.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                sc.post(CGEventTapLocation::HID);
+                expected_cursor = Some((sx, sy));
+                format!("Scrolled ({dx}, {dy}) at screen ({sx}, {sy})")
+            }
+            Action::Type { text } => {
+                if let Some(front) = self.enumerate_all_windows().into_iter().find(|w| w.focused) {
+                    if let Some(reason) = is_permanently_excluded(&front, &all_pids, extra_excluded_apps) {
+                        bail!("Refusing keyboard input because an excluded window has focus: {reason}");
+                    }
+                }
+                for ch in text.chars() {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let down = CGEvent::new_keyboard_event(src.clone(), 0, true)
+                        .map_err(|_| anyhow::anyhow!("CGEvent key down failed"))?;
+                    down.set_string(s);
+                    down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                    down.post(CGEventTapLocation::HID);
+                    let up = CGEvent::new_keyboard_event(src.clone(), 0, false)
+                        .map_err(|_| anyhow::anyhow!("CGEvent key up failed"))?;
+                    up.set_string(s);
+                    up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                    up.post(CGEventTapLocation::HID);
+                }
+                format!("Typed {} characters", text.chars().count())
+            }
+            Action::Key { key, modifiers } => {
+                let code = map_macos_key(key)?;
+                let flags = map_macos_flags(modifiers)?;
+                let down = CGEvent::new_keyboard_event(src.clone(), code, true)
+                    .map_err(|_| anyhow::anyhow!("CGEvent key down failed"))?;
+                down.set_flags(flags);
+                down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                down.post(CGEventTapLocation::HID);
+                let up = CGEvent::new_keyboard_event(src, code, false)
+                    .map_err(|_| anyhow::anyhow!("CGEvent key up failed"))?;
+                up.set_flags(flags);
+                up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                up.post(CGEventTapLocation::HID);
+                if modifiers.is_empty() {
+                    format!("Pressed key {key}")
+                } else {
+                    format!("Pressed {}+{key}", modifiers.join("+"))
+                }
+            }
+            Action::Focus
+            | Action::ClickRef { .. }
+            | Action::SetValue { .. }
+            | Action::ToggleRef { .. }
+            | Action::SelectRef { .. } => {
+                bail!("Accessibility ref and focus actions require a `window` id.");
+            }
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));

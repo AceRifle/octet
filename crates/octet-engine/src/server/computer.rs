@@ -84,6 +84,8 @@ pub(super) struct Computer {
     next_frame_seq: u64,
     /// Most recent image dimensions produced by `driver.screenshot` per window id.
     pub(super) last_capture_dims: HashMap<String, (u32, u32)>,
+    /// Most recent whole-screen capture `(img_w, img_h, display_bounds)` per display id (and `"_latest"`).
+    pub(super) last_screen_bounds: HashMap<String, (u32, u32, octet_computer::Rect)>,
     /// Most recent image dimensions handed to the AI per `(thread, window_id)`.
     pub(super) ai_shot_dims: HashMap<(String, String), (u32, u32)>,
     /// Cancellation flags for off-loop `computer_wait` polls per thread.
@@ -106,6 +108,7 @@ impl Computer {
             shots: 0,
             next_frame_seq: 0,
             last_capture_dims: HashMap::new(),
+            last_screen_bounds: HashMap::new(),
             ai_shot_dims: HashMap::new(),
             wait_cancels: HashMap::new(),
         }
@@ -167,6 +170,7 @@ pub(super) fn kill_reason_text(reason: KillReason) -> String {
         KillReason::UserMovedMouse { delta_px } => {
             format!("Paused because the mouse moved ({delta_px} px).")
         }
+        KillReason::UserInput => "Paused because you used the mouse or keyboard.".to_string(),
     }
 }
 
@@ -338,6 +342,17 @@ impl Engine {
         self.broadcast(&Notification::ComputerAlert { active, thread, app, message });
     }
 
+    /// Start or stop the OS tagged input monitor so hooks only run while AI
+    /// actively holds Computer Use control.
+    pub(super) fn computer_sync_input_monitor(&self) {
+        let ai_active = self.computer.lock.as_ref().is_some_and(|l| l.holder == ComputerHolder::Ai);
+        if ai_active {
+            self.computer.driver.begin_input_monitor();
+        } else {
+            self.computer.driver.end_input_monitor();
+        }
+    }
+
     /// Immediately pause an active AI lock due to a kill-switch trigger.
     pub(super) fn computer_pause_lock(&mut self, reason: String) {
         let Some(lock) = &mut self.computer.lock else { return };
@@ -349,6 +364,7 @@ impl Engine {
         lock.holder = ComputerHolder::Paused;
         lock.paused_reason = Some(reason.clone());
         lock.expected_cursor = None;
+        self.computer_sync_input_monitor();
         self.computer_cancel_waits(&thread);
         self.computer_broadcast_state(&thread);
         self.computer_broadcast_alert(false, Some(thread), app, Some(reason));
@@ -402,7 +418,6 @@ impl Engine {
                     .map(|w| w.id.clone())
             })
         };
-        let Some(window_id) = target_window else { return };
 
         let max_width = self
             .computer
@@ -421,21 +436,26 @@ impl Engine {
         let own_pids = self.computer_own_pids();
         let extra_excluded = self.settings.computer_excluded_apps.clone();
         let thread_owned = thread.to_string();
-        let win_id_for_work = window_id.clone();
 
         self.off_loop(
-            move || {
-                // Verify the window is not excluded by user settings before capturing.
-                if let Ok(wins) = driver.list_windows(true) {
-                    if let Some(w) = wins.iter().find(|w| w.id == win_id_for_work) {
-                        if let Some(reason) = is_permanently_excluded(w, &own_pids, &extra_excluded) {
-                            bail!("{reason}");
+            move || match target_window {
+                Some(win_id_for_work) if win_id_for_work != "screen" => {
+                    if let Ok(wins) = driver.list_windows(true) {
+                        if let Some(w) = wins.iter().find(|w| w.id == win_id_for_work) {
+                            if let Some(reason) = is_permanently_excluded(w, &own_pids, &extra_excluded) {
+                                bail!("{reason}");
+                            }
                         }
                     }
+                    let img = driver.screenshot(&win_id_for_work, max_width)?;
+                    let data = base64::engine::general_purpose::STANDARD.encode(&img.png_bytes);
+                    Ok((win_id_for_work, img.width, img.height, img.mime, data))
                 }
-                let img = driver.screenshot(&win_id_for_work, max_width)?;
-                let data = base64::engine::general_purpose::STANDARD.encode(&img.png_bytes);
-                Ok((win_id_for_work, img.width, img.height, img.mime, data))
+                _ => {
+                    let cap = driver.screenshot_screen(None, max_width, &own_pids, &extra_excluded)?;
+                    let data = base64::engine::general_purpose::STANDARD.encode(&cap.image.png_bytes);
+                    Ok(("screen".to_string(), cap.image.width, cap.image.height, cap.image.mime, data))
+                }
             },
             move |engine, produced| {
                 if let Some(follow) = engine.computer.followers.get_mut(&thread_owned) {
@@ -682,6 +702,7 @@ impl Engine {
                         });
                     }
                 }
+                self.computer_sync_input_monitor();
                 self.computer_broadcast_state(&thread);
                 self.computer_broadcast_alert(false, None, None, None);
             }
@@ -701,17 +722,18 @@ impl Engine {
                         lock.holder = ComputerHolder::Ai;
                         lock.paused_reason = None;
                         lock.expected_cursor = None;
-                        if let Some(win) = &lock.window {
-                            alert = Some(Notification::ComputerAlert {
-                                active: true,
-                                thread: Some(thread.clone()),
-                                app: Some(win.app.clone()),
-                                message: lock
-                                    .last_action
-                                    .clone()
-                                    .or_else(|| Some(format!("AI is controlling {}", win.app))),
-                            });
-                        }
+                        let app_name = lock.window.as_ref().map(|w| w.app.clone());
+                        alert = Some(Notification::ComputerAlert {
+                            active: true,
+                            thread: Some(thread.clone()),
+                            app: app_name.clone(),
+                            message: lock.last_action.clone().or_else(|| {
+                                Some(match app_name {
+                                    Some(a) => format!("AI is controlling {a}"),
+                                    None => "AI is using your screen".to_string(),
+                                })
+                            }),
+                        });
                     } else {
                         self.computer.lock = None;
                         alert = Some(Notification::ComputerAlert {
@@ -722,6 +744,7 @@ impl Engine {
                         });
                     }
                 }
+                self.computer_sync_input_monitor();
                 self.computer_broadcast_state(&thread);
                 if let Some(note) = alert {
                     self.broadcast(&note);
@@ -757,11 +780,13 @@ impl Engine {
                         None
                     }
                 };
+                self.computer_sync_input_monitor();
                 self.computer_broadcast_state(&thread);
                 self.computer_broadcast_alert(false, Some(thread.clone()), app, Some(reason));
             }
             ComputerControlAction::EmergencyStop => {
                 let prev_owner = self.computer.lock.take().map(|l| l.thread);
+                self.computer_sync_input_monitor();
                 self.computer_cancel_waits(&thread);
                 self.computer_deny_thread_questions(&thread);
                 if let Some(ref owner) = prev_owner {
@@ -873,7 +898,11 @@ impl Engine {
             reply,
             move || {
                 // Never log raw typed text.
-                let _outcome = driver.act(&window, &action, &own_pids, &extra_excluded)?;
+                if window == "screen" {
+                    let _outcome = driver.act_screen(None, &action, &own_pids, &extra_excluded)?;
+                } else {
+                    let _outcome = driver.act(&window, &action, &own_pids, &extra_excluded)?;
+                }
                 Ok(())
             },
             |_engine, res| {
@@ -976,6 +1005,7 @@ impl Engine {
             .is_some_and(|lock| lock.thread == thread && lock.holder != ComputerHolder::User);
         if release {
             self.computer.lock = None;
+            self.computer_sync_input_monitor();
             if self.threads.contains_key(thread) {
                 self.computer_broadcast_state(thread);
             }
@@ -994,6 +1024,7 @@ impl Engine {
             .is_some_and(|lock| lock.thread == thread && lock.holder == ComputerHolder::Ai);
         if release {
             self.computer.lock = None;
+            self.computer_sync_input_monitor();
             if self.threads.contains_key(thread) {
                 self.computer_broadcast_state(thread);
             }
@@ -1008,6 +1039,7 @@ impl Engine {
         self.computer_deny_thread_questions(thread);
         if self.computer.lock.as_ref().is_some_and(|lock| lock.thread == thread) {
             self.computer.lock = None;
+            self.computer_sync_input_monitor();
             self.computer_broadcast_state(thread);
             self.computer_broadcast_alert(false, None, None, None);
         }
@@ -1023,6 +1055,7 @@ impl Engine {
         self.computer_deny_thread_questions(thread);
         if self.computer.lock.as_ref().is_some_and(|lock| lock.thread == thread) {
             self.computer.lock = None;
+            self.computer_sync_input_monitor();
             self.computer_broadcast_alert(false, None, None, None);
         }
         let _ = std::fs::remove_file(self.paths.computer_allowed_file(thread));
@@ -1042,6 +1075,7 @@ impl Engine {
         if self.computer.lock.take().is_some() {
             self.computer_broadcast_alert(false, None, None, None);
         }
+        self.computer_sync_input_monitor();
         if self.computer.driver.sandbox_state().active {
             let _ = self.computer.driver.sandbox_stop();
         }
