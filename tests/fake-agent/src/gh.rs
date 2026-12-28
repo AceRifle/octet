@@ -53,7 +53,7 @@ pub fn run(folder: &Path, args: &[String]) -> i32 {
     if let Ok(mut calls) =
         std::fs::OpenOptions::new().create(true).append(true).open(folder.join("calls.txt"))
     {
-        let _ = writeln!(calls, "{}", args.join(" "));
+        let _ = calls.write_all(format!("{}\n", args.join(" ")).as_bytes());
     }
     let tail = |name: &str| {
         std::env::var(name).ok().map(|value| {
@@ -70,7 +70,7 @@ pub fn run(folder: &Path, args: &[String]) -> i32 {
     });
     if let Ok(mut env) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("env.jsonl"))
     {
-        let _ = writeln!(env, "{seen}");
+        let _ = env.write_all(format!("{seen}\n").as_bytes());
     }
     let logins: Option<Vec<serde_json::Value>> = std::fs::read_to_string(folder.join("logins.json"))
         .ok()
@@ -169,7 +169,7 @@ fn view(folder: &Path, args: &[String]) -> i32 {
     if let Ok(mut views) =
         std::fs::OpenOptions::new().create(true).append(true).open(folder.join("views.jsonl"))
     {
-        let _ = writeln!(views, "{seen}");
+        let _ = views.write_all(format!("{seen}\n").as_bytes());
     }
     if folder.join("pr-view-hang").exists() {
         if let Ok(me) = std::env::current_exe() {

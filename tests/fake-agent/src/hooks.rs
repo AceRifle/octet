@@ -275,7 +275,7 @@ pub fn note(args: &[String]) -> i32 {
     let _ = std::io::stdin().read_to_string(&mut input);
     if let Some(file) = args.get(1) {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-            let _ = writeln!(file, "{}", input.trim());
+            let _ = file.write_all(format!("{}\n", input.trim()).as_bytes());
         }
     }
     0

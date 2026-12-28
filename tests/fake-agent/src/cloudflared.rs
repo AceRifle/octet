@@ -229,7 +229,7 @@ fn hold_alive(folder: &Path) {
 
 fn append(file: &Path, line: &Value) {
     if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-        let _ = writeln!(out, "{line}");
+        let _ = out.write_all(format!("{line}\n").as_bytes());
     }
 }
 

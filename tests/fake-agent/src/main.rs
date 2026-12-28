@@ -3179,7 +3179,8 @@ mod agy {
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(home.join("agy-record.jsonl"))
         {
-            let _ = writeln!(file, "{entry}");
+            // One write for the whole line so concurrent runs do not mix lines.
+            let _ = file.write_all(format!("{entry}\n").as_bytes());
         }
     }
 

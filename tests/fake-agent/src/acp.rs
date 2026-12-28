@@ -213,7 +213,9 @@ fn record(entry: &Value) {
     if let Ok(mut file) =
         std::fs::OpenOptions::new().create(true).append(true).open(home.join("acp-record.jsonl"))
     {
-        let _ = writeln!(file, "{entry}");
+        // One write for the whole line: several runs write here at once
+        // (e.g. a catalog probe beside a thread) and must not mix their lines.
+        let _ = file.write_all(format!("{entry}\n").as_bytes());
     }
 }
 

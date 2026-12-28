@@ -156,7 +156,7 @@ fn handle(stream: TcpStream, record: &Mutex<String>) -> std::io::Result<()> {
             line["one_shot"] = json!(true);
         }
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(&*file) {
-            let _ = writeln!(out, "{line}");
+            let _ = out.write_all(format!("{line}\n").as_bytes());
         }
     }
     let path = request.path.split('?').next().unwrap_or_default();

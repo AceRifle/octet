@@ -45,7 +45,7 @@ pub fn run(folder: &Path, args: &[String]) -> i32 {
     if let Ok(mut calls) =
         std::fs::OpenOptions::new().create(true).append(true).open(folder.join("calls.jsonl"))
     {
-        let _ = writeln!(calls, "{}", json!(args));
+        let _ = calls.write_all(format!("{}\n", json!(args)).as_bytes());
     }
     let status = read(&folder.join("status.json")).unwrap_or_else(|| {
         json!({
