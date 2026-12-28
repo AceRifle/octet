@@ -860,10 +860,38 @@ async fn a_stream_follows_a_changing_page_and_settles_sharp(browser: Arc<Browser
     }
 
     // A frame not acknowledged holds the next one back.
+    // Right after round 2's sharp still, frames that arrive within `ECHO`
+    // are dropped as echoes and arm a recheck still; on a busy computer a
+    // compositor pause longer than `SETTLE` can hand out a sharp still first.
+    // Acknowledge any leading sharp stills and hold the first moving frame.
     let mut raw = tab.events();
-    eval(&tab, "go(1000)").await;
-    let held = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap();
-    assert!(!held.sharp);
+    eval(&tab, "go(5000)").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut leading_stills = 0u32;
+    let _held = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(left, stream.next())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no moving frame within 5 s to hold ({leading_stills} still(s) came first, \
+                     {} dropped, {} looks)",
+                    stream.dropped(),
+                    stream.looks()
+                )
+            })
+            .unwrap();
+        if !frame.sharp {
+            break frame;
+        }
+        leading_stills += 1;
+        stream.ack();
+    };
+    if leading_stills > 0 {
+        println!("stream: {leading_stills} still(s) came before the held moving frame");
+    }
+    // Keep the page animating for at least the full second we hold the frame.
+    eval(&tab, "until = Math.max(until, performance.now() + 1500); if (ended) go(1500); 1").await;
     // Count only what comes after the frame handed out.
     while raw.try_recv().is_ok() {}
     tokio::time::sleep(Duration::from_millis(1000)).await;

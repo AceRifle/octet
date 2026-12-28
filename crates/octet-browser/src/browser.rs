@@ -1693,13 +1693,22 @@ impl Shared {
                     frame["urlFragment"].as_str().unwrap_or_default()
                 );
                 let url = url.as_str();
+                let bfcache = params["type"] == "BackForwardCacheRestore";
                 // A new page in a crashed tab: it is whole again.
                 if frame.get("parentId").is_none() {
                     if let Some(target) = self.main_frame(event, frame["id"].as_str()) {
                         let mut state = self.state.lock().unwrap();
+                        let sites = State::scope_of(&state, &target)
+                            .map(|scope| state.compartments.sites_for(&scope))
+                            .unwrap_or_default();
+                        let address_ok = address::allowed(url);
+                        // A page restored from the back-forward cache skips
+                        // `Fetch.requestPaused`, so a site disallowed since
+                        // it was first visited is caught and undone here.
+                        let site_blocked = bfcache && address_ok && !sites.allows(url);
                         if let Some(tab) = state.tabs.get_mut(&target) {
                             tab.pages += 1;
-                            if address::allowed(url) {
+                            if address_ok && !site_blocked {
                                 tab.allowed_at = Some(url.to_string());
                             }
                         }
@@ -1711,17 +1720,35 @@ impl Shared {
                         if let Some(info) = revived {
                             state.tell(TabEvent::Changed(info));
                         }
-                    }
-                }
-                if frame.get("parentId").is_none() && !address::allowed(url) {
-                    if let (Some(target), Some(session)) =
-                        (self.main_frame(event, frame["id"].as_str()), event.session.clone())
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        let was_at = state.tabs.get(&target).and_then(|tab| tab.allowed_at.clone());
-                        state.tell(TabEvent::Refused { tab: TabId(target), url: url.to_string() });
-                        drop(state);
-                        undo(connection.clone(), session, was_at);
+                        if !address_ok {
+                            let was_at = state.tabs.get(&target).and_then(|tab| tab.allowed_at.clone());
+                            state.tell(TabEvent::Refused { tab: TabId(target), url: url.to_string() });
+                            drop(state);
+                            if let Some(session) = event.session.clone() {
+                                undo(connection.clone(), session, was_at, None);
+                            }
+                        } else if site_blocked {
+                            let site = address::site(url).unwrap_or_default();
+                            let shown = crate::page::one_line(url, 300);
+                            let was_at = state.tabs.get(&target).and_then(|tab| tab.allowed_at.clone());
+                            if let Some(tab) = state.tabs.get_mut(&target) {
+                                tab.page.gate_stopped(
+                                    None,
+                                    &format!(
+                                        "Octet stopped the tab going to {shown}: the site {site} is not allowed yet."
+                                    ),
+                                );
+                            }
+                            state.tell(TabEvent::NotAllowed {
+                                tab: TabId(target),
+                                url: url.to_string(),
+                                site,
+                            });
+                            drop(state);
+                            if let Some(session) = event.session.clone() {
+                                undo(connection.clone(), session, was_at, Some(sites));
+                            }
+                        }
                     }
                 }
             }
@@ -1862,7 +1889,8 @@ impl Shared {
 /// With no such address, to the last page of its history Octet would open,
 /// or to the empty page. On a thread of its own: the reading thread must
 /// not wait.
-fn undo(connection: Connection, session: String, was_at: Option<String>) {
+fn undo(connection: Connection, session: String, was_at: Option<String>, sites: Option<Sites>) {
+    let ok = move |url: &str| address::allowed(url) && sites.as_ref().is_none_or(|sites| sites.allows(url));
     std::thread::spawn(move || {
         let session = Some(session.as_str());
         if let Ok(history) = connection.call_blocking(session, "Page.getNavigationHistory", json!({})) {
@@ -1871,13 +1899,28 @@ fn undo(connection: Connection, session: String, was_at: Option<String>) {
             // Taken back already: the browser may tell of one page it turns
             // away more than once, and an undo that finds the tab back where
             // it was would take it one page further.
-            if entries.get(current).and_then(|entry| entry["url"].as_str()).is_some_and(address::allowed) {
+            if entries.get(current).and_then(|entry| entry["url"].as_str()).is_some_and(&ok) {
                 return;
+            }
+            // A back-forward cache restore stepped backward from `was_at`:
+            // the page we left is then the next entry in history, not an
+            // earlier one.
+            if let Some(was) = was_at.as_deref().filter(|was| ok(was)) {
+                if let Some(next) =
+                    entries.get(current.saturating_add(1)).filter(|entry| entry["url"].as_str() == Some(was))
+                {
+                    let _ = connection.call_blocking(
+                        session,
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": next["id"] }),
+                    );
+                    return;
+                }
             }
             let earlier = entries[..current.min(entries.len())]
                 .iter()
                 .rev()
-                .find(|entry| entry["url"].as_str().is_some_and(address::allowed));
+                .find(|entry| entry["url"].as_str().is_some_and(&ok));
             // The page turned away took the place of the one it left: that
             // one is not in the history, and the earlier page is not where
             // the tab was.
@@ -1891,7 +1934,7 @@ fn undo(connection: Connection, session: String, was_at: Option<String>) {
                 return;
             }
         }
-        let to = was_at.unwrap_or_else(|| "about:blank".to_string());
+        let to = was_at.filter(|was| ok(was)).unwrap_or_else(|| "about:blank".to_string());
         let _ = connection.call_blocking(session, "Page.navigate", json!({ "url": to }));
     });
 }
@@ -2393,6 +2436,13 @@ impl Tab {
                 .into(),
             ));
         };
+        // Check the target entry before navigating: a page restored from the
+        // back-forward cache (including `Cache-Control: no-store` pages under
+        // newer Chrome BFCache rules) skips `Fetch.requestPaused`.
+        if let Some(url) = entry["url"].as_str().filter(|url| !url.is_empty()) {
+            address::check(url).map_err(Error::Refused)?;
+            not_allowed(&self.shared.sites_of_tab(&self.id, &self.compartment), url)?;
+        }
         let mut events = self.events();
         let mut stops = self.shared.tab_events();
         let mut halts = self.shared.tab_events();
@@ -2469,7 +2519,7 @@ impl Tab {
         let waiting = async {
             loop {
                 let event = tokio::select! {
-                    event = events.recv() => event,
+                    biased;
                     Some(stop) = stops.recv() => {
                         if let Some(err) = self.stopped_by(&stop) {
                             return Err(err);
@@ -2479,6 +2529,7 @@ impl Tab {
                         }
                         continue;
                     }
+                    event = events.recv() => event,
                 };
                 let Some(event) = event else { break };
                 let params = &event.params;

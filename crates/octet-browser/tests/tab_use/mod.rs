@@ -41,6 +41,10 @@ pub fn page(path: &str, port: u16) -> Option<Reply> {
         "/t2/gate-link" | "/t2/gate-form" | "/t2/gate-popup" | "/t2/gate-hop" | "/t2/sub" | "/t2/www" => {
             html("<title>arrived</title><p>arrived</p>")
         }
+        "/t2/sub-cached" => Reply::Cached(
+            "text/html; charset=utf-8".into(),
+            b"<!doctype html><title>cached</title><p>cached</p>".to_vec(),
+        ),
         // Every kind of thing a snapshot says.
         "/t2/kinds" => html(KINDS),
         "/t2/inner" => html("<title>inner</title><h2>Inside the frame</h2><button>Frame button</button>"),
@@ -360,7 +364,7 @@ pub async fn the_gate_keeps_a_compartment_to_its_sites(browser: Arc<Browser>, se
     compartment.set_sites(Sites::Any);
     assert_eq!(tab.navigate(&sub, LOAD).await.unwrap(), Navigated::Loaded);
     assert_eq!(asked_of(&server, "/t2/sub").len(), 1);
-    // A step back that fetches the page again is held like any other.
+    // A step back is held like any other (whether fetched again or cached).
     assert_eq!(tab.navigate(&server.url("/t2/gate"), LOAD).await.unwrap(), Navigated::Loaded);
     compartment.set_sites(Sites::none());
     match tab.back(LOAD).await {
@@ -369,6 +373,39 @@ pub async fn the_gate_keeps_a_compartment_to_its_sites(browser: Arc<Browser>, se
     }
     assert_eq!(path_of(&tab).await, "/t2/gate");
     assert_eq!(asked_of(&server, "/t2/sub").len(), 1);
+
+    // Also in a clean tab (eligible for the back-forward cache) with a
+    // cacheable page: neither `tab.back` nor the page's own `history.back()`
+    // can bring back a site that is no longer allowed.
+    let sub_cached = format!("http://sub.other.test:{}/t2/sub-cached", server.port);
+    compartment.set_sites(Sites::Any);
+    let (bf_tab, _) = compartment.open(&sub_cached, LOAD).await.unwrap();
+    assert_eq!(bf_tab.navigate(&server.url("/t2/gate"), LOAD).await.unwrap(), Navigated::Loaded);
+    compartment.set_sites(Sites::none());
+    match bf_tab.back(LOAD).await {
+        Err(Error::NotAllowed { site, .. }) => assert_eq!(site, "sub.other.test"),
+        other => panic!("the cached step back was not stopped: {other:?}"),
+    }
+    assert_eq!(path_of(&bf_tab).await, "/t2/gate");
+    eval(&bf_tab, "history.back(); 1").await;
+    let (url, site) = not_allowed(&mut events, &bf_tab, LOAD).await;
+    assert_eq!((url.as_str(), site.as_str()), (sub_cached.as_str(), "sub.other.test"));
+    let deadline = Instant::now() + LOAD;
+    loop {
+        if let Ok(answer) = bf_tab
+            .call("Runtime.evaluate", json!({ "expression": "location.pathname", "returnByValue": true }))
+            .await
+        {
+            if answer["result"]["value"] == "/t2/gate" {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the tab did not return to /t2/gate after history.back()");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(path_of(&bf_tab).await, "/t2/gate");
+    assert_eq!(asked_of(&server, "/t2/sub-cached").len(), 1);
     compartment.dispose().await.unwrap();
 }
 
