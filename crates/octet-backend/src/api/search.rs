@@ -145,7 +145,7 @@ pub fn search<'a>(catalog: &'a [ToolDef], query: &str, limit: usize) -> Vec<&'a 
 
     let query_lower = trimmed.to_ascii_lowercase();
     let tokens = tokenize(&query_lower);
-    let mut scored: Vec<(i32, &ToolDef)> = catalog
+    let mut scored: Vec<(i32, bool, &ToolDef)> = catalog
         .iter()
         .filter_map(|tool| {
             let name_lower = tool.name.to_ascii_lowercase();
@@ -161,37 +161,48 @@ pub fn search<'a>(catalog: &'a [ToolDef], query: &str, limit: usize) -> Vec<&'a 
                 .collect();
 
             let mut score: i32 = 0;
+            let mut matched_name_or_param = false;
             if name_lower == query_lower {
                 score += 100;
+                matched_name_or_param = true;
             }
             if name_lower.contains(&query_lower) {
                 score += 40;
+                matched_name_or_param = true;
             }
             for token in &tokens {
                 if name_segments.iter().any(|seg| seg == token) {
                     score += 20;
+                    matched_name_or_param = true;
                 } else if name_lower.starts_with(token.as_str())
                     || name_segments.iter().any(|seg| seg.starts_with(token.as_str()))
                 {
                     score += 12;
+                    matched_name_or_param = true;
                 } else if name_lower.contains(token.as_str()) {
                     score += 8;
+                    matched_name_or_param = true;
                 }
                 if desc_words.iter().any(|word| word == token) {
                     score += 5;
                 }
                 if prop_keys.iter().any(|key| key.contains(token.as_str())) {
                     score += 3;
+                    matched_name_or_param = true;
                 }
             }
-            (score > 0).then_some((score, tool))
+            (score > 0).then_some((score, matched_name_or_param, tool))
         })
         .collect();
 
-    scored.sort_by(|(score_a, tool_a), (score_b, tool_b)| {
+    if scored.iter().any(|(_, strong, _)| *strong) {
+        scored.retain(|(_, strong, _)| *strong);
+    }
+
+    scored.sort_by(|(score_a, _, tool_a), (score_b, _, tool_b)| {
         score_b.cmp(score_a).then_with(|| tool_a.name.cmp(&tool_b.name))
     });
-    scored.into_iter().take(limit).map(|(_, tool)| tool).collect()
+    scored.into_iter().take(limit).map(|(_, _, tool)| tool).collect()
 }
 
 /// Format matching deferred tools with their descriptions and full input schemas.
@@ -303,6 +314,14 @@ mod tests {
         let browser = search(&tools, "browser", DEFAULT_LIMIT);
         let names: Vec<&str> = browser.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["browser_open", "browser_snapshot"]);
+
+        // Incidental description-only hits are excluded when name/param hits exist.
+        let mut noisy = catalog();
+        noisy.push(def("computer_windows", "List desktop windows", json!({})));
+        noisy.push(def("other_tool", "Runs on another computer", json!({})));
+        let computer = search(&noisy, "computer", DEFAULT_LIMIT);
+        let names: Vec<&str> = computer.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["computer_windows"]);
     }
 
     #[test]

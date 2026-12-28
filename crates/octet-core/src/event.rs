@@ -593,8 +593,256 @@ fn browser_summary(tool: &str, input: &Value) -> String {
     }
 }
 
+/// The Computer Use tool a tool's name is, by any of the namings of the AI's
+/// programs (`computer_windows`, `mcp__octet__computer_act`, `octet.computer_wait`, …).
+pub fn computer_tool_name(name: &str) -> Option<&'static str> {
+    const NAMES: [&str; 7] = [
+        "computer_windows",
+        "computer_snapshot",
+        "computer_act",
+        "computer_screenshot",
+        "computer_wait",
+        "computer_launch",
+        "computer_release",
+    ];
+    let name = name.trim();
+    let name = name.strip_suffix("(octet MCP Server)").map(str::trim_end).unwrap_or(name);
+    let name = name
+        .strip_prefix("Run mcp_octet_")
+        .map(|rest| rest.strip_suffix('?').unwrap_or(rest))
+        .unwrap_or(name);
+    let bare = ["mcp__octet__", "octet__", "octet.", "octet/", "octet_"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    NAMES.into_iter().find(|known| *known == bare)
+}
+
+fn tool_search_name(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed == "octet_find_tools" {
+        return Some("octet_find_tools");
+    }
+    let trimmed = trimmed
+        .strip_suffix("(octet MCP Server)")
+        .or_else(|| trimmed.strip_suffix("(octet-mcp MCP Server)"))
+        .map(str::trim_end)
+        .unwrap_or(trimmed);
+    let trimmed = trimmed
+        .strip_prefix("Run mcp_octet_")
+        .or_else(|| trimmed.strip_prefix("Run mcp_octet-mcp_"))
+        .map(|rest| rest.strip_suffix('?').unwrap_or(rest))
+        .unwrap_or(trimmed);
+    let bare = [
+        "mcp__octet__",
+        "mcp__octet-mcp__",
+        "octet-mcp__",
+        "octet-mcp.",
+        "octet-mcp/",
+        "octet__",
+        "octet.",
+        "octet/",
+        "octet_",
+    ]
+    .iter()
+    .find_map(|prefix| trimmed.strip_prefix(prefix))
+    .unwrap_or(trimmed);
+    match bare {
+        "tool_search" => Some("tool_search"),
+        "mcp_search" => Some("mcp_search"),
+        _ => None,
+    }
+}
+
+fn format_key_combo(input: &Value) -> Option<String> {
+    let key = input["key"].as_str().map(str::trim).filter(|k| !k.is_empty())?;
+    if key.chars().count() > 30 || key.chars().any(char::is_whitespace) || key.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(mods) = input["modifiers"].as_array() {
+        for m in mods {
+            let Some(raw) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            let nice = match raw.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => "Ctrl".to_string(),
+                "alt" | "option" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                "cmd" | "command" | "meta" => "Cmd".to_string(),
+                "win" | "super" => "Win".to_string(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => continue,
+                    }
+                }
+            };
+            parts.push(nice);
+        }
+    }
+    let display_key = if key.chars().count() == 1 { key.to_uppercase() } else { key.to_string() };
+    parts.push(display_key);
+    Some(parts.join("+"))
+}
+
+fn computer_summary(tool: &str, input: &Value) -> String {
+    let text = |name: &str| input[name].as_str().map(str::trim).filter(|text| !text.is_empty());
+    let clip = |raw: &str, max: usize| -> String {
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.chars().count() > max {
+            clean.chars().take(max - 1).collect::<String>() + "…"
+        } else {
+            clean
+        }
+    };
+    match tool {
+        "computer_windows" => "Listed desktop windows".into(),
+        "computer_snapshot" if input["screenshot"] == true => {
+            "Read desktop window and took a screenshot".into()
+        }
+        "computer_snapshot" => "Read desktop window".into(),
+        "computer_screenshot" => "Took a screenshot of desktop window".into(),
+        "computer_release" => "Released desktop control".into(),
+        "computer_wait" => match text("contains") {
+            Some(wanted) => format!("Waited for “{}”", clip(wanted, 60)),
+            None => "Waited for desktop window".into(),
+        },
+        "computer_launch" => match text("app") {
+            Some(app) => {
+                let base = app.rsplit(['/', '\\']).next().unwrap_or(app).trim();
+                let shown = clip(if base.is_empty() { app } else { base }, 60);
+                format!("Launched {shown}")
+            }
+            None => "Launched an application".into(),
+        },
+        "computer_act" => match text("action").map(str::to_ascii_lowercase).as_deref() {
+            Some("focus") => "Focused desktop window".into(),
+            Some("click" | "click_ref") => "Clicked in desktop window".into(),
+            Some("double_click") => "Double-clicked in desktop window".into(),
+            Some("right_click") => "Right-clicked in desktop window".into(),
+            Some("type" | "set_value") => "Typed in desktop window".into(),
+            Some("key") => match format_key_combo(input) {
+                Some(combo) => format!("Pressed {combo}"),
+                None => "Pressed a key".into(),
+            },
+            Some("toggle_ref") => "Toggled a control".into(),
+            Some("select_ref") => "Selected an option".into(),
+            Some("scroll") => "Scrolled desktop window".into(),
+            Some("drag") => "Dragged in desktop window".into(),
+            Some("move") => "Moved pointer in desktop window".into(),
+            _ => "Acted on desktop window".into(),
+        },
+        _ => "Used Computer Use".into(),
+    }
+}
+
+fn tool_search_summary(input: &Value) -> String {
+    let query = input["query"].as_str().map(str::trim).filter(|q| !q.is_empty() && *q != "*");
+    match query {
+        Some(q) => {
+            let clean: String = q
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let short = if clean.chars().count() > 60 {
+                clean.chars().take(59).collect::<String>() + "…"
+            } else {
+                clean
+            };
+            format!("Searched tools for “{short}”")
+        }
+        None => "Listed available tools".into(),
+    }
+}
+
+fn unwrap_tool_call<'a>(
+    tool: &'a str,
+    input: &'a Value,
+) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, Value>) {
+    let mut name = std::borrow::Cow::Borrowed(tool);
+    let mut payload = std::borrow::Cow::Borrowed(input);
+
+    // Legacy Antigravity ACP events recorded `call_mcp_tool` as `name: "shell"`
+    // with `ServerName`/`ToolName`/`Arguments` (and no shell command).
+    let has_cmd = ["command", "cmd", "CommandLine", "command_line", "commandLine"]
+        .iter()
+        .any(|k| !payload[*k].is_null());
+    if matches!(name.as_ref(), "shell" | "tool") && !has_cmd {
+        if let (Some(server), Some(inner)) = (
+            payload["ServerName"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            payload["ToolName"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let next_input = match payload.get("Arguments") {
+                Some(obj @ Value::Object(_)) => obj.clone(),
+                _ => serde_json::json!({}),
+            };
+            name = std::borrow::Cow::Owned(format!("mcp__{server}__{inner}"));
+            payload = std::borrow::Cow::Owned(next_input);
+        }
+    }
+
+    // Unwrap Octet's deferred `tool_call` or OpenAI `octet_call_tool`.
+    let trimmed = name.trim();
+    let is_tool_call = trimmed == "tool_call"
+        || trimmed == "octet_call_tool"
+        || trimmed.ends_with("__tool_call")
+        || trimmed.ends_with(".tool_call")
+        || trimmed.ends_with("/tool_call")
+        || trimmed == "tool_call (octet MCP Server)";
+    if is_tool_call {
+        if let Some(inner_name) = payload["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let next_input = match payload.get("arguments") {
+                Some(obj @ Value::Object(_)) => obj.clone(),
+                _ => serde_json::json!({}),
+            };
+            let next_name = if trimmed == "octet_call_tool" {
+                inner_name.to_string()
+            } else {
+                format!("mcp__octet__{inner_name}")
+            };
+            name = std::borrow::Cow::Owned(next_name);
+            payload = std::borrow::Cow::Owned(next_input);
+        }
+    }
+
+    // Unwrap user MCP gateway `mcp_call`.
+    let trimmed = name.trim();
+    let is_mcp_call = trimmed == "mcp_call"
+        || trimmed.ends_with("__mcp_call")
+        || trimmed.ends_with(".mcp_call")
+        || trimmed.ends_with("/mcp_call")
+        || trimmed == "mcp_call (octet-mcp MCP Server)";
+    if is_mcp_call {
+        if let (Some(server), Some(inner_tool)) = (
+            payload["server"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            payload["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let next_input = match payload.get("arguments") {
+                Some(obj @ Value::Object(_)) => obj.clone(),
+                _ => serde_json::json!({}),
+            };
+            name = std::borrow::Cow::Owned(format!("mcp__{server}__{inner_tool}"));
+            payload = std::borrow::Cow::Owned(next_input);
+        }
+    }
+
+    (name, payload)
+}
+
 /// One line describing what a tool call does, for lists and approval prompts.
 pub fn tool_summary(tool: &str, input: &Value) -> String {
+    let (unwrapped_tool, unwrapped_input) = unwrap_tool_call(tool, input);
+    let tool = unwrapped_tool.as_ref();
+    let input = unwrapped_input.as_ref();
     // The browser tools by any naming (an ACP program may name it only in
     // the title it gives the call: then only for a call that is no command
     // nor anything else of a known sort, since a command's title can read
@@ -604,6 +852,13 @@ pub fn tool_summary(tool: &str, input: &Value) -> String {
     let named = browser_tool_name(tool).or_else(titled);
     if let Some(browser) = named {
         return browser_summary(browser, input);
+    }
+    let titled_computer = || input["title"].as_str().filter(|_| untyped).and_then(computer_tool_name);
+    if let Some(computer) = computer_tool_name(tool).or_else(titled_computer) {
+        return computer_summary(computer, input);
+    }
+    if tool_search_name(tool).is_some() {
+        return tool_search_summary(input);
     }
     let field = |names: &[&str]| -> Option<String> {
         names.iter().find_map(|name| match input.get(*name) {
@@ -1149,6 +1404,60 @@ mod tests {
         let long = json!({ "action": "click", "element": format!("{}\nmore", "x".repeat(100)) });
         let line = tool_summary("browser_act", &long);
         assert!(line.chars().count() < 80 && !line.contains('\n') && line.ends_with("…”"), "{line}");
+    }
+
+    #[test]
+    fn computer_and_tool_search_calls_unwrap_and_summarise_cleanly() {
+        use serde_json::json;
+        assert_eq!(tool_summary("mcp__octet__computer_windows", &json!({})), "Listed desktop windows");
+        assert_eq!(
+            tool_summary("computer_act", &json!({ "action": "focus", "window": "hwnd:0x1" })),
+            "Focused desktop window"
+        );
+        assert_eq!(
+            tool_summary("computer_act", &json!({ "action": "key", "key": "n", "modifiers": ["ctrl"] })),
+            "Pressed Ctrl+N"
+        );
+        assert_eq!(
+            tool_summary("computer_act", &json!({ "action": "type", "text": "secret-password" })),
+            "Typed in desktop window"
+        );
+        assert_eq!(
+            tool_summary("computer_wait", &json!({ "contains": "Google News" })),
+            "Waited for “Google News”"
+        );
+        assert_eq!(
+            tool_summary(
+                "computer_launch",
+                &json!({ "app": r"C:\Program Files\Mozilla Firefox\firefox.exe" })
+            ),
+            "Launched firefox.exe"
+        );
+        assert_eq!(
+            tool_summary("mcp__octet__tool_search", &json!({ "query": "computer" })),
+            "Searched tools for “computer”"
+        );
+        assert_eq!(
+            tool_summary("mcp__octet__tool_search", &json!({ "query": "*" })),
+            "Listed available tools"
+        );
+        assert_eq!(
+            tool_summary("octet_find_tools", &json!({ "query": "echo" })),
+            "Searched tools for “echo”"
+        );
+
+        // Legacy Antigravity `shell` wrapper around `tool_call` -> `computer_act` unwraps cleanly.
+        let legacy = json!({
+            "ServerName": "octet",
+            "ToolName": "tool_call",
+            "Arguments": {
+                "name": "computer_act",
+                "arguments": { "action": "key", "key": "l", "modifiers": ["ctrl"], "window": "hwnd:0x1" }
+            },
+            "title": "MCP Tool tool_call",
+            "description": "MCP Tool tool_call"
+        });
+        assert_eq!(tool_summary("shell", &legacy), "Pressed Ctrl+L");
     }
 
     #[test]

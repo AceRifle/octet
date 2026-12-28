@@ -30,7 +30,7 @@ pub(crate) fn command_of(call: &Value) -> Option<String> {
 
 /// Whether the call names a command line in any of the ways a request can
 /// (`command`, or one of [`COMMAND_LINE_KEYS`]), readable or not.
-fn names_a_command(call: &Value) -> bool {
+pub(crate) fn names_a_command(call: &Value) -> bool {
     let raw = &call["rawInput"];
     !raw["command"].is_null() || COMMAND_LINE_KEYS.iter().any(|key| !raw[*key].is_null())
 }
@@ -57,7 +57,9 @@ fn is_octets_through_call_mcp_tool(call: &Value) -> bool {
     let Some(tool) = title.trim().strip_prefix("MCP Tool ") else { return false };
     let tool = tool.strip_suffix('?').unwrap_or(tool);
     let raw = &call["rawInput"];
-    raw["ServerName"] == crate::TOOL_SERVER
+    let args_ok = matches!(raw.get("Arguments"), None | Some(Value::Null) | Some(Value::Object(_)));
+    args_ok
+        && raw["ServerName"] == crate::TOOL_SERVER
         && raw["ToolName"] == tool
         && crate::is_own_tool(&format!("mcp__{}__{tool}", crate::TOOL_SERVER))
 }
@@ -69,9 +71,10 @@ fn is_octets_through_call_mcp_tool(call: &Value) -> bool {
 ///
 /// A name proves little: a command's request carries the command as its
 /// title, and a file can be called anything. So the call must be one that
-/// cannot run a command or change a file (of kind `other`, no command to
-/// be read, no file named, no change of a file in its content), and be
-/// named in one of the forms a tool server's tool has:
+/// cannot run a command or change a file (of kind `other`, or `execute` only
+/// for Antigravity's structured `call_mcp_tool` shape, with no command to be
+/// read, no file named, no change of a file in its content), and be named in
+/// one of the forms a tool server's tool has:
 /// `mcp__octet__browser_open`, `browser_open (octet MCP Server)`, or
 /// Antigravity's `Run mcp_octet_browser_open?` ([`crate::is_own_tool`]), or
 /// Antigravity's `MCP Tool browser_open` with `rawInput.ServerName` `octet`
@@ -82,15 +85,17 @@ pub(crate) fn is_octets_own(call: &Value, kind: &str) -> bool {
         || call["content"]
             .as_array()
             .is_some_and(|content| content.iter().any(|item| item["type"] == "diff"));
+    let through_mcp = is_octets_through_call_mcp_tool(call);
     let named =
         ["title", "name", "toolName"].iter().filter_map(|field| call[field].as_str()).any(crate::is_own_tool)
-            || is_octets_through_call_mcp_tool(call);
-    kind == "other"
-        && call["kind"].as_str().is_none_or(|said| said == "other")
-        && command_of(call).is_none()
-        && !names_a_command(call)
-        && !names_a_file
-        && named
+            || through_mcp;
+    let kind_ok = if through_mcp {
+        matches!(kind, "other" | "execute")
+            && call["kind"].as_str().is_none_or(|said| matches!(said, "other" | "execute"))
+    } else {
+        kind == "other" && call["kind"].as_str().is_none_or(|said| said == "other")
+    };
+    kind_ok && command_of(call).is_none() && !names_a_command(call) && !names_a_file && named
 }
 
 /// What Octet does with the program's question about `call`, of kind
@@ -553,6 +558,26 @@ mod tests {
         assert!(!is_octets_own(&unreadable, "other"));
         let typed = json!({ "toolCallId": "t", "title": "Run mcp_octet_skill", "kind": "execute" });
         assert!(!is_octets_own(&typed, "execute"));
+
+        // Antigravity sends `call_mcp_tool` with `kind: "execute"` and
+        // structured `rawInput.{ServerName, ToolName, Arguments}`.
+        let exec_mcp = |title: &str, server: &str, tool: &str| {
+            json!({ "toolCallId": "t", "title": title, "kind": "execute",
+                    "rawInput": { "ServerName": server, "ToolName": tool, "Arguments": {} } })
+        };
+        assert!(is_octets_own(
+            &exec_mcp("MCP Tool computer_windows", "octet", "computer_windows"),
+            "execute"
+        ));
+        assert!(is_octets_own(&exec_mcp("MCP Tool tool_call", "octet", "tool_call"), "execute"));
+        assert!(is_octets_own(&exec_mcp("MCP Tool tool_search", "octet", "tool_search"), "execute"));
+        assert!(!is_octets_own(&exec_mcp("MCP Tool echo", "other", "echo"), "execute"));
+        assert!(!is_octets_own(&exec_mcp("MCP Tool mcp_call", "octet-mcp", "mcp_call"), "execute"));
+        let exec_mcp_with_cmd = json!({
+            "toolCallId": "t", "title": "MCP Tool skill", "kind": "execute",
+            "rawInput": { "ServerName": "octet", "ToolName": "skill", "Arguments": {}, "CommandLine": "rm -rf ." }
+        });
+        assert!(!is_octets_own(&exec_mcp_with_cmd, "execute"));
     }
 
     #[test]

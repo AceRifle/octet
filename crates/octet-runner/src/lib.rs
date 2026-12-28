@@ -1122,9 +1122,7 @@ impl Runner {
         let api = self.api_access(config).await;
         let confine = if api.is_some() { self.confine(config).await } else { None };
         let mcp_servers = self.mcp_servers(config).await;
-        let deferred = config.mcp_tool_gateway
-            && config.target.provider != octet_backend::provider::CLAUDE.id
-            && !octet_backend::provider::is_api(&config.target.provider);
+        let deferred = octet_backend::uses_mcp_tool_gateway(&config.target.provider, config.mcp_tool_gateway);
         let (tx, rx) = mpsc::unbounded_channel();
         let backend = Box::pin(octet_backend::spawn(
             SessionConfig {
@@ -2175,9 +2173,8 @@ impl Runner {
             let api = self.api_access(&config).await;
             let confine = if api.is_some() { self.confine(&config).await } else { None };
             let mcp_servers = self.mcp_servers(&config).await;
-            let deferred = config.mcp_tool_gateway
-                && config.target.provider != octet_backend::provider::CLAUDE.id
-                && !octet_backend::provider::is_api(&config.target.provider);
+            let deferred =
+                octet_backend::uses_mcp_tool_gateway(&config.target.provider, config.mcp_tool_gateway);
             let (tx, rx) = mpsc::unbounded_channel();
             let backend = match Box::pin(octet_backend::spawn(
                 SessionConfig {

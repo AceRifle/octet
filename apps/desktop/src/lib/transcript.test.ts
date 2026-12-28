@@ -581,6 +581,77 @@ describe("tool metadata and headlines", () => {
     });
   });
 
+  it("unwraps legacy Antigravity MCP calls and gateway wrappers and formats Computer Use & tool search headlines", () => {
+    // Legacy Antigravity event recorded as `shell` wrapping `tool_call` -> `computer_act`.
+    const legacyAct = toolItem("shell", {
+      ServerName: "octet",
+      ToolName: "tool_call",
+      Arguments: {
+        name: "computer_act",
+        arguments: { action: "key", key: "n", modifiers: ["ctrl"], window: "hwnd:0x1" },
+      },
+      title: "MCP Tool tool_call",
+      description: "MCP Tool tool_call",
+    });
+    expect(legacyAct.name).toBe("mcp__octet__computer_act");
+    expect(toolCategory(legacyAct)).toBe("computer");
+    expect(toolHeadline(legacyAct)).toEqual({ primary: "Pressed Ctrl+N", secondary: null });
+
+    // Legacy Antigravity `tool_search` event unwraps and classifies as search.
+    const legacySearch = toolItem("shell", {
+      ServerName: "octet",
+      ToolName: "tool_search",
+      Arguments: { query: "computer", limit: 10 },
+      title: "MCP Tool tool_search",
+      description: "MCP Tool tool_search",
+    });
+    expect(legacySearch.name).toBe("mcp__octet__tool_search");
+    expect(toolCategory(legacySearch)).toBe("search");
+    expect(toolHeadline(legacySearch)).toEqual({ primary: "Searched tools for “computer”", secondary: null });
+
+    // Codex/Cursor gateway `octet.tool_call` and `octet-mcp.mcp_call` unwrap cleanly.
+    const gwOctet = toolItem("octet.tool_call", {
+      name: "computer_wait",
+      arguments: { contains: "Google News", seconds: 10, window: "hwnd:0x1" },
+    });
+    expect(gwOctet.name).toBe("mcp__octet__computer_wait");
+    expect(toolHeadline(gwOctet)).toEqual({ primary: "Waited for “Google News”", secondary: null });
+
+    const gwUser = toolItem("mcp__octet-mcp__mcp_call", {
+      server: "notes",
+      tool: "echo",
+      arguments: { text: "hi" },
+    });
+    expect(gwUser.name).toBe("mcp__notes__echo");
+
+    // Computer Use summaries cover common actions without exposing typed text.
+    expect(toolHeadline(toolItem("mcp__octet__computer_windows", {}))).toEqual({
+      primary: "Listed desktop windows",
+      secondary: null,
+    });
+    expect(toolHeadline(toolItem("mcp__octet__computer_act", { action: "focus", window: "hwnd:0x1" }))).toEqual({
+      primary: "Focused desktop window",
+      secondary: null,
+    });
+    expect(toolHeadline(toolItem("mcp__octet__computer_act", { action: "type", text: "super-secret" }))).toEqual({
+      primary: "Typed in desktop window",
+      secondary: null,
+    });
+    expect(
+      toolHeadline(toolItem("mcp__octet__computer_launch", { app: "C:\\Program Files\\Mozilla Firefox\\firefox.exe" })),
+    ).toEqual({
+      primary: "Launched firefox.exe",
+      secondary: null,
+    });
+    expect(toolHeadline(toolItem("mcp__octet__computer_release", {}))).toEqual({
+      primary: "Released desktop control",
+      secondary: null,
+    });
+    expect(toolCategory({ name: "mcp__octet__tool_search" })).toBe("search");
+    expect(toolCategory({ name: "mcp__octet-mcp__mcp_search" })).toBe("search");
+    expect(toolCategory({ name: "octet_find_tools" })).toBe("search");
+  });
+
   it("preserves array references on streaming deltas and no-op batches", () => {
     const base = applyEvents(
       EMPTY,

@@ -346,6 +346,20 @@ pub fn offers_tools(provider: &str) -> bool {
     !provider.is_empty()
 }
 
+/// Whether `Settings::mcp_tool_gateway` applies to `provider`.
+///
+/// Claude Code (`ENABLE_TOOL_SEARCH`), Antigravity (which natively lazy-loads
+/// MCP tool schemas from disk), and API-key accounts (`tool_search_api`)
+/// already handle on-demand tool loading without a CLI gateway; wrapping them
+/// behind `tool_search`/`tool_call` only adds double indirection and extra
+/// context tokens.
+pub fn uses_mcp_tool_gateway(provider: &str, enabled: bool) -> bool {
+    enabled
+        && provider != provider::CLAUDE.id
+        && provider != provider::ANTIGRAVITY.id
+        && !provider::is_api(provider)
+}
+
 /// How a vendor CLI starts Octet's tool server (an MCP server speaking over
 /// its standard input and output).
 #[derive(Clone, Debug, PartialEq, Eq)]

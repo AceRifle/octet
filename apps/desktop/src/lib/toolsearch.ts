@@ -26,7 +26,7 @@ export const CLAUDE_TOOL_SEARCH_ABOUT =
 export const MCP_TOOL_GATEWAY_TITLE = "On-demand tool gateway for other AI programs";
 
 export const MCP_TOOL_GATEWAY_ABOUT =
-  "Experimental. For Codex and ACP programs (not Claude Code), puts non-core Octet tools and non-eager local MCP servers behind lightweight search-and-call tools so their full schemas only load when needed. Servers marked “Start immediately” still load upfront.";
+  "Experimental. For Codex, Cursor, OpenCode, and similar CLIs (Claude Code and Antigravity already load MCP schemas lazily on their own), puts non-core Octet tools and non-eager local MCP servers behind lightweight search-and-call tools so their full schemas only load when needed. Servers marked “Start immediately” still load upfront.";
 
 /** Whether API-key on-demand tool loading is on: an engine from before it, or a setting it never wrote, counts as off. */
 export function toolSearchApiOn(settings: Pick<Settings, "tool_search_api"> | null): boolean {

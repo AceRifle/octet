@@ -329,28 +329,31 @@ export function applyEvents(before: Transcript, events: readonly OctetEvent[]): 
       case "tool_call": {
         changed = true;
         flush();
+        const unwrapped = unwrapToolCall(kind.name, kind.input);
+        const toolName = unwrapped.name;
+        const toolInput = unwrapped.input;
         // Octet's own question: its row is the question's (question_request), not a tool's too.
-        if (isAskTool(kind.name)) break;
+        if (isAskTool(toolName)) break;
         // (The page's own: a server's use says the server and the command whole; the terminal says the tool.
         // A secret's use likewise says the secrets and the command whole.)
-        const server = serverUse(kind.name, kind.input);
-        const secret = server === null ? secretUse(kind.name, kind.input) : null;
+        const server = serverUse(toolName, toolInput);
+        const secret = server === null ? secretUse(toolName, toolInput) : null;
         const said = server !== null ? server.summary : secret !== null ? secret.command : "";
-        const summary = said !== "" ? said : toolSummary(kind.name, kind.input);
-        const label = toolLabel(kind.name, kind.input);
-        const command = server === null && secret === null ? toolCommand(kind.input) : undefined;
+        const summary = said !== "" ? said : toolSummary(toolName, toolInput);
+        const label = toolLabel(toolName, toolInput);
+        const command = server === null && secret === null ? toolCommand(toolInput) : undefined;
         const inputText =
-          server === null && secret === null && command === undefined ? toolInputText(kind.input, summary) : undefined;
+          server === null && secret === null && command === undefined ? toolInputText(toolInput, summary) : undefined;
         push({
           type: "tool",
           id: kind.id,
-          name: kind.name,
+          name: toolName,
           summary,
           result: null,
           ...(label !== undefined ? { label } : {}),
           ...(command !== undefined ? { command } : {}),
           ...(inputText !== undefined ? { inputText } : {}),
-          ...(kind.input !== undefined ? { input: kind.input } : {}),
+          ...(toolInput !== undefined ? { input: toolInput } : {}),
           ...(server !== null ? { server } : {}),
           ...(secret !== null ? { secret } : {}),
         });
@@ -641,6 +644,114 @@ const THREAD_TOOLS = [
   "thread_stop",
 ];
 
+const DIRECT_OCTET_TOOLS = new Set([
+  "skill",
+  "delegate",
+  "ask",
+  "notify_user",
+  ...BROWSER_TOOLS,
+  ...THREAD_TOOLS,
+  "server_list",
+  "server_run",
+  "server_upload",
+  "server_download",
+  "server_sync",
+  "secret_list",
+  "secret_run",
+  "computer_windows",
+  "computer_snapshot",
+  "computer_act",
+  "computer_screenshot",
+  "computer_wait",
+  "computer_launch",
+  "computer_release",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Unwrap legacy Antigravity `call_mcp_tool` events (`name: "shell"` with
+ * `ServerName`/`ToolName`/`Arguments`) and deferred gateway wrappers
+ * (`tool_call`, `octet_call_tool`, `mcp_call`) so old and new transcripts
+ * show the real tool name, category, and arguments.
+ */
+export function unwrapToolCall(name: string, input: unknown): { name: string; input: unknown } {
+  let currentName = name;
+  let currentInput = input;
+
+  if ((currentName === "shell" || currentName === "tool") && isRecord(currentInput)) {
+    const hasCommand =
+      currentInput.command !== undefined ||
+      currentInput.cmd !== undefined ||
+      currentInput.CommandLine !== undefined ||
+      currentInput.command_line !== undefined ||
+      currentInput.commandLine !== undefined;
+    const server = typeof currentInput.ServerName === "string" ? currentInput.ServerName.trim() : "";
+    const tool = typeof currentInput.ToolName === "string" ? currentInput.ToolName.trim() : "";
+    if (!hasCommand && server !== "" && tool !== "") {
+      currentName = `mcp__${server}__${tool}`;
+      currentInput = isRecord(currentInput.Arguments) ? currentInput.Arguments : {};
+    }
+  }
+
+  const trimmed = currentName.trim();
+  const bareOctet = bareOctetTool(trimmed);
+  if ((bareOctet === "tool_call" || trimmed === "octet_call_tool") && isRecord(currentInput)) {
+    const innerName = typeof currentInput.name === "string" ? currentInput.name.trim() : "";
+    if (innerName !== "") {
+      if (trimmed === "octet_call_tool") {
+        currentName = innerName;
+        currentInput = isRecord(currentInput.arguments) ? currentInput.arguments : {};
+      } else if (DIRECT_OCTET_TOOLS.has(innerName)) {
+        currentName = `mcp__octet__${innerName}`;
+        currentInput = isRecord(currentInput.arguments) ? currentInput.arguments : {};
+      }
+    }
+  }
+
+  const mcpCallBare = bareGatewayTool(currentName);
+  if (mcpCallBare === "mcp_call" && isRecord(currentInput)) {
+    const innerServer = typeof currentInput.server === "string" ? currentInput.server.trim() : "";
+    const innerTool = typeof currentInput.tool === "string" ? currentInput.tool.trim() : "";
+    if (innerServer !== "" && innerTool !== "") {
+      currentName = `mcp__${innerServer}__${innerTool}`;
+      currentInput = isRecord(currentInput.arguments) ? currentInput.arguments : {};
+    }
+  }
+
+  return { name: currentName, input: currentInput };
+}
+
+function bareGatewayTool(name: string): string {
+  let bare = name.trim();
+  if (bare.endsWith("(octet-mcp MCP Server)")) bare = bare.slice(0, -"(octet-mcp MCP Server)".length).trimEnd();
+  if (bare.startsWith("Run mcp_octet-mcp_")) {
+    bare = bare.slice("Run mcp_octet-mcp_".length);
+    if (bare.endsWith("?")) bare = bare.slice(0, -1);
+    return bare;
+  }
+  for (const prefix of ["mcp__octet-mcp__", "octet-mcp__", "octet-mcp.", "octet-mcp/"]) {
+    if (bare.startsWith(prefix)) {
+      bare = bare.slice(prefix.length);
+      break;
+    }
+  }
+  return bare;
+}
+
+/** Octet's on-demand tool-search meta-tools (`tool_search`, `mcp_search`, `octet_find_tools`). */
+export function toolSearchName(name: string): string | null {
+  const trimmed = name.trim();
+  if (trimmed === "octet_find_tools") return "octet_find_tools";
+  const bareOctet = bareOctetTool(trimmed);
+  if (bareOctet === "tool_search") return bareOctet;
+  const bareGw = bareGatewayTool(trimmed);
+  if (bareGw === "mcp_search") return bareGw;
+  return null;
+}
+
 function bareOctetTool(name: string): string {
   let bare = name.trim();
   if (bare.endsWith("(octet MCP Server)")) bare = bare.slice(0, -"(octet MCP Server)".length).trimEnd();
@@ -823,8 +934,110 @@ function browserSummary(tool: string, fields: Record<string, unknown>): string {
   }
 }
 
+function formatKeyCombo(fields: Record<string, unknown>): string | null {
+  const rawKey = typeof fields.key === "string" ? fields.key.trim() : "";
+  if (rawKey === "" || rawKey.length > 30 || /\s/.test(rawKey) || CONTROL.test(rawKey)) return null;
+  const parts: string[] = [];
+  if (Array.isArray(fields.modifiers)) {
+    for (const mod of fields.modifiers) {
+      if (typeof mod !== "string") continue;
+      const trimmed = mod.trim();
+      if (trimmed === "") continue;
+      const lower = trimmed.toLowerCase();
+      if (lower === "ctrl" || lower === "control") parts.push("Ctrl");
+      else if (lower === "alt" || lower === "option") parts.push("Alt");
+      else if (lower === "shift") parts.push("Shift");
+      else if (lower === "cmd" || lower === "command" || lower === "meta") parts.push("Cmd");
+      else if (lower === "win" || lower === "super") parts.push("Win");
+      else parts.push(lower[0]!.toUpperCase() + lower.slice(1));
+    }
+  }
+  const displayKey = Array.from(rawKey).length === 1 ? rawKey.toUpperCase() : rawKey;
+  parts.push(displayKey);
+  return parts.join("+");
+}
+
+/** The folded line of a Computer Use tool's call (`computer_summary` in event.rs). */
+function computerSummary(tool: string, fields: Record<string, unknown>): string {
+  const text = (name: string): string | null => {
+    const value = fields[name];
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+  };
+  const cleanClip = (raw: string, limit = 60) =>
+    clipText(raw.replace(CONTROL, "").split(/\s+/).filter(Boolean).join(" "), limit);
+  switch (tool) {
+    case "computer_windows":
+      return "Listed desktop windows";
+    case "computer_snapshot":
+      return fields.screenshot === true ? "Read desktop window and took a screenshot" : "Read desktop window";
+    case "computer_screenshot":
+      return "Took a screenshot of desktop window";
+    case "computer_release":
+      return "Released desktop control";
+    case "computer_wait": {
+      const contains = text("contains");
+      return contains !== null ? `Waited for “${cleanClip(contains)}”` : "Waited for desktop window";
+    }
+    case "computer_launch": {
+      const app = text("app");
+      if (app === null) return "Launched an application";
+      const parts = app.split(/[/\\]/);
+      const base = (parts[parts.length - 1] ?? "").trim();
+      return `Launched ${cleanClip(base !== "" ? base : app)}`;
+    }
+    case "computer_act":
+      switch (text("action")?.toLowerCase()) {
+        case "focus":
+          return "Focused desktop window";
+        case "click":
+        case "click_ref":
+          return "Clicked in desktop window";
+        case "double_click":
+          return "Double-clicked in desktop window";
+        case "right_click":
+          return "Right-clicked in desktop window";
+        case "type":
+        case "set_value":
+          return "Typed in desktop window";
+        case "key": {
+          const combo = formatKeyCombo(fields);
+          return combo !== null ? `Pressed ${combo}` : "Pressed a key";
+        }
+        case "toggle_ref":
+          return "Toggled a control";
+        case "select_ref":
+          return "Selected an option";
+        case "scroll":
+          return "Scrolled desktop window";
+        case "drag":
+          return "Dragged in desktop window";
+        case "move":
+          return "Moved pointer in desktop window";
+        default:
+          return "Acted on desktop window";
+      }
+    default:
+      return "Used Computer Use";
+  }
+}
+
+/** The folded line of an on-demand tool-search call (`tool_search`, `mcp_search`, `octet_find_tools`). */
+function toolSearchSummary(fields: Record<string, unknown>): string {
+  const query = typeof fields.query === "string" ? fields.query.trim() : "";
+  if (query !== "" && query !== "*") {
+    const clean = clipText(query.replace(CONTROL, "").split(/\s+/).filter(Boolean).join(" "), 60);
+    return `Searched tools for “${clean}”`;
+  }
+  return "Listed available tools";
+}
+
 /** What a tool call is about, in one line (`tool_summary` in event.rs). */
 export function toolSummary(tool: string, input: unknown): string {
+  const unwrapped = unwrapToolCall(tool, input);
+  tool = unwrapped.name;
+  input = unwrapped.input;
   const fields = input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
   // The browser tools by any naming (an ACP program may name it only in the call's title:
   // then only for a call that is no command nor anything else of a known sort, since a
@@ -833,6 +1046,9 @@ export function toolSummary(tool: string, input: unknown): string {
   const untyped = tool === "tool" && !("command" in fields) && !("cmd" in fields);
   const browser = browserToolName(tool) ?? (untyped && typeof title === "string" ? browserToolName(title) : null);
   if (browser !== null) return browserSummary(browser, fields);
+  const computer = computerToolName(tool) ?? (untyped && typeof title === "string" ? computerToolName(title) : null);
+  if (computer !== null) return computerSummary(computer, fields);
+  if (toolSearchName(tool) !== null) return toolSearchSummary(fields);
   const threadTool = threadToolName(tool) ?? (untyped && typeof title === "string" ? threadToolName(title) : null);
   if (threadTool !== null) return threadSummary(threadTool, fields);
   const field = (names: string[]): string | null => {
@@ -899,7 +1115,7 @@ function clipText(text: string, limit: number): string {
 
 /** Human-readable description from a tool call's input (`toolSummary`, `description`, `title`), skipping generic names. */
 function toolLabel(tool: string, input: unknown): string | undefined {
-  if (threadToolName(tool) !== null) return undefined;
+  if (threadToolName(tool) !== null || computerToolName(tool) !== null || toolSearchName(tool) !== null) return undefined;
   const fields = asFields(input);
   const toolLower = tool.trim().toLowerCase();
   for (const key of ["toolSummary", "description", "title"]) {
@@ -908,7 +1124,14 @@ function toolLabel(tool: string, input: unknown): string | undefined {
     const clean = value.trim().replace(/\s+/g, " ");
     if (clean === "") continue;
     const lower = clean.toLowerCase();
-    if (lower === toolLower || GENERIC_LABELS.has(lower) || browserToolName(clean) !== null || threadToolName(clean) !== null) {
+    if (
+      lower === toolLower ||
+      GENERIC_LABELS.has(lower) ||
+      browserToolName(clean) !== null ||
+      computerToolName(clean) !== null ||
+      threadToolName(clean) !== null ||
+      toolSearchName(clean) !== null
+    ) {
       continue;
     }
     return clipText(clean, 160);
@@ -967,6 +1190,7 @@ export function toolCategory(item: Pick<Extract<Item, { type: "tool" }>, "name" 
   if (SEARCH_TOOLS.has(lower)) return "search";
   if (browserToolName(item.name) !== null) return "browser";
   if (computerToolName(item.name) !== null) return "computer";
+  if (toolSearchName(item.name) !== null) return "search";
   const threadTool = threadToolName(item.name);
   if (threadTool === "thread_list") return "search";
   if (threadTool === "thread_read" || threadTool === "thread_diff") return "read";
@@ -1013,7 +1237,12 @@ export function toolHeadline(
   if (item.label !== undefined && item.label.trim() !== "") {
     return { primary: item.label.trim(), secondary: null };
   }
-  if (browserToolName(item.name) !== null || threadToolName(item.name) !== null) {
+  if (
+    browserToolName(item.name) !== null ||
+    computerToolName(item.name) !== null ||
+    threadToolName(item.name) !== null ||
+    toolSearchName(item.name) !== null
+  ) {
     return { primary: item.summary, secondary: null };
   }
   if (item.command !== undefined) {

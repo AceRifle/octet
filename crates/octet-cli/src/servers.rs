@@ -1342,7 +1342,7 @@ fn search_gateway_tools(candidates: &[(String, Value)], query: &str, limit: usiz
         return candidates.iter().take(limit).map(|(srv, t)| project(srv, t)).collect();
     }
 
-    let mut scored: Vec<(u32, usize, &str, &Value)> = candidates
+    let mut scored: Vec<(u32, bool, usize, &str, &Value)> = candidates
         .iter()
         .enumerate()
         .filter_map(|(idx, (server, tool))| {
@@ -1356,38 +1356,50 @@ fn search_gateway_tools(candidates: &[(String, Value)], query: &str, limit: usiz
                 .unwrap_or_default();
 
             let mut score = 0u32;
+            let mut matched_name_or_param = false;
             if name == trimmed
                 || format!("{srv_lower}:{name}") == trimmed
                 || format!("{srv_lower}__{name}") == trimmed
             {
                 score += 100;
+                matched_name_or_param = true;
             } else if name.contains(&trimmed) {
                 score += 40;
+                matched_name_or_param = true;
             }
             for token in &tokens {
                 if srv_lower == *token {
                     score += 30;
+                    matched_name_or_param = true;
                 } else if srv_lower.contains(token.as_str()) {
                     score += 12;
+                    matched_name_or_param = true;
                 }
                 if segments.iter().any(|seg| seg == token) {
                     score += 25;
+                    matched_name_or_param = true;
                 } else if name.contains(token.as_str()) {
                     score += 15;
+                    matched_name_or_param = true;
                 }
                 if props.iter().any(|p| p.contains(token.as_str())) {
                     score += 8;
+                    matched_name_or_param = true;
                 }
                 if desc.contains(token.as_str()) {
                     score += 5;
                 }
             }
-            (score > 0).then_some((score, idx, server.as_str(), tool))
+            (score > 0).then_some((score, matched_name_or_param, idx, server.as_str(), tool))
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().take(limit).map(|(_, _, srv, tool)| project(srv, tool)).collect()
+    if scored.iter().any(|(_, strong, _, _, _)| *strong) {
+        scored.retain(|(_, strong, _, _, _)| *strong);
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    scored.into_iter().take(limit).map(|(_, _, _, srv, tool)| project(srv, tool)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1546,8 +1558,8 @@ where
                                 if !warnings.is_empty() {
                                     payload["warnings"] = json!(warnings);
                                 }
-                                let text = serde_json::to_string_pretty(&payload)
-                                    .unwrap_or_else(|_| payload.to_string());
+                                let text =
+                                    serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
                                 gateway_ok_result(text)
                             }
                         }

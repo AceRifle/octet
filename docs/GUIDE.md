@@ -1941,11 +1941,12 @@ the number of tool definitions loaded into each prompt up front:
   `ENABLE_TOOL_SEARCH=true` to Claude Code so MCP tool schemas load on
   demand from the start rather than only above Claude Code's 10% threshold.
 - **On-demand tool gateway for other AI programs** (`mcp_tool_gateway`):
-  for Codex, Antigravity, Cursor, OpenCode, and other non-Claude CLIs,
-  switches Octet's own tools to on-demand search and folds non-eager stdio
-  tool servers into a single `octet-mcp` gateway (`mcp_search` /
-  `mcp_call`). Eager servers, servers on the web, and Claude Code stay
-  direct.
+  for Codex, Cursor, OpenCode, and other CLIs that load all MCP tool
+  schemas up front, switches Octet's own tools to on-demand search and
+  folds non-eager stdio tool servers into a single `octet-mcp` gateway
+  (`mcp_search` / `mcp_call`). Eager servers, servers on the web, Claude
+  Code, and Antigravity (which natively lazy-loads MCP schemas from disk)
+  stay direct.
 
 None of this has been tried with the real programs or real keys yet.
 

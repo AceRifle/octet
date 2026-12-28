@@ -497,7 +497,7 @@ impl AcpBackend {
         let (handed, left_out) = crate::mcp::hand_over_with_gateway(
             &config.mcp_servers,
             config.mcp_launcher.as_ref(),
-            config.mcp_tool_gateway,
+            crate::uses_mcp_tool_gateway(spec.id, config.mcp_tool_gateway),
             &crate::mcp::from_env,
         );
         for text in left_out {
@@ -887,8 +887,12 @@ fn decide(id: &Value, params: &Value, shared: &Mutex<Shared>, policy: &Policy) -
     // whose request carries no readable command often names it as the
     // request's title (Antigravity 1.5.17 does both: `rawInput.CommandLine`
     // and the bare command as the title).
-    let command = permission::command_of(call)
-        .or_else(|| call["title"].as_str().filter(|_| kind == "execute").map(str::to_string));
+    let command = permission::command_of(call).or_else(|| {
+        call["title"]
+            .as_str()
+            .filter(|_| kind == "execute" && translate::mcp_tool_call(call).is_none())
+            .map(str::to_string)
+    });
     if let Some(command) = command {
         if let Some(reason) = crate::guard_reason(policy.guard.as_ref(), &command, Some(&policy.cwd)) {
             return Decided::Refused {
@@ -910,8 +914,8 @@ fn decide(id: &Value, params: &Value, shared: &Mutex<Shared>, policy: &Policy) -
             shared
                 .approvals
                 .insert(approval.clone(), Waiting { rpc_id: id.clone(), options: options.clone() });
-            let tool = tool_name(&kind).to_string();
-            let input = tool_input(call);
+            let (tool, input) = translate::mcp_tool_call(call)
+                .unwrap_or_else(|| (tool_name(&kind).to_string(), tool_input(call)));
             Decided::Ask(EventKind::ApprovalRequest {
                 id: approval,
                 summary: tool_summary(&tool, &input),

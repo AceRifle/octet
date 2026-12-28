@@ -503,6 +503,7 @@ describe("workHeading and summarizeBurst", () => {
     expect(toolCategory({ name: "computer_screenshot" })).toBe("computer");
     expect(toolCategory({ name: "mcp__octet__computer_act" })).toBe("computer");
     expect(toolCategory({ name: "octet.computer_launch" })).toBe("computer");
+    expect(toolCategory({ name: "mcp__octet__tool_search" })).toBe("search");
     expect(shortFileName("src/lib/timeline.ts:10-20")).toBe("timeline.ts");
     expect(shortFileName("C:\\tmp\\rtl-form.png …")).toBe("rtl-form.png");
     expect(shortFileName("bq59qieen.txt")).toBe("bq59qieen.txt");

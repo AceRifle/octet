@@ -315,6 +315,39 @@ fn is_direct_octet_tool(name: &str) -> bool {
         || octet_backend::THREAD_TOOLS.contains(&name)
 }
 
+fn project_deferred_batch<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+    let mut seen_computer_note = false;
+    let mut seen_browser_note = false;
+    tools
+        .into_iter()
+        .map(|tool| {
+            let raw_desc = tool["description"].as_str().unwrap_or_default();
+            let desc = if let Some(stripped) = raw_desc.strip_suffix(COMPUTER_NOTE) {
+                if seen_computer_note {
+                    stripped
+                } else {
+                    seen_computer_note = true;
+                    raw_desc
+                }
+            } else if let Some(stripped) = raw_desc.strip_suffix(BROWSER_NOTE) {
+                if seen_browser_note {
+                    stripped
+                } else {
+                    seen_browser_note = true;
+                    raw_desc
+                }
+            } else {
+                raw_desc
+            };
+            json!({
+                "name": tool["name"],
+                "description": desc,
+                "inputSchema": tool["inputSchema"],
+            })
+        })
+        .collect()
+}
+
 fn search_deferred_tools(deferred_tools: &[Value], query: &str, limit: usize) -> Vec<Value> {
     let limit = limit.clamp(1, 10);
     let trimmed = query.trim().to_ascii_lowercase();
@@ -324,19 +357,11 @@ fn search_deferred_tools(deferred_tools: &[Value], query: &str, limit: usize) ->
         .map(str::to_string)
         .collect();
 
-    let project = |tool: &Value| {
-        json!({
-            "name": tool["name"],
-            "description": tool["description"],
-            "inputSchema": tool["inputSchema"],
-        })
-    };
-
     if trimmed.is_empty() || trimmed == "*" || tokens.is_empty() {
-        return deferred_tools.iter().take(limit).map(project).collect();
+        return project_deferred_batch(deferred_tools.iter().take(limit));
     }
 
-    let mut scored: Vec<(u32, usize, &Value)> = deferred_tools
+    let mut scored: Vec<(u32, bool, usize, &Value)> = deferred_tools
         .iter()
         .enumerate()
         .filter_map(|(idx, tool)| {
@@ -349,30 +374,40 @@ fn search_deferred_tools(deferred_tools: &[Value], query: &str, limit: usize) ->
                 .unwrap_or_default();
 
             let mut score = 0u32;
+            let mut matched_name_or_param = false;
             if name == trimmed {
                 score += 100;
+                matched_name_or_param = true;
             } else if name.contains(&trimmed) {
                 score += 40;
+                matched_name_or_param = true;
             }
             for token in &tokens {
                 if segments.iter().any(|seg| seg == token) {
                     score += 25;
+                    matched_name_or_param = true;
                 } else if name.contains(token.as_str()) {
                     score += 15;
+                    matched_name_or_param = true;
                 }
                 if props.iter().any(|p| p.contains(token.as_str())) {
                     score += 8;
+                    matched_name_or_param = true;
                 }
                 if desc.contains(token.as_str()) {
                     score += 5;
                 }
             }
-            (score > 0).then_some((score, idx, tool))
+            (score > 0).then_some((score, matched_name_or_param, idx, tool))
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().take(limit).map(|(_, _, tool)| project(tool)).collect()
+    if scored.iter().any(|(_, strong, _, _)| *strong) {
+        scored.retain(|(_, strong, _, _)| *strong);
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    project_deferred_batch(scored.into_iter().take(limit).map(|(_, _, _, tool)| tool))
 }
 
 fn parse_tool_call_args(arguments: &Value) -> Result<(String, Value)> {
@@ -1241,7 +1276,7 @@ async fn call(
                     false,
                 ));
             }
-            let body = serde_json::to_string_pretty(&json!({
+            let body = serde_json::to_string(&json!({
                 "tools": matches,
                 "total_deferred": deferred_tools.len(),
             }))?;
@@ -2656,6 +2691,42 @@ mod tests {
 
         let capped = search_deferred_tools(&deferred, "*", 50);
         assert_eq!(capped.len(), 10);
+
+        // 3b. Strong name/parameter hits drop incidental description-only noise
+        // and deduplicate repeated family notes across a returned batch.
+        let mut with_computer = deferred.clone();
+        with_computer[0] = delegate_tool_schema(
+            "Hand a task to a sub-agent on another computer in your Octet Connect.".into(),
+        );
+        with_computer.extend(computer_tools());
+        let computer_hits = search_deferred_tools(&with_computer, "computer", 10);
+        let hit_names: Vec<&str> = computer_hits.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(hit_names, octet_backend::COMPUTER_TOOLS);
+        let note_count = computer_hits
+            .iter()
+            .filter(|t| t["description"].as_str().unwrap_or_default().contains("opt-in per computer"))
+            .count();
+        assert_eq!(note_count, 1, "COMPUTER_NOTE should appear once per batch, not on every tool");
+
+        // Parameter matches still surface alongside name matches.
+        let screenshot_hits = search_deferred_tools(&with_computer, "screenshot", 10);
+        let ss_names: Vec<&str> = screenshot_hits.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(ss_names.contains(&"computer_screenshot"), "{ss_names:?}");
+        assert!(ss_names.contains(&"computer_snapshot"), "{ss_names:?}");
+        assert!(ss_names.contains(&"browser_snapshot"), "{ss_names:?}");
+
+        // Pure description queries still work when nothing matches a name or param.
+        let desc_hits = search_deferred_tools(&with_computer, "sub-agent", 5);
+        assert!(desc_hits.iter().any(|t| t["name"] == "delegate"), "{desc_hits:?}");
+
+        // Browser batch deduplicates BROWSER_NOTE.
+        let browser_hits = search_deferred_tools(&with_computer, "browser", 10);
+        assert_eq!(browser_hits.len(), octet_backend::BROWSER_TOOLS.len());
+        let browser_note_count = browser_hits
+            .iter()
+            .filter(|t| t["description"].as_str().unwrap_or_default().contains("information from a stranger"))
+            .count();
+        assert_eq!(browser_note_count, 1, "BROWSER_NOTE should appear once per batch");
 
         // 4. tool_call argument validation & strict scoping to Octet's own tools.
         let (name, args) = parse_tool_call_args(&json!({ "name": "browser_tabs" })).unwrap();

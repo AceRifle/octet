@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use common::*;
 use octet_core::event::{ApprovalDecision, Event, EventKind, StopReason};
-use octet_core::model::PermissionMode;
+use octet_core::model::{PermissionMode, Target};
 use serde_json::{json, Value};
 
 const SECRET: &str = "s3cret-narwhal-9191";
@@ -492,6 +492,7 @@ async fn codex_and_acp_use_deferred_octet_and_mcp_gateway_without_leaking_secret
 
     h.account("codex", "work-codex").await;
     h.account("cursor", "main").await;
+    h.account("antigravity", "google").await;
 
     let mut settings = h.client.settings().await.unwrap();
     settings.mcp_tool_gateway = true;
@@ -661,6 +662,44 @@ async fn codex_and_acp_use_deferred_octet_and_mcp_gateway_without_leaking_secret
     assert_eq!(
         started(&h, "acp", "octet-mcp"),
         (vec!["mcp_search".to_string(), "mcp_call".to_string()], Some(0), String::new())
+    );
+
+    // --- Antigravity thread: stays direct even with mcp_tool_gateway on ---
+    // Antigravity natively lazy-loads MCP schemas from disk, so wrapping it
+    // behind the CLI gateway only adds double indirection and extra tokens.
+    std::fs::write(h.paths.root().join("fake-agy-no-settings"), "").unwrap();
+    let agy_target = Target::new("antigravity", "default");
+    let agy = h.client.create_thread(&h.project, Some(agy_target), None, None).await.unwrap().meta.id;
+    h.subscribe(&agy, 0).await;
+    h.ask(&agy, "hello").await;
+
+    let agy_record: Vec<Value> = std::fs::read_to_string(h.agy_home().join("acp-record.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let agy_opened = agy_record.iter().rfind(|entry| entry["method"] == "session/new").expect("agy session");
+    let agy_handed = agy_opened["params"]["mcpServers"].as_array().unwrap();
+    let agy_octet = agy_handed.iter().find(|s| s["name"] == "octet").expect("octet in agy mcpServers");
+    assert!(
+        !agy_octet["args"].as_array().unwrap().iter().any(|a| a == "--deferred"),
+        "Antigravity must keep octet direct (no --deferred): {agy_octet}"
+    );
+    assert!(
+        agy_handed.iter().all(|s| s["name"] != "octet-mcp"),
+        "Antigravity must not receive octet-mcp gateway: {agy_handed:?}"
+    );
+    assert!(
+        agy_handed.iter().any(|s| s["name"] == "notes"),
+        "Antigravity should receive non-eager user MCP servers directly: {agy_handed:?}"
+    );
+    assert!(
+        agy_handed.iter().any(|s| s["name"] == "pinned"),
+        "Antigravity should receive eager user MCP servers directly: {agy_handed:?}"
+    );
+    assert!(
+        !serde_json::to_string(&agy_record).unwrap().contains(SECRET),
+        "secret leaked into agy acp-record"
     );
 
     // --- Secret hygiene check ---

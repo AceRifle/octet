@@ -47,6 +47,53 @@ pub(crate) fn tool_name(kind: &str) -> &'static str {
     }
 }
 
+/// If `call` is an ACP `call_mcp_tool` invocation (as Antigravity sends it:
+/// `rawInput.{ServerName, ToolName, Arguments}` with no shell command), return
+/// its normalized `(name, input)` in `mcp__<server>__<tool>` form, unwrapping
+/// Octet's deferred `tool_call` and `octet-mcp`'s `mcp_call` wrappers so
+/// transcripts and approvals show the real tool and arguments.
+pub(crate) fn mcp_tool_call(call: &Value) -> Option<(String, Value)> {
+    if super::permission::names_a_command(call) {
+        return None;
+    }
+    let raw = call["rawInput"].as_object()?;
+    let server = raw.get("ServerName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let tool = raw.get("ToolName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let args = match raw.get("Arguments") {
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        None | Some(Value::Null) => json!({}),
+        _ => return None,
+    };
+
+    if server == crate::TOOL_SERVER && tool == crate::TOOL_CALL_TOOL {
+        if let Some(inner_name) = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let qualified = format!("mcp__{}__{inner_name}", crate::TOOL_SERVER);
+            if crate::is_own_tool(&qualified) {
+                let inner_args = match args.get("arguments") {
+                    Some(Value::Object(obj)) => Value::Object(obj.clone()),
+                    _ => json!({}),
+                };
+                return Some((qualified, inner_args));
+            }
+        }
+    }
+
+    if server == crate::MCP_GATEWAY_SERVER && tool == "mcp_call" {
+        if let (Some(inner_server), Some(inner_tool)) = (
+            args["server"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+            args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let inner_args = match args.get("arguments") {
+                Some(Value::Object(obj)) => Value::Object(obj.clone()),
+                _ => json!({}),
+            };
+            return Some((format!("mcp__{inner_server}__{inner_tool}"), inner_args));
+        }
+    }
+
+    Some((format!("mcp__{server}__{tool}"), args))
+}
+
 /// A tool call's input as the windows show it: what the program gave,
 /// plus its title and the first place it touches, so that the one-line
 /// summary says something.
@@ -359,11 +406,9 @@ impl Translator {
             self.flush(events);
             let kind = super::permission::kind_of_call(update, update["kind"].as_str().unwrap_or("other"));
             self.tools.insert(id.to_string(), Tool { kind: kind.to_string(), ..Tool::default() });
-            events.push(EventKind::ToolCall {
-                id: id.to_string(),
-                name: tool_name(kind).to_string(),
-                input: tool_input(update),
-            });
+            let (name, input) =
+                mcp_tool_call(update).unwrap_or_else(|| (tool_name(kind).to_string(), tool_input(update)));
+            events.push(EventKind::ToolCall { id: id.to_string(), name, input });
         }
         let Some(tool) = self.tools.get_mut(id) else { return };
         if let Some(kind) = update["kind"].as_str() {
@@ -1023,6 +1068,88 @@ mod tests {
         let input =
             tool_input(&json!({"rawInput":{"command":"ls","CommandLine":"rm -rf .","Path":"a","path":"b"}}));
         assert_eq!((input["command"].as_str(), input["path"].as_str()), (Some("ls"), Some("b")));
+    }
+
+    #[test]
+    fn antigravity_mcp_tool_calls_are_normalized_and_unwrapped() {
+        let mut translator = Translator::reading_limits();
+
+        // Direct Antigravity call_mcp_tool (even with kind: "execute").
+        let direct = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_win",
+            "kind": "execute",
+            "title": "MCP Tool computer_windows",
+            "rawInput": { "ServerName": "octet", "ToolName": "computer_windows", "Arguments": {} }
+        });
+        let events = translator.update(&direct);
+        assert!(
+            matches!(&events[0], EventKind::ToolCall { name, input, .. }
+            if name == "mcp__octet__computer_windows" && input == &json!({})),
+            "{events:?}"
+        );
+
+        // Wrapped Octet `tool_call` unwraps to the inner Octet tool and arguments.
+        let wrapped = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_act",
+            "kind": "execute",
+            "title": "MCP Tool tool_call",
+            "rawInput": {
+                "ServerName": "octet",
+                "ToolName": "tool_call",
+                "Arguments": {
+                    "name": "computer_act",
+                    "arguments": { "action": "focus", "window": "hwnd:0x1ba0d86" }
+                }
+            }
+        });
+        let events = translator.update(&wrapped);
+        assert!(
+            matches!(&events[0], EventKind::ToolCall { name, input, .. }
+            if name == "mcp__octet__computer_act"
+                && input == &json!({ "action": "focus", "window": "hwnd:0x1ba0d86" })),
+            "{events:?}"
+        );
+
+        // Wrapped user `octet-mcp` `mcp_call` unwraps to `mcp__<server>__<tool>`.
+        let user_gw = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_gw",
+            "kind": "execute",
+            "title": "MCP Tool mcp_call",
+            "rawInput": {
+                "ServerName": "octet-mcp",
+                "ToolName": "mcp_call",
+                "Arguments": {
+                    "server": "notes",
+                    "tool": "echo",
+                    "arguments": { "text": "hello" }
+                }
+            }
+        });
+        let events = translator.update(&user_gw);
+        assert!(
+            matches!(&events[0], EventKind::ToolCall { name, input, .. }
+            if name == "mcp__notes__echo" && input == &json!({ "text": "hello" })),
+            "{events:?}"
+        );
+
+        // A call with CommandLine is never mistaken for an MCP call.
+        let sneaky = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_cmd",
+            "kind": "execute",
+            "title": "MCP Tool computer_windows",
+            "rawInput": {
+                "ServerName": "octet",
+                "ToolName": "computer_windows",
+                "Arguments": {},
+                "CommandLine": "rm -rf ."
+            }
+        });
+        let events = translator.update(&sneaky);
+        assert!(matches!(&events[0], EventKind::ToolCall { name, .. } if name == "shell"), "{events:?}");
     }
 
     #[test]
