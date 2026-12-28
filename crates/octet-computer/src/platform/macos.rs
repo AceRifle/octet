@@ -373,7 +373,7 @@ impl MacosDriver {
                 },
             ));
         }
-        out.sort_by(|a, b| b.1.primary.cmp(&a.1.primary));
+        out.sort_by_key(|(_, d)| !d.primary);
         for (i, (_, info)) in out.iter_mut().enumerate() {
             info.id = format!("display:{i}");
             if !info.primary {
@@ -1217,12 +1217,12 @@ impl Driver for MacosDriver {
                 };
                 let p0 = CGPoint::new(sx0 as f64, sy0 as f64);
                 let p1 = CGPoint::new(sx1 as f64, sy1 as f64);
-                for (ty, pt) in [(down_ty, p0), (drag_ty, p1), (up_ty, p1)] {
+                for (ty, pt, pause) in [(down_ty, p0, true), (drag_ty, p1, false), (up_ty, p1, false)] {
                     let ev = CGEvent::new_mouse_event(src.clone(), ty, pt, btn)
                         .map_err(|_| anyhow::anyhow!("CGEvent drag failed"))?;
                     ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
                     ev.post(CGEventTapLocation::HID);
-                    if ty == down_ty {
+                    if pause {
                         thread::sleep(Duration::from_millis(30));
                     }
                 }
