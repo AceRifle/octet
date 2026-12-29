@@ -393,7 +393,12 @@ function Picture({ thread, tab, page, seen, connection, use, mayAct, onNudge, on
           place.width = frame.width;
           place.height = frame.height;
         }
-        place.getContext("2d")?.drawImage(picture, 0, 0, frame.width, frame.height);
+        const ctx = place.getContext("2d");
+        if (ctx !== null) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(picture, 0, 0, frame.width, frame.height);
+        }
         stats.drawn += 1;
         stats.decodeMs += now - started;
         stats.drawnAt = [...stats.drawnAt.filter((at) => now - at < 1000), now];

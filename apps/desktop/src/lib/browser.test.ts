@@ -104,12 +104,18 @@ describe("the picture's place", () => {
     expect(fitInto({ width: 0, height: 0 }, { width: 300, height: 300 }).width).toBe(0);
   });
 
-  it("asks for the screen's pixels, never more than the page", () => {
+  it("asks for the full native page grid up to 1920px (or higher on larger screens), never more than the page", () => {
     const page = { width: 1280, height: 800 };
-    expect(wantedSize({ width: 640, height: 400 }, 1, page)).toEqual({ width: 640, height: 400 });
-    expect(wantedSize({ width: 640, height: 400 }, 1.5, page)).toEqual({ width: 960, height: 600 });
+    expect(wantedSize({ width: 560, height: 350 }, 1, page)).toEqual(page);
+    expect(wantedSize({ width: 640, height: 400 }, 1, page)).toEqual(page);
+    expect(wantedSize({ width: 400, height: 250 }, 1.5, page)).toEqual(page);
     expect(wantedSize({ width: 640, height: 400 }, 3, page)).toEqual(page);
-    expect(wantedSize({ width: 640, height: 400 }, Number.NaN, page)).toEqual({ width: 640, height: 400 });
+    expect(wantedSize({ width: 400, height: 250 }, Number.NaN, page)).toEqual(page);
+    // Phone / tablet presets stay 1:1 native even in narrow boxes.
+    expect(wantedSize({ width: 195, height: 422 }, 1, { width: 390, height: 844 })).toEqual({ width: 390, height: 844 });
+    // Very large custom viewports are bounded at 1920px unless screen pixels demand more.
+    expect(wantedSize({ width: 640, height: 320 }, 1, { width: 4000, height: 2000 })).toEqual({ width: 1920, height: 960 });
+    expect(wantedSize({ width: 1280, height: 640 }, 2, { width: 4000, height: 2000 })).toEqual({ width: 2560, height: 1280 });
     expect(wantedSize({ width: 0, height: 0 }, 2, page)).toEqual({ width: 1, height: 1 });
     expect(sameSize({ width: 1, height: 2 }, { width: 1, height: 2 })).toBe(true);
     expect(sameSize({ width: 1, height: 2 }, { width: 2, height: 2 })).toBe(false);

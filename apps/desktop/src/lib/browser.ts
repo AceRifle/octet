@@ -100,15 +100,22 @@ export function fitInto(page: PageSize, box: PageSize): Fit {
 }
 
 /**
- * The size of picture to ask the engine for: what the fitted picture covers
- * in the screen's own pixels (CSS size × device pixel ratio), never more than
- * the page, never less than one pixel.
+ * The size of picture to ask the engine for: the page's full native pixel
+ * grid up to 1920 px (or higher when the physical screen pixels exceed 1920),
+ * never more than the page and never less than one pixel. Asking for the
+ * native page grid avoids fractional browser-side downscaling before JPEG
+ * encoding and double-resampling blur when the canvas scales to fit.
  */
 export function wantedSize(fit: Pick<Fit, "width" | "height">, ratio: number, page: PageSize): PageSize {
+  if (fit.width <= 0 || fit.height <= 0 || page.width <= 0 || page.height <= 0) {
+    return { width: 1, height: 1 };
+  }
   const dpr = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+  const ceiling = Math.max(1920, Math.round(fit.width * dpr), Math.round(fit.height * dpr));
+  const scale = Math.min(1, ceiling / Math.max(page.width, page.height));
   return {
-    width: Math.max(1, Math.min(page.width, Math.round(fit.width * dpr))),
-    height: Math.max(1, Math.min(page.height, Math.round(fit.height * dpr))),
+    width: Math.max(1, Math.round(page.width * scale)),
+    height: Math.max(1, Math.round(page.height * scale)),
   };
 }
 

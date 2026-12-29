@@ -2,25 +2,25 @@
 //!
 //! - Nothing is made until a stream is started for a tab, and nothing after
 //!   it was stopped.
-//! - Frames are JPEG and never larger than the size the watcher names (but
-//!   see [`moving`] for a still 1 pixel wide); the page's own size does not
-//!   change ([`fit`]).
+//! - Frames are JPEG and never larger than the size the watcher names; the
+//!   page's own size does not change ([`fit`]).
 //! - Each frame waits for the caller's [`Stream::ack`] before the next is
 //!   asked for: the browser itself holds the next screencast frame back until
 //!   the last one is acknowledged, so a slow watcher never makes frames pile
 //!   up.
 //! - While the page keeps changing, frames come from the browser's
-//!   screencast at three quarters of the size ([`moving`]) and lower
-//!   quality, at most one every [`MOVING_EVERY`] (20 a second): a watcher's
-//!   acknowledgement that comes sooner after the frame was handed out is
-//!   held back from the browser until then (and sent by the next call of
-//!   [`Stream::next`]), so the browser makes no frame meanwhile instead of
-//!   making frames to be thrown away. Once the page has **settled** — no
-//!   new screencast frame for [`SETTLE`] after the last one was acknowledged
-//!   *to the browser* — one sharp still at the full size follows (a
-//!   screenshot), and then nothing until the page changes again. While an
-//!   acknowledgement is held back the browser may send nothing, so that time
-//!   never counts as quiet: the [`SETTLE`] begins when the browser is told.
+//!   screencast at full size (up to [`MOVING_WIDEST`] wide) and crisp
+//!   [`MOVING_QUALITY`] JPEG, at most one every [`MOVING_EVERY`] (20 a
+//!   second): a watcher's acknowledgement that comes sooner after the frame
+//!   was handed out is held back from the browser until then (and sent by
+//!   the next call of [`Stream::next`]), so the browser makes no frame
+//!   meanwhile instead of making frames to be thrown away. Once the page has
+//!   **settled** — no new screencast frame for [`SETTLE`] after the last one
+//!   was acknowledged *to the browser* — one sharp still at the full size
+//!   and [`STILL_QUALITY`] follows (a screenshot), and then nothing until
+//!   the page changes again. While an acknowledgement is held back the
+//!   browser may send nothing, so that time never counts as quiet: the
+//!   [`SETTLE`] begins when the browser is told.
 //! - Not every screencast frame is a change. A frame that repeats the last
 //!   one or any picture dropped as no change since a picture was last handed
 //!   out (the page as it was, however late the browser sends it), a frame
@@ -117,14 +117,13 @@ pub const ECHO: Duration = Duration::from_millis(250);
 /// later still would be handed out as one (a frame too many, nothing lost).
 pub const PICTURE_ECHO_MOST: Duration = Duration::from_secs(5);
 /// JPEG quality of the frames while the page changes.
-pub const MOVING_QUALITY: u32 = 50;
+pub const MOVING_QUALITY: u32 = 85;
 /// The least time between two frames handed out while the page changes: at
 /// most 20 a second. Kept by holding back the browser's acknowledgement of
 /// the last frame (see the module's notes).
 pub const MOVING_EVERY: Duration = Duration::from_millis(50);
-/// The widest a frame is made while the page changes (unless half the
-/// still is wider: see [`moving`]).
-pub const MOVING_WIDEST: u32 = 640;
+/// The widest a frame is made while the page changes.
+pub const MOVING_WIDEST: u32 = 1920;
 /// How often the stream looks at a page at rest once the quick looks after
 /// its still are over (see the module's notes): one screenshot this long
 /// after the last.
@@ -137,7 +136,7 @@ const ECHOES_KEPT: usize = 16;
 /// A browser that answers sooner (most do, in 20–50 ms) is never nudged.
 const NUDGE_AFTER: Duration = Duration::from_millis(50);
 /// JPEG quality of the still once it has settled.
-pub const STILL_QUALITY: u32 = 85;
+pub const STILL_QUALITY: u32 = 95;
 
 /// A width and a height in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,28 +167,15 @@ pub fn half(size: Size) -> Size {
 }
 
 /// The size of the frames while the page changes, for a still of `full`:
-/// three quarters of it, but at most [`MOVING_WIDEST`] wide and never less
-/// than [`half`] of it (when half is wider than that, half), keeping the
-/// still's shape.
+/// full 1:1 resolution up to [`MOVING_WIDEST`] on each axis (keeping the
+/// still's shape), so continuously animating pages, scrolling, and hover
+/// states stay sharp instead of dropping to low-resolution frames.
 ///
-/// Never the still's own width. A drawing at the still's width is how the
-/// still's echo is known (`Stream::is_echo` judges by the width the page
-/// was drawn at), and the watcher is told a still from a moving frame by
-/// `Frame::sharp`; keeping the two widths apart as well means that nothing
-/// that tells pictures by their width can take one for the other. Three
-/// quarters (or half) of a width of 2 or more is always narrower; a still
-/// 1 pixel wide has no narrower width, so its moving frames are 2 pixels
-/// wide (the one case where a frame is wider than the watcher asked).
+/// Still vs. moving frames are distinguished by [`Frame::sharp`], and still
+/// echoes are filtered by [`Stream::is_echo`] (layout dimensions and
+/// arrival timing) plus content-hash deduplication.
 pub fn moving(full: Size) -> Size {
-    let full_width = full.width.max(1) as u64;
-    let full_height = full.height.max(1) as u64;
-    let half_width = (full_width / 2).max(1);
-    let mut width = (full_width * 3 / 4).min(MOVING_WIDEST as u64).max(half_width);
-    if width == full_width {
-        width = full_width + 1;
-    }
-    let height = (full_height * width / full_width).max(1);
-    Size { width: width as u32, height: height as u32 }
+    fit(full, Size { width: MOVING_WIDEST, height: MOVING_WIDEST })
 }
 
 /// The width and height a JPEG says it has (its frame header), if it is one.
@@ -874,45 +860,32 @@ mod tests {
     }
 
     #[test]
-    fn frames_while_moving_are_three_quarters_at_most_640_wide_and_never_the_stills_width() {
+    fn frames_while_moving_keep_full_resolution_up_to_moving_widest() {
         let page = size(1280, 800);
         // (asked, the still, the moving frames)
         for (asked, still, small) in [
-            (size(640, 640), size(640, 400), size(480, 300)),
-            (size(641, 10_000), size(641, 400), size(480, 299)),
-            (size(853, 10_000), size(853, 533), size(639, 399)),
-            (size(854, 10_000), size(854, 533), size(640, 399)),
-            (size(1280, 800), size(1280, 800), size(640, 400)),
-            (size(4000, 4000), size(1280, 800), size(640, 400)),
-            // A still 1 pixel wide: the one width with none narrower.
-            (size(1, 1), size(1, 1), size(2, 2)),
-            (size(1, 640), size(1, 1), size(2, 2)),
-            (size(2, 2), size(2, 1), size(1, 1)),
-            (size(3, 3), size(3, 1), size(2, 1)),
+            (size(640, 640), size(640, 400), size(640, 400)),
+            (size(854, 10_000), size(854, 533), size(854, 533)),
+            (size(1280, 800), size(1280, 800), size(1280, 800)),
+            (size(4000, 4000), size(1280, 800), size(1280, 800)),
+            (size(1, 1), size(1, 1), size(1, 1)),
+            (size(2, 2), size(2, 1), size(2, 1)),
         ] {
             assert_eq!(fit(page, asked), still, "asked {asked:?}");
             assert_eq!(moving(still), small, "asked {asked:?}");
         }
-        // Half is wider than 640: half.
-        assert_eq!(moving(size(1920, 1080)), size(960, 540));
-        // Every asked width, on pages of three shapes: never the still's
-        // width, never less than half, three quarters up to 640 wide.
-        for page in [size(1280, 800), size(390, 844), size(1920, 1080)] {
-            for width in 1..=2000 {
+        // Up to MOVING_WIDEST: exact 1:1; beyond MOVING_WIDEST: capped keeping aspect ratio.
+        assert_eq!(moving(size(1920, 1080)), size(1920, 1080));
+        assert_eq!(moving(size(2560, 1600)), size(1920, 1200));
+        for page in [size(1280, 800), size(390, 844), size(1920, 1080), size(2560, 1440)] {
+            for width in [1, 2, 100, 560, 640, 1280, 1920, 2560] {
                 let still = fit(page, size(width, 10_000));
                 let small = moving(still);
-                assert_ne!(small.width, still.width, "page {page:?}, asked {width}");
-                assert!(small.height >= 1);
-                if still.width > 1 {
-                    assert!(small.width < still.width, "page {page:?}, asked {width}");
-                    assert!(small.width >= half(still).width, "page {page:?}, asked {width}");
-                    let three_quarters = still.width * 3 / 4;
-                    if half(still).width <= MOVING_WIDEST {
-                        assert_eq!(small.width, three_quarters.min(MOVING_WIDEST).max(half(still).width));
-                        assert!(small.width <= MOVING_WIDEST);
-                    } else {
-                        assert_eq!(small.width, half(still).width);
-                    }
+                assert!(small.width >= 1 && small.height >= 1);
+                assert!(small.width <= MOVING_WIDEST && small.height <= MOVING_WIDEST);
+                assert!(small.width <= still.width && small.height <= still.height);
+                if still.width <= MOVING_WIDEST && still.height <= MOVING_WIDEST {
+                    assert_eq!(small, still, "page {page:?}, asked {width}");
                 }
             }
         }

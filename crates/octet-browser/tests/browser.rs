@@ -789,9 +789,10 @@ async fn a_stream_follows_a_changing_page_and_settles_sharp(browser: Arc<Browser
             moving.len()
         );
     }
-    // The moving size: three quarters of the still's (T5b; half before).
+    // Moving frames keep the full requested size (up to MOVING_WIDEST) so
+    // animations and scrolling stay crisp.
     let moving_size = octet_browser::moving(stream.full_size());
-    assert_eq!(moving_size, Size { width: 480, height: 300 });
+    assert_eq!(moving_size, Size { width: 640, height: 400 });
     assert!(moving.iter().all(|(size, ..)| *size == moving_size), "{moving:?}");
     assert_eq!(still.size, Size { width: 640, height: 400 });
     let span = moving.last().map_or(Duration::ZERO, |last| last.2 - moving[0].2);
