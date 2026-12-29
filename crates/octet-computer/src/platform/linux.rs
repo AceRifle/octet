@@ -1029,8 +1029,8 @@ impl Driver for LinuxDriver {
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
         if display.is_none() {
-            if let Some(reason) = self.check_kill_switch(expected_cursor) {
-                bail!("Stopped by user kill switch ({reason:?}).");
+            if let Some(exp) = expected_cursor {
+                check_linux_mouse_drift(exp)?;
             }
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
@@ -1178,8 +1178,8 @@ impl Driver for LinuxDriver {
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
-        if let Some(reason) = self.check_kill_switch(expected_cursor) {
-            bail!("Stopped by user kill switch ({reason:?}).");
+        if let Some(exp) = expected_cursor {
+            check_linux_mouse_drift(exp)?;
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }
@@ -1219,39 +1219,7 @@ impl Driver for LinuxDriver {
         })
     }
 
-    fn check_kill_switch(&self, expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
-        if let Some((ex, ey)) = expected_cursor {
-            if has_tool("xdotool") && std::env::var_os("DISPLAY").is_some() {
-                let out = Command::new("xdotool")
-                    .args(["getmouselocation", "--shell"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()?;
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    let mut mx = None;
-                    let mut my = None;
-                    for line in text.lines() {
-                        if let Some(v) = line.strip_prefix("X=") {
-                            mx = v.trim().parse::<i32>().ok();
-                        } else if let Some(v) = line.strip_prefix("Y=") {
-                            my = v.trim().parse::<i32>().ok();
-                        }
-                    }
-                    if let (Some(cx), Some(cy)) = (mx, my) {
-                        let dx = (cx - ex).abs();
-                        let dy = (cy - ey).abs();
-                        let delta_px =
-                            (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
-                        if delta_px > KILL_DRIFT_PX {
-                            return Some(KillReason::UserMovedMouse { delta_px });
-                        }
-                    }
-                }
-            }
-        }
+    fn check_kill_switch(&self, _expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
         None
     }
 
@@ -1333,4 +1301,45 @@ impl Driver for LinuxDriver {
         };
         Ok(rt.state.clone())
     }
+}
+
+fn check_linux_mouse_drift(expected_cursor: (i32, i32)) -> Result<()> {
+    let (ex, ey) = expected_cursor;
+    if !has_tool("xdotool") || std::env::var_os("DISPLAY").is_none() {
+        return Ok(());
+    }
+    let Ok(out) = Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Ok(());
+    };
+    if !out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut mx = None;
+    let mut my = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("X=") {
+            mx = v.trim().parse::<i32>().ok();
+        } else if let Some(v) = line.strip_prefix("Y=") {
+            my = v.trim().parse::<i32>().ok();
+        }
+    }
+    if let (Some(cx), Some(cy)) = (mx, my) {
+        let dx = (cx - ex).abs();
+        let dy = (cy - ey).abs();
+        let delta_px = (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
+        if delta_px > KILL_DRIFT_PX {
+            bail!(
+                "Stopped mouse control because you moved the mouse ({delta_px} px) (Computer Use \
+                 is still active)."
+            );
+        }
+    }
+    Ok(())
 }

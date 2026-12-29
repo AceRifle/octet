@@ -62,6 +62,11 @@ const WAIT_SECS_DEFAULT: u64 = 5;
 const WAIT_SCREEN_SECS_DEFAULT: u64 = 2;
 const WAIT_SECS_MAX: u64 = 30;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Brief post-action settle before capturing a trailing `screenshot: true`
+/// frame so animated menus/popups (Start Menu, Win11 context menus, dialogs)
+/// and browser smooth-scrolling have finished painting.
+const POST_ACTION_SHOT_SETTLE_MS: u64 = 250;
+const POST_SCROLL_SHOT_SETTLE_MS: u64 = 350;
 /// Maximum actions batched in a single `computer_act` call.
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_STEP_WAIT_MS: u64 = 10_000;
@@ -472,7 +477,9 @@ impl ComputerTool {
 
 fn display_app(win: &WindowInfo) -> &str {
     let app = win.app.trim();
-    if !app.is_empty() {
+    if app.eq_ignore_ascii_case("ApplicationFrameHost") && !win.title.trim().is_empty() {
+        win.title.trim()
+    } else if !app.is_empty() {
         app
     } else if !win.title.trim().is_empty() {
         win.title.trim()
@@ -662,6 +669,10 @@ impl Engine {
 
     /// Check all pre-execution guards for an AI Computer Use tool call.
     fn computer_tool_guard(&self, thread: &str) -> Option<String> {
+        self.computer_tool_guard_for(thread, false)
+    }
+
+    fn computer_tool_guard_for(&self, thread: &str, allow_when_paused: bool) -> Option<String> {
         let Some(snapshot) = self.threads.get(thread) else {
             return Some(NOT_WORKING.to_string());
         };
@@ -689,7 +700,7 @@ impl Engine {
                         .to_string(),
                 );
             }
-            if lock.holder == ComputerHolder::Paused {
+            if lock.holder == ComputerHolder::Paused && !allow_when_paused {
                 let reason = lock.paused_reason.as_deref().unwrap_or("Paused by user.");
                 return Some(format!(
                     "Computer Use is paused in this thread ({reason}). Wait until the user hands control back."
@@ -700,7 +711,9 @@ impl Engine {
     }
 
     pub(super) fn computer_tool_then(&mut self, thread: &str, name: &str, input: &Value, done: Done) {
-        if let Some(reason) = self.computer_tool_guard(thread) {
+        let normalized_name = name.trim_start_matches("mcp__octet__").trim_start_matches("octet.");
+        let allow_when_paused = normalized_name == "computer_release";
+        if let Some(reason) = self.computer_tool_guard_for(thread, allow_when_paused) {
             return done(self, ToolSaid::failed(reason));
         }
         let tool = match ComputerTool::parse(name, input) {
@@ -873,7 +886,8 @@ impl Engine {
         done_on_deny: Done,
         on_allow: impl FnOnce(&mut Engine, String, Done) + Send + 'static,
     ) {
-        if let Some(reason) = self.computer_tool_guard(&thread) {
+        let allow_when_paused = kind == Kind::Release;
+        if let Some(reason) = self.computer_tool_guard_for(&thread, allow_when_paused) {
             return done_on_deny(self, ToolSaid::failed(reason));
         }
         let Some(snapshot) = self.threads.get(&thread) else {
@@ -1171,7 +1185,12 @@ impl Engine {
         if idx >= steps.len() {
             let body = completed.join("\n");
             if screenshot {
-                return self.finish_screen_with_shot(thread, display, max_width, body, done);
+                let settle_ms = match steps.last() {
+                    Some(ActStep::WaitMs(_)) => 0,
+                    Some(ActStep::Action(Action::Scroll { .. })) => POST_SCROLL_SHOT_SETTLE_MS,
+                    _ => POST_ACTION_SHOT_SETTLE_MS,
+                };
+                return self.finish_screen_with_shot(thread, display, max_width, settle_ms, body, done);
             }
             return done(self, ToolSaid::ok(body));
         }
@@ -1328,7 +1347,7 @@ impl Engine {
                                                 "User handled the system security prompt on screen. Fresh screenshot attached so you can continue accurately.",
                                             );
                                             return engine.finish_screen_with_shot(
-                                                thread, display, max_width, note, done,
+                                                thread, display, max_width, 0, note, done,
                                             );
                                         }
                                         engine.execute_screen_action_step(
@@ -1464,6 +1483,7 @@ impl Engine {
         thread: String,
         display: Option<String>,
         max_width: u32,
+        settle_ms: u64,
         prefix: String,
         done: Done,
     ) {
@@ -1473,6 +1493,16 @@ impl Engine {
         let (dir, seq) = next_shot_setup(&self.paths, &thread, &mut self.computer.shots);
         self.off_loop(
             move || {
+                if settle_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(settle_ms);
+                    while Instant::now() < deadline {
+                        if driver.check_kill_switch(None).is_some() {
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(50)));
+                    }
+                }
                 let cap =
                     driver.screenshot_screen(display.as_deref(), max_width, &own_pids, &extra_excluded)?;
                 let path = write_and_prune_shot(&dir, seq, &cap.image.png_bytes)?;
@@ -1614,11 +1644,26 @@ impl Engine {
         if idx >= steps.len() {
             let body = completed.join("\n");
             if screenshot {
+                let settle_ms = match steps.last() {
+                    Some(ActStep::WaitMs(_)) => 0,
+                    Some(ActStep::Action(Action::Scroll { .. })) => POST_SCROLL_SHOT_SETTLE_MS,
+                    _ => POST_ACTION_SHOT_SETTLE_MS,
+                };
                 let driver = self.computer.driver.clone();
                 let win_id = win.id.clone();
                 let (dir, seq) = next_shot_setup(&self.paths, &thread, &mut self.computer.shots);
                 return self.off_loop(
                     move || {
+                        if settle_ms > 0 {
+                            let deadline = Instant::now() + Duration::from_millis(settle_ms);
+                            while Instant::now() < deadline {
+                                if driver.check_kill_switch(None).is_some() {
+                                    break;
+                                }
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                std::thread::sleep(rem.min(Duration::from_millis(50)));
+                            }
+                        }
                         let img = driver.screenshot(&win_id, max_width)?;
                         let path = write_and_prune_shot(&dir, seq, &img.png_bytes)?;
                         Ok((win_id, path, img))
@@ -1631,7 +1676,9 @@ impl Engine {
                             engine.computer.ai_shot_dims.insert((thread.clone(), win_id), (w, h));
                             let inline = encode_tool_image(&img.mime, &img.png_bytes);
                             let text = format!(
-                                "{body}\n\nCaptured screenshot ({w} × {h} px; original window {orig_w} × {orig_h} px).\nSaved at: {}",
+                                "{body}\n\nCaptured screenshot ({w} × {h} px; original window {orig_w} × {orig_h} px).\n\
+                                 Coordinates for click/move/drag/scroll are relative to {w} × {h}.\n\
+                                 Saved at: {}",
                                 path.display()
                             );
                             done(engine, ToolSaid::ok_with_image(text, inline));
@@ -1780,6 +1827,7 @@ impl Engine {
         let own_pids = self.computer_own_pids();
         let extra_excluded = self.settings.computer_excluded_apps.clone();
         let win_id = win.id.clone();
+        let is_focus = matches!(action, Action::Focus);
 
         self.off_loop(
             move || {
@@ -1808,8 +1856,18 @@ impl Engine {
                     engine.computer_broadcast_state(&thread);
                     let method =
                         if outcome.used_accessibility { "via accessibility" } else { "via window input" };
+                    let mut line = format!("{summary_for_run} ({method}).");
+                    if is_focus {
+                        if let Some(note_idx) = outcome.summary.find(" (note: ") {
+                            let note = one_line(&outcome.summary[note_idx + 1..], 240);
+                            if !note.is_empty() {
+                                line.push(' ');
+                                line.push_str(&note);
+                            }
+                        }
+                    }
                     let mut done_list = completed;
-                    done_list.push(format!("{summary_for_run} ({method})."));
+                    done_list.push(line);
                     engine.run_window_steps(
                         thread,
                         win,
@@ -1852,7 +1910,7 @@ impl Engine {
         max_width: u32,
         done: Done,
     ) {
-        self.finish_screen_with_shot(thread, display, max_width, String::new(), done);
+        self.finish_screen_with_shot(thread, display, max_width, 0, String::new(), done);
     }
 
     fn tool_computer_screenshot_start(
@@ -2764,14 +2822,42 @@ mod tests {
         assert!(notes.iter().any(|n| n["notify"]["computer_state"]["state"]["holder"] == json!("paused")));
         assert!(notes.iter().any(|n| n["notify"]["computer_alert"]["active"] == json!(false)));
 
-        // Subsequent tool call is refused while paused.
+        // Subsequent act tool call is refused while paused, EXCEPT computer_release
+        // is always allowed so the paused thread can cleanly release control.
         let blocked =
             h.run_tool("t1", "computer_act", json!({ "window": "win-calc", "action": "focus" })).await;
         assert!(blocked.error && blocked.text.contains("paused"), "{blocked:?}");
 
-        // Resume, trigger mouse-drift kill switch, and verify computer_act detects it and pauses!
+        let released_while_paused = h.run_tool("t1", "computer_release", json!({})).await;
+        assert!(!released_while_paused.error, "{released_while_paused:?}");
+        assert_eq!(h.engine.computer_state_for("t1").holder, ComputerHolder::Idle);
+
+        // Re-acquire lock, pause via Escape, and verify computer_turn_ended also releases a Paused lock.
         h.fake.clear_kill();
-        h.engine.computer_control(10, "t1".into(), ComputerControlAction::HandBack).unwrap();
+        let ok2 = h
+            .run_tool(
+                "t1",
+                "computer_act",
+                json!({ "window": "win-calc", "action": "click_ref", "ref_id": "e1" }),
+            )
+            .await;
+        assert!(!ok2.error, "{ok2:?}");
+        h.fake.trigger_kill(KillReason::EscapePressed);
+        h.engine.check_computer(Instant::now());
+        assert_eq!(h.engine.computer_state_for("t1").holder, ComputerHolder::Paused);
+        h.engine.computer_turn_ended("t1");
+        assert!(h.engine.computer.lock.is_none(), "turn_ended must release Paused lock");
+
+        // Resume fresh, trigger kill switch mid-act, and verify computer_act detects it and pauses.
+        h.fake.clear_kill();
+        let ok3 = h
+            .run_tool(
+                "t1",
+                "computer_act",
+                json!({ "window": "win-calc", "action": "click_ref", "ref_id": "e1" }),
+            )
+            .await;
+        assert!(!ok3.error, "{ok3:?}");
         h.fake.trigger_kill(KillReason::UserMovedMouse { delta_px: 75 });
 
         let killed =

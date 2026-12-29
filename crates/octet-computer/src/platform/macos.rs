@@ -1054,18 +1054,53 @@ impl Driver for MacosDriver {
                     let _ = app_el.set_bool_attr("AXFrontmost", true);
                     let _ = ax_win.perform_action("AXRaise");
                 }
-                for ch in text.chars() {
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    let down = CGEvent::new_keyboard_event(src.clone(), 0, true)
-                        .map_err(|_| anyhow::anyhow!("CGEvent key down failed"))?;
-                    down.set_string(s);
-                    down.post(CGEventTapLocation::HID);
-
-                    let up = CGEvent::new_keyboard_event(src.clone(), 0, false)
-                        .map_err(|_| anyhow::anyhow!("CGEvent key up failed"))?;
-                    up.set_string(s);
-                    up.post(CGEventTapLocation::HID);
+                let tag = EVENT_TAG as i64;
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if self.check_kill_switch(None).is_some() {
+                        bail!("Stopped by user kill switch (EscapePressed).");
+                    }
+                    match ch {
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::RETURN, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent return failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        '\n' => {
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::RETURN, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent return failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        '\t' => {
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::TAB, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent tab failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        other => {
+                            let mut buf = [0u8; 4];
+                            let s = other.encode_utf8(&mut buf);
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), 0, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent key failed"))?;
+                                ev.set_string(s);
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
                 }
                 format!("Typed {} characters into {}", text.chars().count(), win.title)
             }
@@ -1076,13 +1111,16 @@ impl Driver for MacosDriver {
                 }
                 let code = map_macos_key(key)?;
                 let flags = map_macos_flags(modifiers)?;
+                let tag = EVENT_TAG as i64;
                 let down = CGEvent::new_keyboard_event(src.clone(), code, true)
                     .map_err(|_| anyhow::anyhow!("CGEvent key down failed"))?;
                 down.set_flags(flags);
+                down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
                 down.post(CGEventTapLocation::HID);
                 let up = CGEvent::new_keyboard_event(src, code, false)
                     .map_err(|_| anyhow::anyhow!("CGEvent key up failed"))?;
                 up.set_flags(flags);
+                up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
                 up.post(CGEventTapLocation::HID);
                 if modifiers.is_empty() {
                     format!("Pressed key {key}")
@@ -1098,8 +1136,11 @@ impl Driver for MacosDriver {
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
-        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+        if let Some(reason) = self.check_kill_switch(None) {
             bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        if let Some(exp) = expected_cursor {
+            check_macos_mouse_drift(exp)?;
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }
@@ -1254,19 +1295,52 @@ impl Driver for MacosDriver {
                         bail!("Refusing keyboard input because an excluded window has focus: {reason}");
                     }
                 }
-                for ch in text.chars() {
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    let down = CGEvent::new_keyboard_event(src.clone(), 0, true)
-                        .map_err(|_| anyhow::anyhow!("CGEvent key down failed"))?;
-                    down.set_string(s);
-                    down.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
-                    down.post(CGEventTapLocation::HID);
-                    let up = CGEvent::new_keyboard_event(src.clone(), 0, false)
-                        .map_err(|_| anyhow::anyhow!("CGEvent key up failed"))?;
-                    up.set_string(s);
-                    up.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
-                    up.post(CGEventTapLocation::HID);
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if self.check_kill_switch(None).is_some() {
+                        bail!("Stopped by user kill switch (EscapePressed).");
+                    }
+                    match ch {
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::RETURN, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent return failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        '\n' => {
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::RETURN, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent return failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        '\t' => {
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), KeyCode::TAB, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent tab failed"))?;
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                        other => {
+                            let mut buf = [0u8; 4];
+                            let s = other.encode_utf8(&mut buf);
+                            for is_down in [true, false] {
+                                let ev = CGEvent::new_keyboard_event(src.clone(), 0, is_down)
+                                    .map_err(|_| anyhow::anyhow!("CGEvent key failed"))?;
+                                ev.set_string(s);
+                                ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, tag);
+                                ev.post(CGEventTapLocation::HID);
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
                 }
                 format!("Typed {} characters", text.chars().count())
             }
@@ -1299,8 +1373,11 @@ impl Driver for MacosDriver {
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
-        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+        if let Some(reason) = self.check_kill_switch(None) {
             bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        if let Some(exp) = expected_cursor {
+            check_macos_mouse_drift(exp)?;
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }
@@ -1327,9 +1404,10 @@ impl Driver for MacosDriver {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("failed to open {}: {}", req.app, stderr.trim());
         }
+        let wants_new_window = crate::args_request_new_window(&req.args);
         let mut after = Vec::new();
         let mut matched = None;
-        for _ in 0..15 {
+        for _ in 0..25 {
             thread::sleep(Duration::from_millis(100));
             after = self.list_windows(false).unwrap_or_default();
             if let Some(win) = crate::find_new_launched_window(&before, &after, None, &req.app, false) {
@@ -1337,7 +1415,7 @@ impl Driver for MacosDriver {
                 break;
             }
         }
-        if matched.is_none() {
+        if matched.is_none() && !wants_new_window {
             matched = crate::select_launched_window(&before, &after, None, &req.app, false).cloned();
         }
         let suffix =
@@ -1358,23 +1436,9 @@ impl Driver for MacosDriver {
         })
     }
 
-    fn check_kill_switch(&self, expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
+    fn check_kill_switch(&self, _expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
         if unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, KeyCode::ESCAPE) } {
             return Some(KillReason::EscapePressed);
-        }
-        if let Some((ex, ey)) = expected_cursor {
-            if let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
-                if let Ok(ev) = CGEvent::new(src) {
-                    let pt = ev.location();
-                    let dx = (pt.x.round() as i32 - ex).abs();
-                    let dy = (pt.y.round() as i32 - ey).abs();
-                    let delta_px =
-                        (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
-                    if delta_px > KILL_DRIFT_PX {
-                        return Some(KillReason::UserMovedMouse { delta_px });
-                    }
-                }
-            }
         }
         None
     }
@@ -1448,4 +1512,25 @@ impl Driver for MacosDriver {
         };
         Ok(rt.state.clone())
     }
+}
+
+fn check_macos_mouse_drift(expected_cursor: (i32, i32)) -> Result<()> {
+    let (ex, ey) = expected_cursor;
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return Ok(());
+    };
+    let Ok(ev) = CGEvent::new(src) else {
+        return Ok(());
+    };
+    let pt = ev.location();
+    let dx = (pt.x.round() as i32 - ex).abs();
+    let dy = (pt.y.round() as i32 - ey).abs();
+    let delta_px = (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
+    if delta_px > KILL_DRIFT_PX {
+        bail!(
+            "Stopped mouse control because you moved the mouse ({delta_px} px) (Computer Use is \
+             still active)."
+        );
+    }
+    Ok(())
 }

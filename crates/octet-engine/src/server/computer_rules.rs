@@ -16,7 +16,7 @@ use octet_computer::policy::{
     dangerous_shortcut_reason, is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded,
     normalize_app_name, risky_control_reason, sentinel_warning,
 };
-use octet_computer::{Action, PointTarget, WindowInfo};
+use octet_computer::{Action, MouseButton, PointTarget, WindowInfo};
 use octet_core::model::PermissionMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -511,7 +511,13 @@ pub(super) fn sanitize_action_summary(action: &Action, app: &str) -> String {
         Action::ToggleRef { ref_id } => format!("Toggled {} in {app}", one_line(ref_id, 64)),
         Action::SelectRef { ref_id } => format!("Selected {} in {app}", one_line(ref_id, 64)),
         Action::Focus => format!("Focused {app}"),
-        Action::Click { x, y, .. } => format!("Clicked ({x}, {y}) in {app}"),
+        Action::Click { x, y, button, count } => match (button, count) {
+            (MouseButton::Right, _) => format!("Right-clicked ({x}, {y}) in {app}"),
+            (MouseButton::Middle, _) => format!("Middle-clicked ({x}, {y}) in {app}"),
+            (MouseButton::Left, 2) => format!("Double-clicked ({x}, {y}) in {app}"),
+            (MouseButton::Left, 3..) => format!("Triple-clicked ({x}, {y}) in {app}"),
+            _ => format!("Clicked ({x}, {y}) in {app}"),
+        },
         Action::Move { x, y } => format!("Moved pointer to ({x}, {y}) in {app}"),
         Action::Drag { .. } => format!("Dragged in {app}"),
         Action::Scroll { .. } => format!("Scrolled in {app}"),
@@ -935,6 +941,20 @@ mod tests {
                 "Canvas"
             ),
             "Clicked (120, 240) in Canvas"
+        );
+        assert_eq!(
+            sanitize_action_summary(
+                &Action::Click { x: 120, y: 240, button: MouseButton::Right, count: 1 },
+                "Canvas"
+            ),
+            "Right-clicked (120, 240) in Canvas"
+        );
+        assert_eq!(
+            sanitize_action_summary(
+                &Action::Click { x: 120, y: 240, button: MouseButton::Left, count: 2 },
+                "Canvas"
+            ),
+            "Double-clicked (120, 240) in Canvas"
         );
         assert_eq!(
             sanitize_action_summary(&Action::Move { x: 50, y: 60 }, "Canvas"),

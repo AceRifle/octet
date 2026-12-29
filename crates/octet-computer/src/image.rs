@@ -174,6 +174,160 @@ pub fn mask_rgba_rects(
     masked
 }
 
+/// Composite a monochrome AND/XOR cursor (such as the Windows I-beam text
+/// cursor, whose `hbmMask` has top half = AND mask and bottom half = XOR mask)
+/// directly onto an opaque RGBA8 desktop buffer.
+///
+/// Using pure-Rust compositing avoids GDI `DrawIconEx` painting a solid white
+/// 32×32 box over dark surfaces when drawing monochrome cursors onto offscreen
+/// 32-bit DIBs.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_monochrome_cursor_rgba(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    draw_x: i32,
+    draw_y: i32,
+    cur_w: u32,
+    cur_h: u32,
+    and_bgra: &[u8],
+    xor_bgra: &[u8],
+) {
+    let needed = (cur_w as usize).saturating_mul(cur_h as usize).saturating_mul(4);
+    if cur_w == 0
+        || cur_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || and_bgra.len() < needed
+        || xor_bgra.len() < needed
+    {
+        return;
+    }
+    for cy in 0..cur_h {
+        let dy = draw_y.saturating_add(cy as i32);
+        if dy < 0 || (dy as u32) >= dst_h {
+            continue;
+        }
+        let dst_row = (dy as usize) * (dst_w as usize) * 4;
+        let src_row = (cy as usize) * (cur_w as usize) * 4;
+        for cx in 0..cur_w {
+            let dx = draw_x.saturating_add(cx as i32);
+            if dx < 0 || (dx as u32) >= dst_w {
+                continue;
+            }
+            let si = src_row + (cx as usize) * 4;
+            let and_on = and_bgra[si] > 127 || and_bgra[si + 1] > 127 || and_bgra[si + 2] > 127;
+            let xor_on = xor_bgra[si] > 127 || xor_bgra[si + 1] > 127 || xor_bgra[si + 2] > 127;
+            let di = dst_row + (dx as usize) * 4;
+            match (and_on, xor_on) {
+                // Transparent pixel: leave desktop untouched.
+                (true, false) => {}
+                // Opaque black pixel.
+                (false, false) => {
+                    dst[di] = 0;
+                    dst[di + 1] = 0;
+                    dst[di + 2] = 0;
+                    dst[di + 3] = 255;
+                }
+                // Opaque white pixel.
+                (false, true) => {
+                    dst[di] = 255;
+                    dst[di + 1] = 255;
+                    dst[di + 2] = 255;
+                    dst[di + 3] = 255;
+                }
+                // XOR-inverted pixel (standard I-beam / crosshair visibility on any background).
+                (true, true) => {
+                    dst[di] = 255 - dst[di];
+                    dst[di + 1] = 255 - dst[di + 1];
+                    dst[di + 2] = 255 - dst[di + 2];
+                    dst[di + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Composite a 32-bit color cursor (either alpha-blended BGRA or legacy masked
+/// color BGRA) directly onto an opaque RGBA8 desktop buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_color_cursor_rgba(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    draw_x: i32,
+    draw_y: i32,
+    cur_w: u32,
+    cur_h: u32,
+    color_bgra: &[u8],
+    mask_bgra: Option<&[u8]>,
+) {
+    let needed = (cur_w as usize).saturating_mul(cur_h as usize).saturating_mul(4);
+    if cur_w == 0 || cur_h == 0 || dst_w == 0 || dst_h == 0 || color_bgra.len() < needed {
+        return;
+    }
+    let has_alpha = color_bgra[..needed].as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+    let mask = mask_bgra.filter(|m| m.len() >= needed);
+
+    for cy in 0..cur_h {
+        let dy = draw_y.saturating_add(cy as i32);
+        if dy < 0 || (dy as u32) >= dst_h {
+            continue;
+        }
+        let dst_row = (dy as usize) * (dst_w as usize) * 4;
+        let src_row = (cy as usize) * (cur_w as usize) * 4;
+        for cx in 0..cur_w {
+            let dx = draw_x.saturating_add(cx as i32);
+            if dx < 0 || (dx as u32) >= dst_w {
+                continue;
+            }
+            let si = src_row + (cx as usize) * 4;
+            let sb = color_bgra[si];
+            let sg = color_bgra[si + 1];
+            let sr = color_bgra[si + 2];
+            let sa = color_bgra[si + 3];
+            let di = dst_row + (dx as usize) * 4;
+
+            if has_alpha {
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 {
+                    dst[di] = sr;
+                    dst[di + 1] = sg;
+                    dst[di + 2] = sb;
+                    dst[di + 3] = 255;
+                } else {
+                    let a = sa as u32;
+                    let inv = 255 - a;
+                    dst[di] = ((sr as u32 * a + dst[di] as u32 * inv + 127) / 255) as u8;
+                    dst[di + 1] = ((sg as u32 * a + dst[di + 1] as u32 * inv + 127) / 255) as u8;
+                    dst[di + 2] = ((sb as u32 * a + dst[di + 2] as u32 * inv + 127) / 255) as u8;
+                    dst[di + 3] = 255;
+                }
+            } else if let Some(m) = mask {
+                let transparent = m[si] > 127 || m[si + 1] > 127 || m[si + 2] > 127;
+                if !transparent {
+                    dst[di] = sr;
+                    dst[di + 1] = sg;
+                    dst[di + 2] = sb;
+                    dst[di + 3] = 255;
+                } else if sr != 0 || sg != 0 || sb != 0 {
+                    dst[di] ^= sr;
+                    dst[di + 1] ^= sg;
+                    dst[di + 2] ^= sb;
+                    dst[di + 3] = 255;
+                }
+            } else if sr != 0 || sg != 0 || sb != 0 {
+                dst[di] = sr;
+                dst[di + 1] = sg;
+                dst[di + 2] = sb;
+                dst[di + 3] = 255;
+            }
+        }
+    }
+}
+
 /// Detect an all-black (or nearly all-black) RGBA frame — a reliable sentinel
 /// that `PrintWindow` failed to read a GPU/DirectComposition UWP surface.
 pub fn is_mostly_black_rgba(rgba: &[u8]) -> bool {
@@ -369,5 +523,38 @@ mod tests {
 
         let black = vec![0u8; 16 * 16 * 4];
         assert!(is_mostly_black_rgba(&black));
+    }
+
+    #[test]
+    fn composites_monochrome_and_color_cursors_without_white_box() {
+        // 4x4 dark desktop surface (30, 30, 30, 255).
+        let mut dst = Vec::new();
+        for _ in 0..16 {
+            dst.extend_from_slice(&[30, 30, 30, 255]);
+        }
+        // 2x2 monochrome cursor:
+        // (0,0): transparent (and=255, xor=0)
+        // (1,0): XOR-inverted (and=255, xor=255) -> (225,225,225,255)
+        // (0,1): black (and=0, xor=0)
+        // (1,1): white (and=0, xor=255)
+        let and_bgra = [
+            255, 255, 255, 0, 255, 255, 255, 0, // row 0
+            0, 0, 0, 0, 0, 0, 0, 0, // row 1
+        ];
+        let xor_bgra = [
+            0, 0, 0, 0, 255, 255, 255, 0, // row 0
+            0, 0, 0, 0, 255, 255, 255, 0, // row 1
+        ];
+        composite_monochrome_cursor_rgba(&mut dst, 4, 4, 1, 1, 2, 2, &and_bgra, &xor_bgra);
+        let px = |x: usize, y: usize| &dst[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+        assert_eq!(px(1, 1), &[30, 30, 30, 255], "transparent pixel must stay dark");
+        assert_eq!(px(2, 1), &[225, 225, 225, 255], "XOR pixel must invert background");
+        assert_eq!(px(1, 2), &[0, 0, 0, 255], "black pixel");
+        assert_eq!(px(2, 2), &[255, 255, 255, 255], "white pixel");
+
+        // 1x1 alpha-blended red color cursor (BGRA = 0,0,255,255) at (0,0).
+        let color_bgra = [0, 0, 255, 255];
+        composite_color_cursor_rgba(&mut dst, 4, 4, 0, 0, 1, 1, &color_bgra, None);
+        assert_eq!(&dst[0..4], &[255, 0, 0, 255]);
     }
 }

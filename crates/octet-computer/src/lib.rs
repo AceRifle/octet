@@ -486,6 +486,7 @@ fn is_structural_container_role(role: &str) -> bool {
             | "titlebar"
             | "document"
             | "toolbar"
+            | "menu"
             | "menubar"
             | "statusbar"
             | "tab"
@@ -570,6 +571,26 @@ pub(crate) fn find_new_launched_window<'a>(
     pick_preferred_window(new_candidates())
 }
 
+/// Whether launch arguments explicitly ask a single-instance app (such as
+/// Firefox, Chrome, or Edge) to open a brand-new window rather than reuse an
+/// already-open window.
+#[allow(dead_code)]
+pub(crate) fn args_request_new_window(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "--new-window"
+                | "-new-window"
+                | "--private-window"
+                | "-private-window"
+                | "--incognito"
+                | "--inprivate"
+                | "-n"
+        ) || lower.starts_with("--new-window=")
+    })
+}
+
 /// Match the window resulting from launching `expected_app`, falling back to an
 /// already-open window for single-instance apps (priorities 1–4).
 #[allow(dead_code)]
@@ -586,9 +607,16 @@ pub(crate) fn select_launched_window<'a>(
 
     let expected_norm = crate::policy::normalize_app_name(expected_app, expected_app);
     if !expected_norm.is_empty() {
-        return pick_preferred_window(after.iter().filter(|w| {
+        if let Some(win) = pick_preferred_window(after.iter().filter(|w| {
             w.virtual_desktop == isolated
                 && crate::policy::normalize_app_name(&w.app, &w.exe) == expected_norm
+        })) {
+            return Some(win);
+        }
+        return pick_preferred_window(after.iter().filter(|w| {
+            w.virtual_desktop == isolated
+                && w.app.eq_ignore_ascii_case("ApplicationFrameHost")
+                && w.title.to_ascii_lowercase().contains(&expected_norm)
         }));
     }
 
@@ -739,13 +767,18 @@ mod tests {
         // are pruned even if the app exposes InvokePattern or ValuePattern on them.
         let click = vec!["click".to_string()];
         let set_val = vec!["set_value".to_string()];
-        for role in ["control", "group", "pane", "toolbar", "tab", "list", "image", "document", "text"] {
+        for role in
+            ["control", "group", "pane", "toolbar", "menu", "tab", "list", "image", "document", "text"]
+        {
             assert!(!is_meaningful_ui_node(role, "", None, None, &click, false), "bare {role} with click");
             assert!(
                 !is_meaningful_ui_node(role, "   ", Some("  "), None, &set_val, false),
                 "bare {role} with set_value"
             );
         }
+        assert!(args_request_new_window(&["--new-window".into(), "https://example.com".into()]));
+        assert!(args_request_new_window(&["-new-window".into()]));
+        assert!(!args_request_new_window(&["https://example.com".into()]));
 
         // Named, valued, or focused containers are still kept.
         assert!(is_meaningful_ui_node("toolbar", "Navigation", None, None, &[], false));

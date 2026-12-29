@@ -372,18 +372,15 @@ impl Engine {
 
     // ───────────────────────── tick & streaming ─────────────────────────
 
-    /// Called on every `Engine::tick()`: checks the kill switch while AI holds
-    /// control, and captures throttled live preview frames off the loop.
+    /// Called on every `Engine::tick()`: checks the Escape kill switch while AI
+    /// holds control, and captures throttled live preview frames off the loop.
     pub(super) fn check_computer(&mut self, now: Instant) {
-        // 1. Kill switch check whenever AI holds the control lock.
-        let ai_cursor = self
-            .computer
-            .lock
-            .as_ref()
-            .filter(|lock| lock.holder == ComputerHolder::Ai)
-            .map(|lock| lock.expected_cursor);
-        if let Some(expected_cursor) = ai_cursor {
-            if let Some(reason) = self.computer.driver.check_kill_switch(expected_cursor) {
+        // 1. Escape kill switch check whenever AI holds the control lock.
+        //    Plain mouse movement or typing yields only its own modality inside
+        //    active actions instead of pausing Computer Use globally.
+        let ai_active = self.computer.lock.as_ref().is_some_and(|lock| lock.holder == ComputerHolder::Ai);
+        if ai_active {
+            if let Some(reason) = self.computer.driver.check_kill_switch(None) {
                 self.computer_pause_lock(kill_reason_text(reason));
             }
         }
@@ -1013,15 +1010,14 @@ impl Engine {
         }
     }
 
-    /// A thread's turn completed: release any active AI lock and clear the live alert.
+    /// A thread's turn completed: release any active or paused AI lock and clear
+    /// the live alert (keeping explicit user `TakeOver` locks intact).
     pub(super) fn computer_turn_ended(&mut self, thread: &str) {
         self.computer_cancel_waits(thread);
         self.computer_deny_thread_questions(thread);
-        let release = self
-            .computer
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.thread == thread && lock.holder == ComputerHolder::Ai);
+        let release = self.computer.lock.as_ref().is_some_and(|lock| {
+            lock.thread == thread && matches!(lock.holder, ComputerHolder::Ai | ComputerHolder::Paused)
+        });
         if release {
             self.computer.lock = None;
             self.computer_sync_input_monitor();

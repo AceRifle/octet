@@ -4,12 +4,15 @@
 //! `dwmapi.dll`, `ole32.dll`, `oleaut32.dll`, `kernel32.dll`) allowed by
 //! `.github/check-libraries.sh`.
 
-use crate::image::{bgra_to_rgba, encode_rgba_png, is_mostly_black_rgba, mask_rgba_rects};
+use crate::image::{
+    bgra_to_rgba, composite_color_cursor_rgba, composite_monochrome_cursor_rgba, encode_rgba_png,
+    is_mostly_black_rgba, mask_rgba_rects,
+};
 use crate::policy::{
     is_app_permanently_excluded, is_os_security_prompt, is_permanently_excluded, scale_coordinates,
     should_mask_in_screenshot,
 };
-use crate::safety::{InputArbiter, InputEvent, InputEventKind, EVENT_TAG};
+use crate::safety::{InputArbiter, InputEvent, InputEventKind, EVENT_TAG, USER_CONTROL_YIELD_S};
 use crate::sandbox::{
     build_docker_desktop_args, build_windows_sandbox_wsb, detect_docker, detect_windows_sandbox,
 };
@@ -36,8 +39,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetDIBits, GetMonitorInfoW, GetWindowDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
+    GetDIBits, GetMonitorInfoW, GetObjectW, GetWindowDC, ReleaseDC, SelectObject, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    SRCCOPY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -78,33 +82,34 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-    VIRTUAL_KEY, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22,
-    VK_F23, VK_F24, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
-    VK_MENU, VK_NEXT, VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
+    VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F13,
+    VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20, VK_F21, VK_F22, VK_F23, VK_F24, VK_F3,
+    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, BHID_EnumItems, IApplicationActivationManager, IEnumShellItems, IShellItem,
     IShellItem2, SHCreateItemFromParsingName, AO_NONE, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, DrawIconEx, EnumWindows,
-    GetAncestor, GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetMessageW,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostThreadMessageW, SetForegroundWindow,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, ASFW_ANY,
-    CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GA_ROOT, GWL_EXSTYLE, ICONINFO, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, EnumWindows, GetAncestor,
+    GetCursorInfo, GetCursorPos, GetForegroundWindow, GetIconInfo, GetMessageW, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, ASFW_ANY, CURSORINFO, CURSOR_SHOWING, GA_ROOT,
+    GWL_EXSTYLE, ICONINFO, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -113,6 +118,12 @@ const DESKTOP_ACCESS_ALL: u32 = 0x000F_01FF;
 const DESKTOP_READOBJECTS: u32 = 0x0001;
 const MONITORINFOF_PRIMARY_FLAG: u32 = 0x0000_0001;
 const SETTLE_MS: u64 = 120;
+const TYPE_CHAR_DELAY_MS: u64 = 8;
+const DRAG_STEP_DELAY_MS: u64 = 16;
+const DRAG_PRE_DOWN_MS: u64 = 20;
+const DRAG_POST_DOWN_MS: u64 = 35;
+const DRAG_PRE_UP_MS: u64 = 60;
+const CHORD_MOD_DELAY_MS: u64 = 10;
 const KILL_DRIFT_PX: i32 = 40;
 const MAX_UIA_DEPTH: usize = 24;
 const DEFAULT_MAX_NODES: usize = 200;
@@ -174,7 +185,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let msg = wparam.0 as u32;
         let kind = match msg {
-            WM_MOUSEMOVE => Some(InputEventKind::MouseMove),
+            WM_MOUSEMOVE => Some(InputEventKind::MouseMove { x: info.pt.x, y: info.pt.y }),
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 Some(InputEventKind::MouseDown)
             }
@@ -191,6 +202,70 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn monitor_now_s() -> f64 {
+    input_hook_state().lock().map(|st| st.start.elapsed().as_secs_f64()).unwrap_or(0.0)
+}
+
+fn check_user_mouse_yield(hook_running: bool, since_s: Option<f64>) -> Result<()> {
+    if !hook_running {
+        return Ok(());
+    }
+    let Ok(st) = input_hook_state().lock() else { return Ok(()) };
+    if let Some(reason) = st.arbiter.triggered() {
+        bail!("Stopped by user kill switch ({reason:?}).");
+    }
+    let now_s = st.start.elapsed().as_secs_f64();
+    let yielded = match since_s {
+        Some(since) => st.arbiter.user_mouse_since(since),
+        None => st.arbiter.user_mouse_active(now_s, USER_CONTROL_YIELD_S),
+    };
+    if yielded {
+        bail!(
+            "Stopped mouse control because you are using the mouse (Computer Use is still active — retry \
+             once the mouse is free, or use keyboard/accessibility actions)."
+        );
+    }
+    Ok(())
+}
+
+fn check_user_keyboard_yield(hook_running: bool, since_s: Option<f64>) -> Result<()> {
+    if !hook_running {
+        return Ok(());
+    }
+    let Ok(st) = input_hook_state().lock() else { return Ok(()) };
+    if let Some(reason) = st.arbiter.triggered() {
+        bail!("Stopped by user kill switch ({reason:?}).");
+    }
+    let now_s = st.start.elapsed().as_secs_f64();
+    let yielded = match since_s {
+        Some(since) => st.arbiter.user_keyboard_since(since),
+        None => st.arbiter.user_keyboard_active(now_s, USER_CONTROL_YIELD_S),
+    };
+    if yielded {
+        bail!(
+            "Stopped keyboard control because you are using the keyboard (Computer Use is still active — \
+             retry once the keyboard is free)."
+        );
+    }
+    Ok(())
+}
+
+fn check_cursor_drift_fallback(expected_cursor: (i32, i32)) -> Result<()> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        let dx = (pt.x - expected_cursor.0).abs();
+        let dy = (pt.y - expected_cursor.1).abs();
+        let delta_px = (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
+        if delta_px > KILL_DRIFT_PX {
+            bail!(
+                "Stopped mouse control because you moved the mouse ({delta_px} px) (Computer Use is still \
+                 active)."
+            );
+        }
+    }
+    Ok(())
 }
 
 struct WindowsInputMonitor {
@@ -605,6 +680,7 @@ fn uia_snapshot_hwnd(
         let name = unsafe { elem.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
         let enabled = unsafe { elem.CurrentIsEnabled() }.map(|b| b.as_bool()).unwrap_or(true);
         let focused = unsafe { elem.CurrentHasKeyboardFocus() }.map(|b| b.as_bool()).unwrap_or(false);
+        let offscreen = unsafe { elem.CurrentIsOffscreen() }.map(|b| b.as_bool()).unwrap_or(false);
         let bounds = unsafe { elem.CurrentBoundingRectangle() }.ok().and_then(|r| {
             let w = r.right.saturating_sub(r.left);
             let h = r.bottom.saturating_sub(r.top);
@@ -614,6 +690,13 @@ fn uia_snapshot_hwnd(
                 None
             }
         });
+
+        // Skip completely hidden/collapsed offscreen subtrees (such as Firefox's
+        // 25+ hidden `<menupopup>` elements and inactive background tabs) so
+        // real visible controls fit inside the node budget.
+        if depth > 0 && offscreen && !focused && (bounds.is_none() || matches!(role, "menu" | "document")) {
+            continue;
+        }
 
         let mut actions = Vec::new();
         let mut value = None;
@@ -886,6 +969,16 @@ impl WindowsDriver {
         let mut pids = self.own_pids.clone();
         pids.extend_from_slice(extra);
         pids
+    }
+
+    fn is_input_monitor_running(&self) -> bool {
+        self.input_monitor.lock().ok().and_then(|g| g.as_ref().map(|m| m.is_running())).unwrap_or(false)
+    }
+
+    fn focus_launched_window(&self, win: &WindowInfo) {
+        if let Ok(hwnd) = parse_hwnd(&win.id) {
+            let _ = activate_window(hwnd, win, &self.own_pids, &[], false);
+        }
     }
 
     fn with_uia<T>(&self, f: impl FnOnce(&UiaWorker) -> Result<T>) -> Result<T> {
@@ -1368,40 +1461,54 @@ fn parse_virtual_key(name: &str) -> Result<VIRTUAL_KEY> {
     Ok(vk)
 }
 
-fn vk_press_release(vk: VIRTUAL_KEY) -> [INPUT; 2] {
-    [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: Default::default(),
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        },
-    ]
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_LWIN
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_INSERT
+            | VK_DELETE
+            | VK_SNAPSHOT
+            | VK_PAUSE
+    )
 }
 
-/// Encode text into Win32 `SendInput` keyboard events, translating `\r\n`,
-/// `\n`, and `\r` to real `VK_RETURN` presses and `\t` to `VK_TAB` so editors,
-/// browsers, and chat apps handle multiline and tabbed text reliably.
-fn encode_type_inputs(text: &str) -> Vec<INPUT> {
-    let mut events = Vec::with_capacity(text.len().saturating_mul(2));
+fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    let mut flags = Default::default();
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: EVENT_TAG },
+        },
+    }
+}
+
+fn vk_press_release(vk: VIRTUAL_KEY) -> [INPUT; 2] {
+    [vk_input(vk, false), vk_input(vk, true)]
+}
+
+/// Split text into per-character Win32 `SendInput` chunks, translating `\r\n`,
+/// `\n`, and `\r` to real `VK_RETURN` presses and `\t` to `VK_TAB`.
+///
+/// Sending one character chunk at a time with a brief pacing delay prevents
+/// Windows 11 WinUI 3 / Text Services Framework (`VK_PACKET`) queues from
+/// dropping or repeating characters on long or Unicode strings.
+fn encode_type_chunks(text: &str) -> Vec<Vec<INPUT>> {
+    let mut chunks = Vec::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -1409,17 +1516,19 @@ fn encode_type_inputs(text: &str) -> Vec<INPUT> {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
                 }
-                events.extend(vk_press_release(VK_RETURN));
+                chunks.push(vk_press_release(VK_RETURN).to_vec());
             }
             '\n' => {
-                events.extend(vk_press_release(VK_RETURN));
+                chunks.push(vk_press_release(VK_RETURN).to_vec());
             }
             '\t' => {
-                events.extend(vk_press_release(VK_TAB));
+                chunks.push(vk_press_release(VK_TAB).to_vec());
             }
             other => {
                 let mut utf16 = [0u16; 2];
-                for unit in other.encode_utf16(&mut utf16).iter().copied() {
+                let units = other.encode_utf16(&mut utf16);
+                let mut events = Vec::with_capacity(units.len() * 2);
+                for &unit in units.iter() {
                     events.push(INPUT {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
@@ -1445,10 +1554,137 @@ fn encode_type_inputs(text: &str) -> Vec<INPUT> {
                         },
                     });
                 }
+                chunks.push(events);
             }
         }
     }
-    events
+    chunks
+}
+
+#[cfg(test)]
+fn encode_type_inputs(text: &str) -> Vec<INPUT> {
+    encode_type_chunks(text).into_iter().flatten().collect()
+}
+
+fn send_type_paced(
+    text: &str,
+    driver: &WindowsDriver,
+    hook_running: bool,
+    action_start_s: f64,
+) -> Result<()> {
+    let chunks = encode_type_chunks(text);
+    let last_idx = chunks.len().saturating_sub(1);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        if let Some(reason) = driver.check_kill_switch(None) {
+            bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        check_user_keyboard_yield(hook_running, Some(action_start_s))?;
+        send_inputs(&chunk)?;
+        if idx < last_idx {
+            thread::sleep(Duration::from_millis(TYPE_CHAR_DELAY_MS));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_drag_smooth(
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    button: MouseButton,
+    driver: &WindowsDriver,
+    hook_running: bool,
+    action_start_s: f64,
+) -> Result<()> {
+    let (nx0, ny0) = screen_to_abs(sx0, sy0);
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    // Hover on the drag source briefly before pressing down so browsers and
+    // native OLE drag-and-drop targets register pointer entry cleanly.
+    send_inputs(&[mouse_input(
+        nx0,
+        ny0,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])?;
+    thread::sleep(Duration::from_millis(DRAG_PRE_DOWN_MS));
+    send_inputs(&[mouse_input(nx0, ny0, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])?;
+    thread::sleep(Duration::from_millis(DRAG_POST_DOWN_MS));
+
+    let dx_total = (sx1 - sx0) as f64;
+    let dy_total = (sy1 - sy0) as f64;
+    let dist = dx_total.hypot(dy_total);
+    let steps = ((dist.round() as u32) / 35).clamp(4, 18);
+    let mut cur_nx = nx0;
+    let mut cur_ny = ny0;
+    let mut abort_err: Option<anyhow::Error> = None;
+
+    // Kick past Windows' SM_CXDRAG / SM_CYDRAG threshold (4px) first so OLE
+    // DoDragDrop / HTML5 dragstart engages before sweeping to the target.
+    if dist >= 12.0 {
+        let nudge_x = sx0 + (dx_total / dist * 8.0).round() as i32;
+        let nudge_y = sy0 + (dy_total / dist * 8.0).round() as i32;
+        let (nnx, nny) = screen_to_abs(nudge_x, nudge_y);
+        cur_nx = nnx;
+        cur_ny = nny;
+        if let Err(err) = send_inputs(&[mouse_input(
+            nnx,
+            nny,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )]) {
+            abort_err = Some(err);
+        } else {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    if abort_err.is_none() {
+        for step in 1..=steps {
+            thread::sleep(Duration::from_millis(DRAG_STEP_DELAY_MS));
+            if let Some(reason) = driver.check_kill_switch(None) {
+                abort_err = Some(anyhow::anyhow!("Stopped by user kill switch ({reason:?})."));
+                break;
+            }
+            if let Err(err) = check_user_mouse_yield(hook_running, Some(action_start_s)) {
+                abort_err = Some(err);
+                break;
+            }
+            let sx = sx0 + (((sx1 - sx0) as i64 * (step as i64)) / (steps as i64)) as i32;
+            let sy = sy0 + (((sy1 - sy0) as i64 * (step as i64)) / (steps as i64)) as i32;
+            let (nx, ny) = screen_to_abs(sx, sy);
+            cur_nx = nx;
+            cur_ny = ny;
+            if let Err(err) = send_inputs(&[mouse_input(
+                nx,
+                ny,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )]) {
+                abort_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    // Dwell briefly over the drop target before releasing so browser/OLE
+    // DragEnter and DragOver handlers process before Drop fires.
+    if abort_err.is_none() {
+        thread::sleep(Duration::from_millis(DRAG_PRE_UP_MS));
+    }
+
+    // Always release the held mouse button even when aborted.
+    let up_res =
+        send_inputs(&[mouse_input(cur_nx, cur_ny, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+    if let Some(err) = abort_err {
+        return Err(err);
+    }
+    up_res
 }
 
 /// Crop an RGBA8888 image buffer to `(crop_x, crop_y, crop_w, crop_h)`.
@@ -1759,10 +1995,6 @@ fn capture_desktop_rect_rgba(bounds: &Rect, draw_cursor: bool) -> Result<Vec<u8>
         .context("BitBlt desktop capture failed")?;
     }
 
-    if draw_cursor {
-        draw_live_cursor_onto_dc(mem_dc, bounds.x, bounds.y);
-    }
-
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1794,17 +2026,75 @@ fn capture_desktop_rect_rgba(bounds: &Rect, draw_cursor: bool) -> Result<Vec<u8>
         bail!("GetDIBits failed for screen capture");
     }
     let mut rgba = bgra_to_rgba(&bgra);
-    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
+    // Desktop captures are always opaque; normalize GDI alpha bytes unconditionally.
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
     }
+
+    if draw_cursor {
+        composite_live_cursor_onto_rgba(
+            screen_dc,
+            &mut rgba,
+            bounds.width,
+            bounds.height,
+            bounds.x,
+            bounds.y,
+        );
+    }
+
     Ok(rgba)
 }
 
-/// Paint the live system cursor onto a captured screen DC (Cua technique) so
-/// vision models always know exactly where the pointer is.
-fn draw_live_cursor_onto_dc(mem_dc: HDC, origin_x: i32, origin_y: i32) {
+fn read_hbitmap_bgra(hdc: HDC, hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    if hbmp.0.is_null() {
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut BITMAP as *mut c_void),
+        )
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight == 0 {
+        return None;
+    }
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight.unsigned_abs();
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (w as usize).checked_mul(h as usize)?.checked_mul(4)?];
+    let lines = unsafe {
+        GetDIBits(hdc, hbmp, 0, h, Some(bgra.as_mut_ptr() as *mut c_void), &mut bmi, DIB_RGB_COLORS)
+    };
+    if lines == 0 {
+        return None;
+    }
+    Some((w, h, bgra))
+}
+
+/// Composite the live system cursor directly onto the captured RGBA buffer in
+/// pure Rust so monochrome XOR cursors (like the Windows I-beam over dark text
+/// editors) render cleanly instead of painting a solid white square.
+fn composite_live_cursor_onto_rgba(
+    screen_dc: HDC,
+    rgba: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    origin_x: i32,
+    origin_y: i32,
+) {
     let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
     if unsafe { GetCursorInfo(&mut ci) }.is_err()
         || (ci.flags.0 & CURSOR_SHOWING.0) == 0
@@ -1813,25 +2103,50 @@ fn draw_live_cursor_onto_dc(mem_dc: HDC, origin_x: i32, origin_y: i32) {
         return;
     }
     let mut icon_info = ICONINFO::default();
-    let (hot_x, hot_y) = if unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok() {
-        if !icon_info.hbmMask.0.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+    if unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_err() {
+        return;
+    }
+    let _mask_guard = BitmapGuard(icon_info.hbmMask);
+    let _color_guard = BitmapGuard(icon_info.hbmColor);
+
+    let draw_x = ci.ptScreenPos.x - origin_x - (icon_info.xHotspot as i32);
+    let draw_y = ci.ptScreenPos.y - origin_y - (icon_info.yHotspot as i32);
+
+    if !icon_info.hbmColor.0.is_null() {
+        if let Some((cw, ch, color_bgra)) = read_hbitmap_bgra(screen_dc, icon_info.hbmColor) {
+            let mask_bgra = read_hbitmap_bgra(screen_dc, icon_info.hbmMask)
+                .filter(|(mw, mh, _)| *mw == cw && *mh >= ch)
+                .map(|(_, _, buf)| buf);
+            composite_color_cursor_rgba(
+                rgba,
+                dst_w,
+                dst_h,
+                draw_x,
+                draw_y,
+                cw,
+                ch,
+                &color_bgra,
+                mask_bgra.as_deref(),
+            );
+        }
+    } else if let Some((mw, mh, mask_bgra)) = read_hbitmap_bgra(screen_dc, icon_info.hbmMask) {
+        if mh >= 2 {
+            let cur_h = mh / 2;
+            let half_bytes = (mw as usize) * (cur_h as usize) * 4;
+            if mask_bgra.len() >= half_bytes * 2 {
+                composite_monochrome_cursor_rgba(
+                    rgba,
+                    dst_w,
+                    dst_h,
+                    draw_x,
+                    draw_y,
+                    mw,
+                    cur_h,
+                    &mask_bgra[..half_bytes],
+                    &mask_bgra[half_bytes..half_bytes * 2],
+                );
             }
         }
-        if !icon_info.hbmColor.0.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
-            }
-        }
-        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
-    } else {
-        (0, 0)
-    };
-    let draw_x = ci.ptScreenPos.x - origin_x - hot_x;
-    let draw_y = ci.ptScreenPos.y - origin_y - hot_y;
-    unsafe {
-        let _ = DrawIconEx(mem_dc, draw_x, draw_y, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
     }
 }
 
@@ -1976,65 +2291,21 @@ fn send_key_chord(key: &str, modifiers: &[String]) -> Result<String> {
         mod_vks.push(parse_virtual_key(m)?);
     }
     let main_vk = parse_virtual_key(key)?;
-    let mut events = Vec::new();
-    for &vk in &mod_vks {
-        events.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: Default::default(),
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        });
+    if mod_vks.is_empty() {
+        send_inputs(&vk_press_release(main_vk))?;
+        return Ok(format!("Pressed key {key}"));
     }
-    events.push(INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: main_vk,
-                wScan: 0,
-                dwFlags: Default::default(),
-                time: 0,
-                dwExtraInfo: EVENT_TAG,
-            },
-        },
-    });
-    events.push(INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: main_vk,
-                wScan: 0,
-                dwFlags: KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: EVENT_TAG,
-            },
-        },
-    });
-    for &vk in mod_vks.iter().rev() {
-        events.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        });
-    }
-    send_inputs(&events)?;
-    if modifiers.is_empty() {
-        Ok(format!("Pressed key {key}"))
-    } else {
-        Ok(format!("Pressed {}+{key}", modifiers.join("+")))
-    }
+
+    let mod_downs: Vec<INPUT> = mod_vks.iter().map(|&vk| vk_input(vk, false)).collect();
+    send_inputs(&mod_downs)?;
+    thread::sleep(Duration::from_millis(CHORD_MOD_DELAY_MS));
+    let main_res = send_inputs(&vk_press_release(main_vk));
+    thread::sleep(Duration::from_millis(CHORD_MOD_DELAY_MS));
+    let mod_ups: Vec<INPUT> = mod_vks.iter().rev().map(|&vk| vk_input(vk, true)).collect();
+    let up_res = send_inputs(&mod_ups);
+    main_res?;
+    up_res?;
+    Ok(format!("Pressed {}+{key}", modifiers.join("+")))
 }
 
 impl Driver for WindowsDriver {
@@ -2363,11 +2634,35 @@ impl Driver for WindowsDriver {
         match action {
             Action::Focus => {
                 activate_window(hwnd, &info, &all_pids, extra_excluded_apps, false)?;
-                return Ok(ActionOutcome {
-                    summary: format!("Focused {}", info.title),
-                    used_accessibility: true,
-                    settled_ms: 0,
-                });
+                let mut summary = format!("Focused {}", info.title);
+                if info.bounds.width > 0 && info.bounds.height > 0 {
+                    let cx = info.bounds.x + (info.bounds.width as i32 / 2);
+                    let cy = info.bounds.y + (info.bounds.height as i32 / 2);
+                    let hit = unsafe { WindowFromPoint(POINT { x: cx, y: cy }) };
+                    let top = if hit.0.is_null() {
+                        hit
+                    } else {
+                        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+                        if root.0.is_null() {
+                            hit
+                        } else {
+                            root
+                        }
+                    };
+                    if !top.0.is_null() && top != hwnd {
+                        if let Some(cov) = inspect_hwnd(top, fg, false, true) {
+                            let cov_label = if !cov.title.trim().is_empty() { cov.title } else { cov.app };
+                            if !cov_label.trim().is_empty() {
+                                summary.push_str(&format!(
+                                    " (note: center of this window is still covered on screen by \
+                                     \"{cov_label}\"; move it to another display with Win+Shift+Left/Right \
+                                     or use window-scoped actions)"
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Ok(ActionOutcome { summary, used_accessibility: true, settled_ms: 0 });
             }
             Action::ClickRef { .. }
             | Action::SetValue { .. }
@@ -2382,6 +2677,20 @@ impl Driver for WindowsDriver {
             }
             _ => {}
         }
+
+        let hook_running = self.is_input_monitor_running();
+        let is_mouse_action = matches!(
+            action,
+            Action::Click { .. } | Action::Move { .. } | Action::Drag { .. } | Action::Scroll { .. }
+        );
+        let is_keyboard_action = matches!(action, Action::Type { .. } | Action::Key { .. });
+        if is_mouse_action {
+            check_user_mouse_yield(hook_running, None)?;
+        }
+        if is_keyboard_action {
+            check_user_keyboard_yield(hook_running, None)?;
+        }
+        let action_start_s = monitor_now_s();
 
         let (img_w, img_h) = self
             .last_capture_dims
@@ -2442,32 +2751,7 @@ impl Driver for WindowsDriver {
                 let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &info.bounds)?;
                 check_point_not_occluded_by_excluded(sx0, sy0, &all_pids, extra_excluded_apps)?;
                 check_point_not_occluded_by_excluded(sx1, sy1, &all_pids, extra_excluded_apps)?;
-                let (nx0, ny0) = screen_to_abs(sx0, sy0);
-                let (nx1, ny1) = screen_to_abs(sx1, sy1);
-                let (down, up) = match button {
-                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-                };
-                send_inputs(&[
-                    mouse_input(
-                        nx0,
-                        ny0,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    ),
-                    mouse_input(nx0, ny0, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                ])?;
-                thread::sleep(Duration::from_millis(30));
-                send_inputs(&[
-                    mouse_input(
-                        nx1,
-                        ny1,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    ),
-                    mouse_input(nx1, ny1, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                ])?;
+                send_drag_smooth(sx0, sy0, sx1, sy1, *button, self, hook_running, action_start_s)?;
                 expected_cursor = Some((sx1, sy1));
                 format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
             }
@@ -2502,8 +2786,7 @@ impl Driver for WindowsDriver {
                         bail!("Refusing keyboard input because an excluded window has focus: {reason}");
                     }
                 }
-                let events = encode_type_inputs(text);
-                send_inputs(&events)?;
+                send_type_paced(text, self, hook_running, action_start_s)?;
                 format!("Typed {} characters into {}", text.chars().count(), info.title)
             }
             Action::Key { key, modifiers } => {
@@ -2524,8 +2807,18 @@ impl Driver for WindowsDriver {
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
-        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+        if let Some(reason) = self.check_kill_switch(None) {
             bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        if is_mouse_action {
+            if hook_running {
+                check_user_mouse_yield(true, Some(action_start_s))?;
+            } else if let Some(exp) = expected_cursor {
+                check_cursor_drift_fallback(exp)?;
+            }
+        }
+        if is_keyboard_action {
+            check_user_keyboard_yield(hook_running, Some(action_start_s))?;
         }
 
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
@@ -2547,6 +2840,20 @@ impl Driver for WindowsDriver {
                  or dismiss it on screen, then continue."
             );
         }
+
+        let hook_running = self.is_input_monitor_running();
+        let is_mouse_action = matches!(
+            action,
+            Action::Click { .. } | Action::Move { .. } | Action::Drag { .. } | Action::Scroll { .. }
+        );
+        let is_keyboard_action = matches!(action, Action::Type { .. } | Action::Key { .. });
+        if is_mouse_action {
+            check_user_mouse_yield(hook_running, None)?;
+        }
+        if is_keyboard_action {
+            check_user_keyboard_yield(hook_running, None)?;
+        }
+        let action_start_s = monitor_now_s();
 
         let all_pids = self.all_excluded_pids(excluded_pids);
         let (img_w, img_h, bounds) = {
@@ -2616,32 +2923,7 @@ impl Driver for WindowsDriver {
                 let (sx1, sy1) = scale_coordinates(*to_x, *to_y, img_w, img_h, &bounds)?;
                 check_point_not_occluded_by_excluded(sx0, sy0, &all_pids, extra_excluded_apps)?;
                 check_point_not_occluded_by_excluded(sx1, sy1, &all_pids, extra_excluded_apps)?;
-                let (nx0, ny0) = screen_to_abs(sx0, sy0);
-                let (nx1, ny1) = screen_to_abs(sx1, sy1);
-                let (down, up) = match button {
-                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-                };
-                send_inputs(&[
-                    mouse_input(
-                        nx0,
-                        ny0,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    ),
-                    mouse_input(nx0, ny0, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                ])?;
-                thread::sleep(Duration::from_millis(30));
-                send_inputs(&[
-                    mouse_input(
-                        nx1,
-                        ny1,
-                        0,
-                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    ),
-                    mouse_input(nx1, ny1, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-                ])?;
+                send_drag_smooth(sx0, sy0, sx1, sy1, *button, self, hook_running, action_start_s)?;
                 expected_cursor = Some((sx1, sy1));
                 format!("Dragged {button:?} from ({sx0}, {sy0}) to ({sx1}, {sy1})")
             }
@@ -2674,8 +2956,7 @@ impl Driver for WindowsDriver {
                         bail!("Refusing keyboard input because an excluded window has focus: {reason}");
                     }
                 }
-                let events = encode_type_inputs(text);
-                send_inputs(&events)?;
+                send_type_paced(text, self, hook_running, action_start_s)?;
                 format!("Typed {} characters", text.chars().count())
             }
             Action::Key { key, modifiers } => {
@@ -2712,8 +2993,18 @@ impl Driver for WindowsDriver {
         };
 
         thread::sleep(Duration::from_millis(SETTLE_MS));
-        if let Some(reason) = self.check_kill_switch(expected_cursor) {
+        if let Some(reason) = self.check_kill_switch(None) {
             bail!("Stopped by user kill switch ({reason:?}).");
+        }
+        if is_mouse_action {
+            if hook_running {
+                check_user_mouse_yield(true, Some(action_start_s))?;
+            } else if let Some(exp) = expected_cursor {
+                check_cursor_drift_fallback(exp)?;
+            }
+        }
+        if is_keyboard_action {
+            check_user_keyboard_yield(hook_running, Some(action_start_s))?;
         }
         Ok(ActionOutcome { summary, used_accessibility: false, settled_ms: SETTLE_MS })
     }
@@ -2828,13 +3119,16 @@ impl Driver for WindowsDriver {
             }
         };
 
+        let wants_new_window = crate::args_request_new_window(&req.args);
         let mut after = Vec::new();
-        for _ in 0..15 {
+        let mut exited_ticks = 0u32;
+        for _ in 0..30 {
             thread::sleep(Duration::from_millis(100));
             after = self.list_windows(false).unwrap_or_default();
             if let Some(win) =
                 crate::find_new_launched_window(&before, &after, Some(launched_pid), expected_app, false)
             {
+                self.focus_launched_window(win);
                 return Ok(LaunchResult {
                     pid: Some(win.pid),
                     window_id: Some(win.id.clone()),
@@ -2842,31 +3136,29 @@ impl Driver for WindowsDriver {
                     note: format!("Launched {} on the active desktop ({}).", req.app, win.id),
                 });
             }
+            // App Execution Alias stubs (notepad.exe / wt.exe) and single-instance
+            // browser delegators (firefox.exe --new-window) exit immediately after
+            // handing off to the real process; keep polling long enough for the new
+            // window to appear.
             if child_opt.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
-                thread::sleep(Duration::from_millis(150));
-                after = self.list_windows(false).unwrap_or_default();
-                if let Some(win) =
-                    crate::find_new_launched_window(&before, &after, Some(launched_pid), expected_app, false)
-                {
-                    return Ok(LaunchResult {
-                        pid: Some(win.pid),
-                        window_id: Some(win.id.clone()),
-                        virtual_desktop: false,
-                        note: format!("Launched {} on the active desktop ({}).", req.app, win.id),
-                    });
+                exited_ticks += 1;
+                if exited_ticks >= 25 {
+                    break;
                 }
-                break;
             }
         }
-        if let Some(win) =
-            crate::select_launched_window(&before, &after, Some(launched_pid), expected_app, false)
-        {
-            return Ok(LaunchResult {
-                pid: Some(win.pid),
-                window_id: Some(win.id.clone()),
-                virtual_desktop: false,
-                note: format!("Matched existing {} window ({}).", req.app, win.id),
-            });
+        if !wants_new_window {
+            if let Some(win) =
+                crate::select_launched_window(&before, &after, Some(launched_pid), expected_app, false)
+            {
+                self.focus_launched_window(win);
+                return Ok(LaunchResult {
+                    pid: Some(win.pid),
+                    window_id: Some(win.id.clone()),
+                    virtual_desktop: false,
+                    note: format!("Matched existing {} window ({}).", req.app, win.id),
+                });
+            }
         }
         Ok(LaunchResult {
             pid: Some(launched_pid),
@@ -2894,37 +3186,18 @@ impl Driver for WindowsDriver {
         }
     }
 
-    fn check_kill_switch(&self, expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
-        let hook_running =
-            self.input_monitor.lock().ok().and_then(|g| g.as_ref().map(|m| m.is_running())).unwrap_or(false);
-        if hook_running {
-            if let Ok(st) = input_hook_state().lock() {
-                if let Some(reason) = st.arbiter.triggered() {
-                    return Some(reason);
-                }
-            }
-            let esc_state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
-            if (esc_state & 0x8000) != 0 {
-                return Some(KillReason::EscapePressed);
-            }
-            return None;
+    fn check_kill_switch(&self, _expected_cursor: Option<(i32, i32)>) -> Option<KillReason> {
+        if self.is_input_monitor_running() {
+            // Rely strictly on the tagged LL hook so synthetic Escape keys sent
+            // by the AI itself (e.g. closing Start Menu or a context menu) never
+            // trip the global Escape kill switch, and ordinary mouse movement or
+            // typing yields only its own modality without pausing Computer Use.
+            return input_hook_state().lock().ok().and_then(|st| st.arbiter.triggered());
         }
 
         let esc_state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
         if (esc_state & 0x8000) != 0 {
             return Some(KillReason::EscapePressed);
-        }
-        if let Some((ex, ey)) = expected_cursor {
-            let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                let dx = (pt.x - ex).abs();
-                let dy = (pt.y - ey).abs();
-                let delta_px =
-                    (((dx as i64 * dx as i64 + dy as i64 * dy as i64) as f64).sqrt().round()) as i32;
-                if delta_px > KILL_DRIFT_PX {
-                    return Some(KillReason::UserMovedMouse { delta_px });
-                }
-            }
         }
         None
     }
@@ -3147,5 +3420,186 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let _ = driver.check_kill_switch(None);
         driver.end_input_monitor();
+    }
+
+    #[test]
+    #[ignore = "live Windows 11 Notepad typing, focus, and cursor verification"]
+    fn live_windows_notepad_typing_and_cursor_verification() {
+        let driver = WindowsDriver::new(vec![std::process::id()]);
+        let launched = driver
+            .launch(&LaunchRequest {
+                app: "Notepad".to_string(),
+                args: Vec::new(),
+                cwd: None,
+                isolated: false,
+            })
+            .expect("launch Notepad");
+        let win_id = launched.window_id.expect("Notepad launch must return window_id");
+        println!("Launched Notepad: pid={:?} window_id={win_id} note={}", launched.pid, launched.note);
+
+        // Open a clean tab so any restored Notepad session doesn't interfere.
+        driver.begin_input_monitor();
+        let _ = driver.act(&win_id, &Action::Focus, &[], &[]);
+        std::thread::sleep(Duration::from_millis(200));
+        // Dismiss any restored-file modal if present with Escape/Enter then Ctrl+N.
+        let _ = driver.act(&win_id, &Action::Key { key: "Escape".into(), modifiers: vec![] }, &[], &[]);
+        std::thread::sleep(Duration::from_millis(150));
+        driver
+            .act(&win_id, &Action::Key { key: "n".into(), modifiers: vec!["ctrl".into()] }, &[], &[])
+            .expect("Ctrl+N in Notepad");
+        std::thread::sleep(Duration::from_millis(250));
+
+        // Type the exact 3-line Unicode/punctuation test string that previously corrupted Win11 Notepad.
+        let expected_l1 = "Hello from Octet Computer Use!";
+        let expected_l2 = "Line 2: café — 100% @ #$%&*()";
+        let expected_l3 = "Line 3: 42 + 58 = 100";
+        let payload = format!("{expected_l1}\n{expected_l2}\n{expected_l3}");
+        driver.act(&win_id, &Action::Type { text: payload }, &[], &[]).expect("paced typing in Notepad");
+        std::thread::sleep(Duration::from_millis(250));
+
+        // Move pointer into the middle of Notepad's dark text area so the I-beam cursor activates,
+        // then capture a whole-screen screenshot for visual inspection.
+        let wins = driver.list_windows(false).expect("list windows");
+        let note_win = wins.iter().find(|w| w.id == win_id).expect("find Notepad window");
+        let cap0 = driver.screenshot_screen(None, 1280, &[], &[]).expect("initial screen shot");
+        let cx = ((note_win.bounds.x + note_win.bounds.width as i32 / 2) as f64 * cap0.image.width as f64
+            / cap0.display.bounds.width as f64)
+            .round() as i32;
+        let cy = ((note_win.bounds.y + note_win.bounds.height as i32 / 2) as f64 * cap0.image.height as f64
+            / cap0.display.bounds.height as f64)
+            .round() as i32;
+        let _ = driver.act_screen(None, &Action::Move { x: cx, y: cy }, &[], &[]);
+        std::thread::sleep(Duration::from_millis(150));
+        let cap_ibeam = driver.screenshot_screen(None, 1280, &[], &[]).expect("capture with I-beam");
+        if let Ok(out_path) = std::env::var("OCTET_LIVE_IBEAM_OUT") {
+            std::fs::write(&out_path, &cap_ibeam.image.png_bytes).expect("write ibeam verification png");
+        }
+
+        // Verify the typed text via UI Automation snapshot!
+        let snap = driver.snapshot(&win_id, 200).expect("snapshot Notepad");
+        println!("Notepad snapshot summary:\n{}", snap.text_summary);
+        let doc_text = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "document" || n.role == "edit")
+            .and_then(|n| n.value.as_deref())
+            .unwrap_or(&snap.text_summary);
+        println!("Observed document text: {doc_text:?}");
+
+        // Clean up: Select all + Backspace so closing tab doesn't even leave unsaved content, then Alt+F4.
+        let _ =
+            driver.act(&win_id, &Action::Key { key: "a".into(), modifiers: vec!["ctrl".into()] }, &[], &[]);
+        let _ = driver.act(&win_id, &Action::Key { key: "Backspace".into(), modifiers: vec![] }, &[], &[]);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ =
+            driver.act(&win_id, &Action::Key { key: "w".into(), modifiers: vec!["ctrl".into()] }, &[], &[]);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ =
+            driver.act(&win_id, &Action::Key { key: "F4".into(), modifiers: vec!["alt".into()] }, &[], &[]);
+        driver.end_input_monitor();
+
+        assert!(doc_text.contains(expected_l1), "Line 1 mismatch in: {doc_text:?}");
+        assert!(doc_text.contains(expected_l2), "Line 2 mismatch in: {doc_text:?}");
+        assert!(doc_text.contains(expected_l3), "Line 3 mismatch in: {doc_text:?}");
+    }
+
+    #[test]
+    #[ignore = "live Windows Firefox --new-window, UIA snapshot, and HTML5 drag-and-drop verification"]
+    fn live_windows_firefox_html5_drag_and_launch_verification() {
+        let html_url = std::env::var("OCTET_LIVE_FIREFOX_URL")
+            .expect("set OCTET_LIVE_FIREFOX_URL to file:///.../cu_browser_test.html");
+        let driver = WindowsDriver::new(vec![std::process::id()]);
+        let before = driver.list_windows(false).expect("list before");
+        let before_ids: std::collections::HashSet<String> = before.iter().map(|w| w.id.clone()).collect();
+
+        let launched = driver
+            .launch(&LaunchRequest {
+                app: "firefox".to_string(),
+                args: vec!["--new-window".to_string(), html_url],
+                cwd: None,
+                isolated: false,
+            })
+            .expect("launch firefox --new-window");
+        let win_id = launched.window_id.expect("firefox --new-window must return a new window_id");
+        println!("Launched Firefox: win_id={win_id} note={}", launched.note);
+        assert!(
+            !before_ids.contains(&win_id),
+            "firefox --new-window returned pre-existing window {win_id} instead of a brand-new window!"
+        );
+
+        driver.begin_input_monitor();
+        // Wait briefly for the local HTML page to render, and move to primary display if on display:1.
+        std::thread::sleep(Duration::from_millis(800));
+        let cur = driver.list_windows(false).expect("list windows");
+        let ff_win = cur.iter().find(|w| w.id == win_id).expect("find new firefox window").clone();
+        if ff_win.bounds.x < 0 {
+            let _ = driver.act(&win_id, &Action::Focus, &[], &[]);
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = driver.act(
+                &win_id,
+                &Action::Key { key: "Right".into(), modifiers: vec!["win".into(), "shift".into()] },
+                &[],
+                &[],
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let _ = driver.act(&win_id, &Action::Focus, &[], &[]);
+        std::thread::sleep(Duration::from_millis(300));
+
+        // 1. Check Firefox UIA snapshot has NO bare unnamed `menu` spam!
+        let snap0 = driver.snapshot(&win_id, 200).expect("snapshot firefox");
+        let empty_menus = snap0.nodes.iter().filter(|n| n.role == "menu" && n.name.trim().is_empty()).count();
+        println!("Firefox snapshot nodes={}, empty unnamed menus={empty_menus}", snap0.nodes.len());
+
+        // 2. Find DRAG ME and Drop target bounding rects directly from UIA (or fallback screen shot).
+        let cap = driver.screenshot_screen(Some("display:0"), 1280, &[], &[]).expect("screen shot");
+        let drag_node = snap0.nodes.iter().find(|n| n.name.contains("DRAG ME")).and_then(|n| n.bounds);
+        let drop_node = snap0.nodes.iter().find(|n| n.name.contains("Drop target")).and_then(|n| n.bounds);
+        println!("UIA drag_node={drag_node:?} drop_node={drop_node:?}");
+        let (fx, fy, tx, ty) = match (drag_node, drop_node) {
+            (Some(d), Some(t)) => {
+                let to_img = |sx: i32, sy: i32| -> (i32, i32) {
+                    let ix = ((sx - cap.display.bounds.x) as f64 * cap.image.width as f64
+                        / cap.display.bounds.width as f64)
+                        .round() as i32;
+                    let iy = ((sy - cap.display.bounds.y) as f64 * cap.image.height as f64
+                        / cap.display.bounds.height as f64)
+                        .round() as i32;
+                    (ix, iy)
+                };
+                let (x0, y0) = to_img(d.x + d.width as i32 / 2, d.y + d.height as i32 / 2);
+                let (x1, y1) = to_img(t.x + t.width as i32 / 2, t.y + t.height as i32 / 2);
+                (x0, y0, x1, y1)
+            }
+            _ => (479, 245, 658, 245),
+        };
+        println!("Dragging in Firefox from ({fx}, {fy}) to ({tx}, {ty})");
+        driver
+            .act_screen(
+                Some("display:0"),
+                &Action::Drag { from_x: fx, from_y: fy, to_x: tx, to_y: ty, button: MouseButton::Left },
+                &[],
+                &[],
+            )
+            .expect("drag in Firefox");
+        std::thread::sleep(Duration::from_millis(300));
+
+        if let Ok(out_path) = std::env::var("OCTET_LIVE_DND_OUT") {
+            let cap_after =
+                driver.screenshot_screen(Some("display:0"), 1280, &[], &[]).expect("post-drag shot");
+            std::fs::write(&out_path, &cap_after.image.png_bytes).expect("write dnd shot");
+        }
+        let snap1 = driver.snapshot(&win_id, 200).expect("post-drag snapshot");
+        let dropped_ok = snap1.text_summary.contains("DROPPED OK!")
+            || snap1.text_summary.contains("\"dropped\":true")
+            || snap1.nodes.iter().any(|n| n.name.contains("DROPPED OK!"));
+
+        // Close only our test tab (so any restored session tabs stay intact).
+        let _ =
+            driver.act(&win_id, &Action::Key { key: "w".into(), modifiers: vec!["ctrl".into()] }, &[], &[]);
+        driver.end_input_monitor();
+
+        assert_eq!(empty_menus, 0, "Firefox snapshot must not contain bare unnamed menu containers");
+        assert!(dropped_ok, "HTML5 drag-and-drop did not succeed!\n{}", snap1.text_summary);
     }
 }
