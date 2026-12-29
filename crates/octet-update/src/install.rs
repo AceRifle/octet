@@ -45,8 +45,11 @@ pub fn install_unchecked(paths: &Paths, version: &str, file: &Path) -> Result<Pa
         make_executable(&staging)?;
         replace(&staging, &dest)?;
     }
-    set_current(paths, version)?;
     ensure_launcher(paths, &dest)?;
+    // Publish the new version only once both the versioned binary and the
+    // stable launcher are in place on disk, so watchers (such as `octet __hub`)
+    // never race with copying a large binary into `bin/octet`.
+    set_current(paths, version)?;
     Ok(dest)
 }
 

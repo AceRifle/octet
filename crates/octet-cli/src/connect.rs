@@ -247,7 +247,7 @@ const HUB_UPDATE_POLL: Duration = Duration::from_secs(30);
 /// Grace window after detecting a newer binary on disk before stopping the
 /// hub, so any in-flight remote `OctetUpdate` reply from the local engine
 /// crosses the hub back to remote clients before connections close.
-const HUB_HANDOFF_DELAY: Duration = Duration::from_secs(1);
+const HUB_HANDOFF_DELAY: Duration = Duration::from_secs(2);
 
 fn hub_update_poll() -> Duration {
     #[cfg(debug_assertions)]
