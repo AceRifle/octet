@@ -536,23 +536,40 @@ fn browser_summary(tool: &str, input: &Value) -> String {
         }
         "browser_snapshot" if input["screenshot"] == true => "Read the page and took a picture of it".into(),
         "browser_snapshot" => "Read the page".into(),
-        "browser_act" => match text("action").map(str::to_ascii_lowercase).as_deref() {
-            Some("click" | "double_click") => on("Clicked", "on the page"),
-            Some("type" | "fill") => on("Typed into", "the page"),
-            Some("press") => match text("key") {
-                Some(key) if key.len() <= 30 && !key.contains(char::is_whitespace) => {
-                    format!("Pressed {key}")
+        "browser_act" => {
+            if let Some(steps) = input["steps"].as_array().filter(|steps| !steps.is_empty()) {
+                if steps.len() > 1 {
+                    return format!("Ran {} actions on the page", steps.len());
                 }
-                _ => "Pressed a key".into(),
-            },
-            Some("choose" | "select") => on("Chose an option in", "the page"),
-            Some("check") => on("Checked", "a box"),
-            Some("uncheck") => on("Unchecked", "a box"),
-            Some("hover") => on("Pointed at", "the page"),
-            Some("scroll") => "Scrolled the page".into(),
-            Some("dialog") => "Answered the page's dialog".into(),
-            _ => "Acted on the page".into(),
-        },
+                return browser_summary("browser_act", &steps[0]);
+            }
+            match text("action").map(str::to_ascii_lowercase).as_deref() {
+                Some("click") => match text("button").map(str::to_ascii_lowercase).as_deref() {
+                    Some("right") => on("Right-clicked", "on the page"),
+                    Some("middle") => on("Middle-clicked", "on the page"),
+                    _ if input["double"] == true => on("Double-clicked", "on the page"),
+                    _ => on("Clicked", "on the page"),
+                },
+                Some("double_click") => on("Double-clicked", "on the page"),
+                Some("right_click") => on("Right-clicked", "on the page"),
+                Some("middle_click") => on("Middle-clicked", "on the page"),
+                Some("drag") => on("Dragged", "on the page"),
+                Some("type" | "fill") => on("Typed into", "the page"),
+                Some("press") => match text("key") {
+                    Some(key) if key.len() <= 30 && !key.contains(char::is_whitespace) => {
+                        format!("Pressed {key}")
+                    }
+                    _ => "Pressed a key".into(),
+                },
+                Some("choose" | "select") => on("Chose an option in", "the page"),
+                Some("check") => on("Checked", "a box"),
+                Some("uncheck") => on("Unchecked", "a box"),
+                Some("hover") => on("Pointed at", "the page"),
+                Some("scroll") => "Scrolled the page".into(),
+                Some("dialog") => "Answered the page's dialog".into(),
+                _ => "Acted on the page".into(),
+            }
+        }
         "browser_wait_for" => "Waited for the page".into(),
         "browser_evaluate" => "Ran script in the page".into(),
         "browser_console" => "Read the page's console".into(),
@@ -1354,6 +1371,39 @@ mod tests {
             ("browser_snapshot", json!({ "screenshot": true }), "Read the page and took a picture of it"),
             ("browser_act", json!({ "action": "click", "ref": "e3", "element": "Save" }), "Clicked “Save”"),
             ("browser_act", json!({ "action": "click", "ref": "e3" }), "Clicked on the page"),
+            (
+                "browser_act",
+                json!({ "action": "double_click", "ref": "e3", "element": "Item" }),
+                "Double-clicked “Item”",
+            ),
+            (
+                "browser_act",
+                json!({ "action": "right_click", "ref": "e3", "element": "Row" }),
+                "Right-clicked “Row”",
+            ),
+            (
+                "browser_act",
+                json!({ "action": "click", "ref": "e3", "button": "right" }),
+                "Right-clicked on the page",
+            ),
+            (
+                "browser_act",
+                json!({ "action": "drag", "ref": "e1", "to_ref": "e2", "element": "Card" }),
+                "Dragged “Card”",
+            ),
+            (
+                "browser_act",
+                json!({ "steps": [
+                    { "action": "type", "ref": "e1", "text": "a" },
+                    { "action": "click", "ref": "e2" }
+                ] }),
+                "Ran 2 actions on the page",
+            ),
+            (
+                "browser_act",
+                json!({ "steps": [{ "action": "click", "ref": "e3", "element": "Go" }] }),
+                "Clicked “Go”",
+            ),
             (
                 "browser_act",
                 json!({ "action": "type", "ref": "e4", "text": "hunter2", "element": "Password field" }),

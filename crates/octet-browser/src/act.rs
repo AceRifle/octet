@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::browser::{Navigated, Tab, TabEvent, TabId};
 use crate::cdp::Event;
 use crate::error::{Error, Result};
-use crate::input::{Key, Modifiers, Mouse, MouseAction};
+use crate::input::{Button, Key, Modifiers, Mouse, MouseAction};
 use crate::page::{one_line, Dialog, Reference};
 use crate::script::{Undo, GONE, PAGE_ANSWER};
 
@@ -35,6 +35,13 @@ pub enum Action {
     Click {
         reference: String,
         double: bool,
+        button: Button,
+    },
+    /// Drag from one element to another with smooth mouse movement (supports
+    /// both pointer drags like sliders/sortables and HTML5 drag-and-drop).
+    Drag {
+        from: String,
+        to: String,
     },
     /// Type into a field: what it holds is replaced, unless `append`; with
     /// `submit`, Enter is pressed after.
@@ -229,7 +236,10 @@ impl Tab {
         let began = Instant::now();
         let mut said = Vec::new();
         let outcome = match action {
-            Action::Click { reference, double } => self.click(reference, *double, &mut said).await,
+            Action::Click { reference, double, button } => {
+                self.click(reference, *double, *button, &mut said).await
+            }
+            Action::Drag { from, to } => self.drag(from, to, &mut said).await,
             Action::Type { reference, text, append, submit } => {
                 self.type_in(reference, text, *append, *submit, &mut said).await
             }
@@ -344,31 +354,7 @@ impl Tab {
         let _ = self
             .page_call("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": backend }), PAGE_ANSWER)
             .await;
-        let quads =
-            self.page_call("DOM.getContentQuads", json!({ "backendNodeId": backend }), PAGE_ANSWER).await;
-        let quads = match quads {
-            Ok(answer) => answer["quads"].as_array().cloned().unwrap_or_default(),
-            Err(Error::Browser(_)) => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        let metrics = self.page_call("Page.getLayoutMetrics", json!({}), PAGE_ANSWER).await?;
-        let width = metrics["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(1280.0);
-        let height = metrics["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(800.0);
-        let point = quads.iter().find_map(|quad| {
-            let points: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
-            if points.len() != 8 {
-                return None;
-            }
-            let xs = [points[0], points[2], points[4], points[6]];
-            let ys = [points[1], points[3], points[5], points[7]];
-            let left = xs.iter().cloned().fold(f64::MAX, f64::min).max(0.0);
-            let right = xs.iter().cloned().fold(f64::MIN, f64::max).min(width);
-            let top = ys.iter().cloned().fold(f64::MAX, f64::min).max(0.0);
-            let bottom = ys.iter().cloned().fold(f64::MIN, f64::max).min(height);
-            (right - left >= 1.0 && bottom - top >= 1.0)
-                .then_some(((left + right) / 2.0, (top + bottom) / 2.0))
-        });
-        let Some((x, y)) = point else {
+        let Some((x, y)) = self.viewport_center(backend).await? else {
             return Err(Error::Refused(format!(
                 "{name} is not shown on the page, so it cannot be acted on."
             )));
@@ -391,6 +377,35 @@ impl Tab {
             }
         }
         Ok((x, y))
+    }
+
+    /// The centre of `backend`'s first visible quad inside the current CSS
+    /// viewport, without scrolling.
+    async fn viewport_center(&self, backend: i64) -> Result<Option<(f64, f64)>> {
+        let quads =
+            self.page_call("DOM.getContentQuads", json!({ "backendNodeId": backend }), PAGE_ANSWER).await;
+        let quads = match quads {
+            Ok(answer) => answer["quads"].as_array().cloned().unwrap_or_default(),
+            Err(Error::Browser(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let metrics = self.page_call("Page.getLayoutMetrics", json!({}), PAGE_ANSWER).await?;
+        let width = metrics["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(1280.0);
+        let height = metrics["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(800.0);
+        Ok(quads.iter().find_map(|quad| {
+            let points: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
+            if points.len() != 8 {
+                return None;
+            }
+            let xs = [points[0], points[2], points[4], points[6]];
+            let ys = [points[1], points[3], points[5], points[7]];
+            let left = xs.iter().cloned().fold(f64::MAX, f64::min).max(0.0);
+            let right = xs.iter().cloned().fold(f64::MIN, f64::max).min(width);
+            let top = ys.iter().cloned().fold(f64::MAX, f64::min).max(0.0);
+            let bottom = ys.iter().cloned().fold(f64::MIN, f64::max).min(height);
+            (right - left >= 1.0 && bottom - top >= 1.0)
+                .then_some(((left + right) / 2.0, (top + bottom) / 2.0))
+        }))
     }
 
     /// A label of the thing that is shown, to click instead of it.
@@ -480,7 +495,11 @@ impl Tab {
         }
     }
 
-    async fn mouse_at(&self, x: f64, y: f64, clicks: u32) -> Result<Option<Dialog>> {
+    async fn mouse_at(&self, x: f64, y: f64, clicks: u32, button: Button) -> Result<Option<Dialog>> {
+        let button = match button {
+            Button::None => Button::Left,
+            other => other,
+        };
         if let Some(dialog) =
             self.input("Input.dispatchMouseEvent", Mouse::new(MouseAction::Move, x, y).params()).await?
         {
@@ -488,8 +507,10 @@ impl Tab {
         }
         for click in 1..=clicks {
             let mut press = Mouse::new(MouseAction::Press, x, y);
+            press.button = button;
             press.clicks = click;
             let mut release = Mouse::new(MouseAction::Release, x, y);
+            release.button = button;
             release.clicks = click;
             // The button goes up however this ends (see `Undo`).
             let mut up = Undo::new(self);
@@ -526,16 +547,106 @@ impl Tab {
         self.input(method, params).await
     }
 
-    async fn click(&self, reference: &str, double: bool, said: &mut Vec<String>) -> Result<Option<Dialog>> {
+    async fn click(
+        &self,
+        reference: &str,
+        double: bool,
+        button: Button,
+        said: &mut Vec<String>,
+    ) -> Result<Option<Dialog>> {
         let (number, node) = self.node_of(reference)?;
         let looked = self.look(&node).await?;
         let (x, y) = self.ready(number, &node, &looked).await?;
-        said.push(format!(
-            "{} {} [e{number}].",
-            if double { "Double-clicked" } else { "Clicked" },
-            node.label
-        ));
-        self.mouse_at(x, y, if double { 2 } else { 1 }).await
+        let verb = match (button, double) {
+            (Button::Right, true) => "Double right-clicked",
+            (Button::Right, false) => "Right-clicked",
+            (Button::Middle, true) => "Double middle-clicked",
+            (Button::Middle, false) => "Middle-clicked",
+            (_, true) => "Double-clicked",
+            (_, false) => "Clicked",
+        };
+        said.push(format!("{verb} {} [e{number}].", node.label));
+        self.mouse_at(x, y, if double { 2 } else { 1 }, button).await
+    }
+
+    async fn drag(&self, from: &str, to: &str, said: &mut Vec<String>) -> Result<Option<Dialog>> {
+        let (from_num, from_node) = self.node_of(from)?;
+        let (to_num, to_node) = self.node_of(to)?;
+        let from_looked = self.look(&from_node).await?;
+        let to_looked = self.look(&to_node).await?;
+        // Verify the target is valid first, then bring the source into view so
+        // the pointer starts directly on the source.
+        let _ = self.ready(to_num, &to_node, &to_looked).await?;
+        let (x0, y0) = self.ready(from_num, &from_node, &from_looked).await?;
+        let to_backend = if !to_looked.shown && to_looked.label_instead {
+            self.label_node(&to_node).await?.unwrap_or(to_node.backend)
+        } else {
+            to_node.backend
+        };
+        let initial_to = self.viewport_center(to_backend).await?;
+
+        said.push(format!("Dragged {} [e{from_num}] to {} [e{to_num}].", from_node.label, to_node.label));
+
+        // 1. Move to the source and let hover state settle.
+        if let Some(dialog) =
+            self.input("Input.dispatchMouseEvent", Mouse::new(MouseAction::Move, x0, y0).params()).await?
+        {
+            return Ok(Some(dialog));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Press left mouse button; Undo ensures release on dialog/error/drop.
+        let press = Mouse::new(MouseAction::Press, x0, y0);
+        let (tx_hint, ty_hint) = initial_to.unwrap_or((x0, y0));
+        let mut up = Undo::new(self);
+        up.push("Input.dispatchMouseEvent", Mouse::new(MouseAction::Release, tx_hint, ty_hint).params());
+        if let Some(dialog) = self.input("Input.dispatchMouseEvent", press.params()).await? {
+            return Ok(Some(dialog));
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        // 3. If the target fell outside the viewport when scrolling the source
+        //    into view, scroll the target in now while holding the button.
+        let (x1, y1) = match initial_to {
+            Some(point) => point,
+            None => self.ready(to_num, &to_node, &to_looked).await?,
+        };
+        let _ = up.take();
+        up.push("Input.dispatchMouseEvent", Mouse::new(MouseAction::Release, x1, y1).params());
+
+        // 4. Cross the browser's drag-start threshold (~8 px) with buttons=1,
+        //    then interpolate smoothly across the viewport.
+        let move_held = |x: f64, y: f64| {
+            let mut m = Mouse::new(MouseAction::Move, x, y);
+            m.button = Button::Left;
+            m.params()
+        };
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let dist = dx.hypot(dy);
+        if dist > 8.0 {
+            let nx = x0 + dx * (8.0 / dist);
+            let ny = y0 + dy * (8.0 / dist);
+            if let Some(dialog) = self.input("Input.dispatchMouseEvent", move_held(nx, ny)).await? {
+                return Ok(Some(dialog));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let steps = ((dist / 25.0).ceil() as u32).clamp(6, 18);
+        for i in 1..=steps {
+            let t = f64::from(i) / f64::from(steps);
+            let x = x0 + dx * t;
+            let y = y0 + dy * t;
+            if let Some(dialog) = self.input("Input.dispatchMouseEvent", move_held(x, y)).await? {
+                return Ok(Some(dialog));
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        // 5. Dwell briefly over the target so dragover/hover handlers settle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (method, params) = up.take().expect("the release");
+        self.input(method, params).await
     }
 
     async fn type_in(
@@ -556,7 +667,7 @@ impl Tab {
             return Err(Error::Refused(format!("{name} is read only.")));
         }
         let (x, y) = self.ready(number, &node, &looked).await?;
-        if let Some(dialog) = self.mouse_at(x, y, 1).await? {
+        if let Some(dialog) = self.mouse_at(x, y, 1, Button::Left).await? {
             return Ok(Some(dialog));
         }
         // The click may have been taken by the page; the field has the focus
@@ -749,7 +860,7 @@ impl Tab {
         // A list of the page's own: open it, then click each option.
         let (x, y) = self.ready(number, &node, &looked).await?;
         if !node.label.starts_with("list box") {
-            if let Some(dialog) = self.mouse_at(x, y, 1).await? {
+            if let Some(dialog) = self.mouse_at(x, y, 1, Button::Left).await? {
                 return Ok(Some(dialog));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -780,7 +891,7 @@ impl Tab {
             };
             let looked = self.look(&option_node).await?;
             let (x, y) = self.ready(number, &option_node, &looked).await?;
-            if let Some(dialog) = self.mouse_at(x, y, 1).await? {
+            if let Some(dialog) = self.mouse_at(x, y, 1, Button::Left).await? {
                 return Ok(Some(dialog));
             }
         }
@@ -816,7 +927,7 @@ impl Tab {
             )));
         }
         let (x, y) = self.ready(number, &node, &looked).await?;
-        if let Some(dialog) = self.mouse_at(x, y, 1).await? {
+        if let Some(dialog) = self.mouse_at(x, y, 1, Button::Left).await? {
             return Ok(Some(dialog));
         }
         let after = self.look(&node).await.ok().and_then(|looked| looked.checked);
@@ -894,18 +1005,22 @@ impl Tab {
         let y = answer["y"].as_i64().unwrap_or(0);
         let most = answer["most"].as_i64().unwrap_or(0);
         let x = answer["x"].as_i64().unwrap_or(0);
-        let place = if most == 0 {
-            "it does not scroll up or down".to_string()
-        } else if y <= 0 {
-            format!("at the top (of {most} pixels to scroll)")
-        } else if y >= most {
-            format!("at the bottom ({most} pixels down)")
-        } else {
-            format!("{y} of {most} pixels down")
-        };
-        let sideways = if x > 0 { format!(", {x} pixels to the right") } else { String::new() };
         let what = if what == "The page" { what } else { format!("The part {what}") };
-        said.push(format!("{what} is scrolled {place}{sideways}."));
+        if most == 0 && x > 0 {
+            said.push(format!("{what} is scrolled {x} pixels to the right."));
+        } else {
+            let place = if most == 0 {
+                "it does not scroll up or down".to_string()
+            } else if y <= 0 {
+                format!("at the top (of {most} pixels to scroll)")
+            } else if y >= most {
+                format!("at the bottom ({most} pixels down)")
+            } else {
+                format!("{y} of {most} pixels down")
+            };
+            let sideways = if x > 0 { format!(", {x} pixels to the right") } else { String::new() };
+            said.push(format!("{what} is scrolled {place}{sideways}."));
+        }
         Ok(None)
     }
 

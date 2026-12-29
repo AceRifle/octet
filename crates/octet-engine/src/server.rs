@@ -982,6 +982,15 @@ impl Engine {
         }
     }
 
+    /// Wait `delay` away from this loop without blocking, then carry on here.
+    pub(super) fn after_delay(&self, delay: Duration, then: impl FnOnce(&mut Engine) + Send + 'static) {
+        let inbox = self.inbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = inbox.send(Msg::Then(Box::new(then)));
+        });
+    }
+
     /// Do slow work (git, big files, the network) away from this loop, then
     /// carry on here with what it produced. Nothing else waits meanwhile.
     fn off_loop<T: Send + 'static>(

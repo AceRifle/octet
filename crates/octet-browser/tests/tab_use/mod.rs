@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::common::{self, html, Reply, Server};
 use octet_browser::{
-    Action, Browser, Compartment, ConsoleKind, DialogKind, DownloadState, Error, Navigated, Scroll, Sites,
-    Size, SnapshotOptions, Tab, TabEvent, View, WaitFor, WaitOutcome, CONSOLE_FLOOD, CONSOLE_KEPT,
+    Action, Browser, Button, Compartment, ConsoleKind, DialogKind, DownloadState, Error, Navigated, Scroll,
+    Sites, Size, SnapshotOptions, Tab, TabEvent, View, WaitFor, WaitOutcome, CONSOLE_FLOOD, CONSOLE_KEPT,
     EVALUATE_CHARS, SETTLED_QUIET, WHOLE_PAGE_MOST,
 };
 use serde_json::{json, Value};
@@ -168,8 +168,20 @@ s.type = 'text'; s.type = 'password'; s.type = 'text';
 const ACT_PAGE: &str = r#"<title>act</title>
 <style>body{margin:0;height:4000px} .box{display:block;width:200px;height:30px;margin:4px}</style>
 <p id=out>nothing</p>
-<button class=box id=count onclick="window.clicks=(window.clicks||0)+1;out.textContent='clicked '+clicks">Count</button>
+<button class=box id=count onclick="window.clicks=(window.clicks||0)+1;out.textContent='clicked '+clicks" oncontextmenu="event.preventDefault();out.textContent='right-clicked'">Count</button>
 <div class=box id=twice role=button tabindex=0 ondblclick="out.textContent='double'">Twice</div>
+<div style="display:flex;gap:16px;margin:4px">
+  <div id=drag-src role=button tabindex=0 draggable=true style="width:120px;height:36px;background:#eef"
+    ondragstart="event.dataTransfer.setData('text/plain','card-42');window.dragEvents=(window.dragEvents||[]);dragEvents.push('start')">Drag me</div>
+  <div id=drag-dst role=region aria-label="Drop zone" style="width:140px;height:36px;background:#efe"
+    ondragover="event.preventDefault()" ondrop="event.preventDefault();out.textContent='dropped '+event.dataTransfer.getData('text/plain')">Drop here</div>
+</div>
+<div style="display:flex;gap:16px;margin:4px">
+  <div id=ptr-src role=button tabindex=0 style="width:120px;height:36px;background:#fee"
+    onmousedown="window.ptrDrag=true">Slide me</div>
+  <div id=ptr-dst role=region aria-label="Slide target" style="width:140px;height:36px;background:#ffe"
+    onmouseup="if(window.ptrDrag){window.ptrDrag=false;out.textContent='slid ok'}">Slide target</div>
+</div>
 <input class=box id=field value=old aria-label=Field>
 <textarea class=box id=area aria-label=Area></textarea>
 <form action=/t2/done><input class=box name=q aria-label=Query></form>
@@ -187,6 +199,7 @@ const ACT_PAGE: &str = r#"<title>act</title>
 <a class=box id=newtab href=/t2/done target=_blank>New tab</a>
 <a class=box id=away href=/t2/done>Away</a>
 <div id=scroller role=region aria-label=Scroller style="height:100px;overflow:auto"><div style="height:1000px">tall inside</div></div>
+<div id=hscroller role=region aria-label="Wide scroller" style="width:120px;height:40px;overflow:auto"><div style="width:800px;height:20px">wide inside</div></div>
 <button id=far style="position:absolute;top:3500px">Far away</button>
 <script>
 window.keys = [];
@@ -223,7 +236,7 @@ fn reference(text: &str, what: &str) -> String {
 }
 
 fn click(reference: &str) -> Action {
-    Action::Click { reference: reference.to_string(), double: false }
+    Action::Click { reference: reference.to_string(), double: false, button: Button::Left }
 }
 
 fn refused(result: Result<octet_browser::Acted, Error>) -> String {
@@ -589,12 +602,52 @@ pub async fn acting_does_what_it_says(browser: Arc<Browser>, server: Arc<Server>
     let (tab, _) = compartment.open(&server.url("/t2/act"), LOAD).await.unwrap();
     let text = snapshot(&tab).await;
     let out = || async { eval(&tab, "out.textContent").await };
-    // Click, and a double click.
+    // Click, double click, and right click.
     let acted = tab.act(&click(&reference(&text, "button \"Count\"")), ACT).await.unwrap();
     assert_eq!(out().await, "clicked 1");
     assert!(acted.sentence.starts_with("Clicked button \"Count\" [e"), "{}", acted.sentence);
-    tab.act(&Action::Click { reference: reference(&text, "\"Twice\""), double: true }, ACT).await.unwrap();
+    let acted = tab
+        .act(
+            &Action::Click {
+                reference: reference(&text, "button \"Count\""),
+                double: false,
+                button: Button::Right,
+            },
+            ACT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out().await, "right-clicked");
+    assert!(acted.sentence.starts_with("Right-clicked button \"Count\" [e"), "{}", acted.sentence);
+    tab.act(
+        &Action::Click { reference: reference(&text, "\"Twice\""), double: true, button: Button::Left },
+        ACT,
+    )
+    .await
+    .unwrap();
     assert_eq!(out().await, "double");
+    // Pointer drag (mousedown/mousemove/mouseup) and HTML5 drag-and-drop.
+    let acted = tab
+        .act(
+            &Action::Drag {
+                from: reference(&text, "\"Slide me\""),
+                to: reference(&text, "\"Slide target\""),
+            },
+            ACT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out().await, "slid ok");
+    assert!(acted.sentence.starts_with("Dragged "), "{}", acted.sentence);
+    let acted = tab
+        .act(
+            &Action::Drag { from: reference(&text, "\"Drag me\""), to: reference(&text, "\"Drop zone\"") },
+            ACT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out().await, "dropped card-42", "HTML5 drag-and-drop should fire drop event");
+    assert!(acted.sentence.starts_with("Dragged "), "{}", acted.sentence);
     // Typing: replacing, adding to, emptying.
     let field = reference(&text, "textbox \"Field\"");
     tab.act(
@@ -695,6 +748,14 @@ pub async fn acting_does_what_it_says(browser: Arc<Browser>, server: Arc<Server>
     assert_eq!(eval(&tab, "scroller.scrollTop").await, 250);
     tab.act(&Action::Scroll(Scroll::Bottom { within: Some(scroller) }), ACT).await.unwrap();
     assert_eq!(eval(&tab, "scroller.scrollTop").await, 900);
+    let hscroller = reference(&text, "\"Wide scroller\"");
+    let acted = tab
+        .act(&Action::Scroll(Scroll::By { within: Some(hscroller), dx: 200.0, dy: 0.0 }), ACT)
+        .await
+        .unwrap();
+    assert_eq!(eval(&tab, "hscroller.scrollLeft").await, 200);
+    assert!(acted.sentence.contains("200 pixels to the right"), "{}", acted.sentence);
+    assert!(!acted.sentence.contains("does not scroll up or down"), "{}", acted.sentence);
     tab.act(&Action::Scroll(Scroll::IntoView(reference(&text, "button \"Far away\""))), ACT).await.unwrap();
     assert!(eval(&tab, "scrollY").await.as_f64().unwrap() > 2500.0);
     // A field with submit: Enter sends the form, and the tab goes on.

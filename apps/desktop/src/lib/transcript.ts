@@ -875,11 +875,27 @@ function browserSummary(tool: string, fields: Record<string, unknown>): string {
     }
     case "browser_snapshot":
       return fields.screenshot === true ? "Read the page and took a picture of it" : "Read the page";
-    case "browser_act":
+    case "browser_act": {
+      if (Array.isArray(fields.steps) && fields.steps.length > 0) {
+        if (fields.steps.length > 1) return `Ran ${fields.steps.length} actions on the page`;
+        return browserSummary("browser_act", fields.steps[0]);
+      }
       switch (text("action")?.toLowerCase()) {
-        case "click":
-        case "double_click":
+        case "click": {
+          const button = text("button")?.toLowerCase();
+          if (button === "right") return on("Right-clicked", "on the page");
+          if (button === "middle") return on("Middle-clicked", "on the page");
+          if (fields.double === true) return on("Double-clicked", "on the page");
           return on("Clicked", "on the page");
+        }
+        case "double_click":
+          return on("Double-clicked", "on the page");
+        case "right_click":
+          return on("Right-clicked", "on the page");
+        case "middle_click":
+          return on("Middle-clicked", "on the page");
+        case "drag":
+          return on("Dragged", "on the page");
         case "type":
         case "fill":
           return on("Typed into", "the page");
@@ -903,6 +919,7 @@ function browserSummary(tool: string, fields: Record<string, unknown>): string {
         default:
           return "Acted on the page";
       }
+    }
     case "browser_wait_for":
       return "Waited for the page";
     case "browser_evaluate":

@@ -2742,7 +2742,16 @@ fn dialog_view(tab: &str, dialog: &web::Dialog) -> BrowserDialog {
 
 fn action_of(action: BrowserAction) -> web::Action {
     match action {
-        BrowserAction::Click { reference, double } => web::Action::Click { reference, double },
+        BrowserAction::Click { reference, double, button } => web::Action::Click {
+            reference,
+            double,
+            button: match button {
+                Some(BrowserButton::Right) => web::Button::Right,
+                Some(BrowserButton::Middle) => web::Button::Middle,
+                _ => web::Button::Left,
+            },
+        },
+        BrowserAction::Drag { reference, target } => web::Action::Drag { from: reference, to: target },
         BrowserAction::Type { reference, text, append, submit } => {
             web::Action::Type { reference, text, append, submit }
         }
@@ -2808,6 +2817,18 @@ mod tests {
                 submit: false
             }),
             web::Action::Type { reference: "e1".into(), text: "hi".into(), append: true, submit: false }
+        );
+        assert_eq!(
+            action_of(BrowserAction::Click {
+                reference: "e2".into(),
+                double: false,
+                button: Some(BrowserButton::Right),
+            }),
+            web::Action::Click { reference: "e2".into(), double: false, button: web::Button::Right }
+        );
+        assert_eq!(
+            action_of(BrowserAction::Drag { reference: "e4".into(), target: "e5".into() }),
+            web::Action::Drag { from: "e4".into(), to: "e5".into() }
         );
         assert_eq!(
             load(web::Navigated::Failed("net::X".into())),

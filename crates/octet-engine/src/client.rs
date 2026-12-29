@@ -1340,7 +1340,22 @@ impl Client {
     ) -> Result<(String, bool)> {
         let request = Request::BrowserTool { thread: thread.to_string(), tool: tool.to_string(), input };
         match self.request(request).await? {
-            Response::BrowserTool { text, error } => Ok((text, error)),
+            Response::BrowserTool { text, error, .. } => Ok((text, error)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Rich variant of [`Self::browser_tool`] that preserves any inline
+    /// screenshot image returned alongside the tool's text output.
+    pub async fn browser_tool_rich(
+        &self,
+        thread: &str,
+        tool: &str,
+        input: serde_json::Value,
+    ) -> Result<(String, bool, Option<octet_core::proto::ToolImage>)> {
+        let request = Request::BrowserTool { thread: thread.to_string(), tool: tool.to_string(), input };
+        match self.request(request).await? {
+            Response::BrowserTool { text, error, image } => Ok((text, error, image)),
             other => Err(unexpected(&other)),
         }
     }

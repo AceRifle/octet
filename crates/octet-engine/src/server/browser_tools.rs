@@ -24,14 +24,17 @@
 //! page cannot take its tab to a site the user was never asked about.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
+use base64::Engine as _;
 use chrono::Utc;
 use octet_core::event::ApprovalDecision;
 use octet_core::proto::{
-    BrowserAction, BrowserAnswer, BrowserCall, BrowserConsoleEntry, BrowserDownload, BrowserGo,
-    BrowserHolder, BrowserLoad, BrowserTab, BrowserWaitFor, BrowserWho, Response, RunnerCommand,
+    BrowserAction, BrowserAnswer, BrowserButton, BrowserCall, BrowserConsoleEntry, BrowserDownload,
+    BrowserGo, BrowserHolder, BrowserLoad, BrowserTab, BrowserWaitFor, BrowserWho, Response, RunnerCommand,
+    ToolImage,
 };
 use serde_json::Value;
 
@@ -49,6 +52,13 @@ pub(super) const SAID_NO: &str = "The user said no.";
 const SHORT_SNAPSHOT: usize = 12_000;
 /// How many pictures of a thread's pages are kept.
 const SHOTS_KEPT: usize = 20;
+/// Maximum raw PNG size (6 MiB -> ~8 MiB base64) returned inline in MCP.
+const MAX_INLINE_SHOT_BYTES: usize = 6 * 1024 * 1024;
+/// Maximum number of actions in a single `browser_act` `steps` batch.
+const MAX_ACT_STEPS: usize = 12;
+const WAIT_STEP_MIN_MS: u64 = 50;
+const WAIT_STEP_MAX_MS: u64 = 10_000;
+const WAIT_STEP_DEFAULT_MS: u64 = 500;
 /// How long a wait or a script may take when nothing is said, and at most.
 const SECONDS_DEFAULT: u64 = 10;
 const SECONDS_MOST: u64 = 60;
@@ -58,16 +68,35 @@ const SECONDS_MOST: u64 = 60;
 pub(super) struct Said {
     pub text: String,
     pub error: bool,
+    pub image: Option<ToolImage>,
 }
 
 impl Said {
     fn ok(text: impl Into<String>) -> Said {
-        Said { text: text.into(), error: false }
+        Said { text: text.into(), error: false, image: None }
     }
 
     fn failed(text: impl Into<String>) -> Said {
-        Said { text: text.into(), error: true }
+        Said { text: text.into(), error: true, image: None }
     }
+}
+
+/// Read a saved PNG screenshot into an inline MCP `ToolImage` when it is valid
+/// PNG and within [`MAX_INLINE_SHOT_BYTES`].
+fn read_inline_png(path: &Path) -> Option<ToolImage> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_INLINE_SHOT_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > MAX_INLINE_SHOT_BYTES || !bytes.starts_with(PNG_MAGIC) {
+        return None;
+    }
+    Some(ToolImage {
+        mime: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
 }
 
 type Done = Box<dyn FnOnce(&mut Engine, Said) + Send>;
@@ -80,6 +109,21 @@ struct Question {
     place: Place,
     /// Carries on with whether it may run.
     then: Then,
+}
+
+/// State threaded across the sequential steps of a single `browser_act` call.
+struct ActBatch {
+    thread: String,
+    tab: Option<String>,
+    steps: Vec<BrowserStep>,
+    idx: usize,
+    sentences: Vec<String>,
+    opened: Vec<String>,
+    stopped_sites: Vec<String>,
+    stop_note: Option<String>,
+    snapshot: bool,
+    screenshot: bool,
+    whole_page: bool,
 }
 
 /// What the engine keeps for the AI's browser tools.
@@ -113,10 +157,16 @@ impl Tools {
 // ───────────────────────── the tools ─────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) enum BrowserStep {
+    Action(BrowserAction),
+    WaitMs(u64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Tool {
-    Open { address: String, new_tab: bool, snapshot: bool },
+    Open { address: String, new_tab: bool, snapshot: bool, screenshot: bool, whole_page: bool },
     Snapshot { tab: Option<String>, within: Option<String>, screenshot: bool, whole_page: bool },
-    Act { tab: Option<String>, action: BrowserAction, snapshot: bool },
+    Act { tab: Option<String>, steps: Vec<BrowserStep>, snapshot: bool, screenshot: bool, whole_page: bool },
     WaitFor { tab: Option<String>, what: BrowserWaitFor, seconds: u64 },
     Evaluate { tab: Option<String>, script: String, seconds: u64 },
     Console { tab: Option<String>, clear: bool },
@@ -176,6 +226,8 @@ impl Tool {
                     address,
                     new_tab: flag(input, "new_tab", false)?,
                     snapshot: flag(input, "snapshot", true)?,
+                    screenshot: flag(input, "screenshot", false)?,
+                    whole_page: flag(input, "whole_page", false)?,
                 }
             }
             "browser_snapshot" => Tool::Snapshot {
@@ -184,9 +236,13 @@ impl Tool {
                 screenshot: flag(input, "screenshot", false)?,
                 whole_page: flag(input, "whole_page", false)?,
             },
-            "browser_act" => {
-                Tool::Act { tab, action: action(input)?, snapshot: flag(input, "snapshot", true)? }
-            }
+            "browser_act" => Tool::Act {
+                tab,
+                steps: parse_steps(input)?,
+                snapshot: flag(input, "snapshot", true)?,
+                screenshot: flag(input, "screenshot", false)?,
+                whole_page: flag(input, "whole_page", false)?,
+            },
             "browser_wait_for" => {
                 let what = match (text(input, "text"), text(input, "gone"), flag(input, "settled", false)?) {
                     (Some(text), None, false) => BrowserWaitFor::Text { text },
@@ -339,11 +395,61 @@ impl Tool {
     }
 }
 
+fn parse_steps(input: &Value) -> Result<Vec<BrowserStep>, String> {
+    if !input["steps"].is_null() {
+        if !input["action"].is_null() {
+            return Err("Give either `action` or `steps`, not both.".into());
+        }
+        let Some(arr) = input["steps"].as_array() else {
+            return Err("`steps` must be an array of action objects.".into());
+        };
+        if arr.is_empty() {
+            return Err("`steps` must contain at least one action.".into());
+        }
+        if arr.len() > MAX_ACT_STEPS {
+            return Err(format!("`steps` may contain at most {MAX_ACT_STEPS} actions per call."));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("Step {} must be an action object.", idx + 1));
+            }
+            let step = parse_step(item).map_err(|err| format!("Step {}: {err}", idx + 1))?;
+            out.push(step);
+        }
+        return Ok(out);
+    }
+    Ok(vec![parse_step(input)?])
+}
+
+fn parse_step(input: &Value) -> Result<BrowserStep, String> {
+    if let Some(kind) = text(input, "action") {
+        if kind.eq_ignore_ascii_case("wait") {
+            let ms = match (&input["ms"], &input["seconds"]) {
+                (Value::Null, Value::Null) => WAIT_STEP_DEFAULT_MS,
+                (v, Value::Null) => match v.as_f64() {
+                    Some(ms) if ms.is_finite() && ms > 0.0 => ms.round() as u64,
+                    _ => {
+                        return Err(format!("`ms` must be a positive number (up to {WAIT_STEP_MAX_MS} ms)."))
+                    }
+                },
+                (Value::Null, v) => match v.as_f64() {
+                    Some(secs) if secs.is_finite() && secs > 0.0 => (secs * 1000.0).round() as u64,
+                    _ => return Err("`seconds` must be a positive number (up to 10 seconds).".into()),
+                },
+                _ => return Err("Give `ms` or `seconds` for a wait step, not both.".into()),
+            };
+            return Ok(BrowserStep::WaitMs(ms.clamp(WAIT_STEP_MIN_MS, WAIT_STEP_MAX_MS)));
+        }
+    }
+    action(input).map(BrowserStep::Action)
+}
+
 fn action(input: &Value) -> Result<BrowserAction, String> {
+    let strip_brackets =
+        |reference: String| reference.trim_start_matches('[').trim_end_matches(']').to_string();
     let reference = || {
-        text(input, "ref")
-            .or_else(|| text(input, "reference"))
-            .map(|reference| reference.trim_start_matches('[').trim_end_matches(']').to_string())
+        text(input, "ref").or_else(|| text(input, "reference")).map(strip_brackets).filter(|r| !r.is_empty())
     };
     let needs_ref = |what: &str| -> Result<String, String> {
         reference().ok_or_else(|| {
@@ -351,12 +457,51 @@ fn action(input: &Value) -> Result<BrowserAction, String> {
         })
     };
     let Some(action) = text(input, "action") else {
-        return Err("Say what to do as `action`: click, type, press, choose, check, uncheck, hover, scroll or dialog."
-            .into());
+        return Err(
+            "Say what to do as `action` (click, double_click, right_click, drag, type, press, choose, check, \
+             uncheck, hover, scroll or dialog) or pass a `steps` array."
+                .into(),
+        );
     };
     Ok(match action.to_ascii_lowercase().as_str() {
-        "click" => BrowserAction::Click { reference: needs_ref("click")?, double: flag(input, "double", false)? },
-        "double_click" => BrowserAction::Click { reference: needs_ref("click")?, double: true },
+        "click" => {
+            let button = match text(input, "button").map(|b| b.to_ascii_lowercase()).as_deref() {
+                None | Some("left") => None,
+                Some("right") => Some(BrowserButton::Right),
+                Some("middle") => Some(BrowserButton::Middle),
+                Some(other) => {
+                    return Err(format!("`button` is \"left\", \"right\" or \"middle\" (got \"{other}\")."))
+                }
+            };
+            BrowserAction::Click {
+                reference: needs_ref("click")?,
+                double: flag(input, "double", false)?,
+                button,
+            }
+        }
+        "double_click" => BrowserAction::Click { reference: needs_ref("click")?, double: true, button: None },
+        "right_click" => BrowserAction::Click {
+            reference: needs_ref("right-click")?,
+            double: false,
+            button: Some(BrowserButton::Right),
+        },
+        "middle_click" => BrowserAction::Click {
+            reference: needs_ref("middle-click")?,
+            double: false,
+            button: Some(BrowserButton::Middle),
+        },
+        "drag" => {
+            let target = text(input, "to_ref")
+                .or_else(|| text(input, "target"))
+                .or_else(|| text(input, "to"))
+                .map(strip_brackets)
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| {
+                    "To drag, give the destination element's reference from the snapshot as `to_ref` (like \"e15\")."
+                        .to_string()
+                })?;
+            BrowserAction::Drag { reference: needs_ref("drag")?, target }
+        }
         "type" | "fill" => {
             let Some(text) = input["text"].as_str() else {
                 return Err("To type, give what to type as `text`.".into());
@@ -390,27 +535,46 @@ fn action(input: &Value) -> Result<BrowserAction, String> {
         "hover" => BrowserAction::Hover { reference: needs_ref("hover")? },
         "scroll" => {
             let to = text(input, "to").map(|to| to.to_ascii_lowercase());
-            match (to.as_deref(), input["by"].as_f64()) {
-                (Some("top"), _) => BrowserAction::ScrollTop { within: reference() },
-                (Some("bottom"), _) => BrowserAction::ScrollBottom { within: reference() },
-                (Some(_), _) => return Err("`to` is \"top\" or \"bottom\".".into()),
-                (None, Some(by)) if by.is_finite() => BrowserAction::ScrollBy { within: reference(), dx: 0.0, dy: by },
-                (None, _) => match reference() {
+            let parse_delta = |name: &str| -> Result<Option<f64>, String> {
+                match &input[name] {
+                    Value::Null => Ok(None),
+                    v => match v.as_f64() {
+                        Some(n) if n.is_finite() => Ok(Some(n)),
+                        _ => Err(format!("`{name}` must be a finite number of pixels.")),
+                    },
+                }
+            };
+            let by = parse_delta("by")?;
+            let by_x = parse_delta("by_x")?;
+            match (to.as_deref(), by, by_x) {
+                (Some("top"), _, _) => BrowserAction::ScrollTop { within: reference() },
+                (Some("bottom"), _, _) => BrowserAction::ScrollBottom { within: reference() },
+                (Some(_), _, _) => return Err("`to` is \"top\" or \"bottom\".".into()),
+                (None, Some(dy), dx) => {
+                    BrowserAction::ScrollBy { within: reference(), dx: dx.unwrap_or(0.0), dy }
+                }
+                (None, None, Some(dx)) => BrowserAction::ScrollBy { within: reference(), dx, dy: 0.0 },
+                (None, None, None) => match reference() {
                     Some(reference) => BrowserAction::ScrollIntoView { reference },
                     None => {
                         return Err("To scroll, give `to` (\"top\" or \"bottom\"), `by` (pixels down; less than 0 \
-                                    is up), or the `ref` of a thing to scroll into view."
+                                    is up), `by_x` (pixels right; less than 0 is left), or the `ref` of a thing \
+                                    to scroll into view."
                             .into())
                     }
                 },
             }
         }
-        "dialog" => BrowserAction::Dialog { accept: flag(input, "accept", true)?, text: input["text"].as_str().map(str::to_string) },
+        "dialog" => BrowserAction::Dialog {
+            accept: flag(input, "accept", true)?,
+            text: input["text"].as_str().map(str::to_string),
+        },
         other => {
-            return Err(format!(
-                "There is no action \"{other}\". The actions are click, type, press, choose, check, uncheck, hover, \
-                 scroll and dialog."
-            ))
+            let msg = format!(
+                "There is no action \"{other}\". The actions are click, double_click, right_click, drag, \
+                 type, press, choose, check, uncheck, hover, scroll and dialog."
+            );
+            return Err(msg);
         }
     })
 }
@@ -553,7 +717,10 @@ impl Engine {
         input: Value,
     ) -> Result<Option<Response>> {
         let done: Done = Box::new(move |engine, said| {
-            engine.answer(reply, Ok(Response::BrowserTool { text: said.text, error: said.error }));
+            engine.answer(
+                reply,
+                Ok(Response::BrowserTool { text: said.text, error: said.error, image: said.image }),
+            );
         });
         self.browser_tool_then(&thread, &tool, &input, done)?;
         Ok(None)
@@ -769,13 +936,15 @@ impl Engine {
             Box::new(move |engine, said| engine.browser_downloads(thread, said, done))
         };
         match tool {
-            Tool::Open { address, new_tab, snapshot } => {
-                self.browser_open(thread, address, new_tab, snapshot, finish)
+            Tool::Open { address, new_tab, snapshot, screenshot, whole_page } => {
+                self.browser_open(thread, address, new_tab, snapshot, screenshot, whole_page, finish)
             }
             Tool::Snapshot { tab, within, screenshot, whole_page } => {
                 self.browser_snapshot(thread, tab, within, screenshot, whole_page, finish)
             }
-            Tool::Act { tab, action, snapshot } => self.browser_act(thread, tab, action, snapshot, finish),
+            Tool::Act { tab, steps, snapshot, screenshot, whole_page } => {
+                self.browser_act(thread, tab, steps, snapshot, screenshot, whole_page, finish)
+            }
             Tool::WaitFor { tab, what, seconds } => {
                 let call = BrowserCall::Wait { tab, what, limit_ms: Some(seconds * 1000) };
                 self.browser_ai(&thread.clone(), call, move |engine, result| match result {
@@ -807,7 +976,7 @@ impl Engine {
                                 if cut {
                                     parts.push("The value was cut at 20,000 characters.".into());
                                 }
-                                Said { text: joined(parts), error }
+                                Said { text: joined(parts), error, image: None }
                             },
                             finish,
                         )
@@ -919,7 +1088,17 @@ impl Engine {
         });
     }
 
-    fn browser_open(&mut self, thread: String, address: String, new_tab: bool, snapshot: bool, done: Done) {
+    #[allow(clippy::too_many_arguments)]
+    fn browser_open(
+        &mut self,
+        thread: String,
+        address: String,
+        new_tab: bool,
+        snapshot: bool,
+        screenshot: bool,
+        whole_page: bool,
+        done: Done,
+    ) {
         self.browser_ai(&thread.clone(), BrowserCall::Tabs {}, move |engine, result| {
             let (open, before) = match result {
                 Ok(BrowserAnswer::Tabs { tabs, .. }) => {
@@ -938,7 +1117,15 @@ impl Engine {
                             }
                             load => load_line(load, &tab.id, &address),
                         };
-                        engine.browser_shown(thread, Some(tab.id), lead, snapshot, done)
+                        engine.browser_shown(
+                            thread,
+                            Some(tab.id),
+                            lead,
+                            snapshot,
+                            screenshot,
+                            whole_page,
+                            done,
+                        )
                     }
                     Ok(other) => done(engine, unexpected(&other)),
                     Err(err) => engine.browser_refused_new(thread, before, err, done),
@@ -953,7 +1140,7 @@ impl Engine {
                             }
                             load => load_line(load, "The current tab", &address),
                         };
-                        engine.browser_shown(thread, None, lead, snapshot, done)
+                        engine.browser_shown(thread, None, lead, snapshot, screenshot, whole_page, done)
                     }
                     Ok(other) => done(engine, unexpected(&other)),
                     Err(err) => engine.browser_refused(thread, None, err, done),
@@ -962,41 +1149,118 @@ impl Engine {
         });
     }
 
-    /// After opening or acting: `lead`, and the page (a short snapshot, or
-    /// only its title).
+    /// Capture a PNG screenshot of `tab`, save & prune it, and return both the
+    /// appended text note and the inline PNG image (when valid and <= 6 MiB).
+    #[allow(clippy::too_many_arguments)]
+    fn browser_attach_screenshot(
+        &mut self,
+        thread: String,
+        tab: Option<String>,
+        url: String,
+        body: String,
+        error: bool,
+        whole_page: bool,
+        done: Done,
+    ) {
+        let Some(path) = self.shot_path(&thread) else {
+            return done(
+                self,
+                Said {
+                    text: joined(vec![body, "Octet could not make a folder for the picture.".into()]),
+                    error,
+                    image: None,
+                },
+            );
+        };
+        let call = BrowserCall::Screenshot { tab, path: path.clone(), whole_page };
+        self.browser_ai(&thread.clone(), call, move |engine, result| match result {
+            Ok(BrowserAnswer::Pictured { width, height, cut_from, .. }) => {
+                engine.prune_shots(&thread);
+                let inline = read_inline_png(&path);
+                let mut line = format!(
+                    "A picture of the page ({width} × {height} pixels) is saved at {}.",
+                    path.display()
+                );
+                if let Some(whole) = cut_from {
+                    line.push_str(&format!(" It shows the top {height} pixels of the page's {whole}."));
+                }
+                done(engine, Said { text: joined(vec![body, line]), error, image: inline })
+            }
+            Ok(other) => done(engine, unexpected(&other)),
+            Err(err) => {
+                let said = refusal(&err, &url);
+                done(
+                    engine,
+                    Said {
+                        text: joined(vec![body, format!("No picture was made. {}", said.text)]),
+                        error,
+                        image: None,
+                    },
+                )
+            }
+        });
+    }
+
+    /// After opening: `lead`, the page (a short snapshot, or only its title),
+    /// and an optional inline screenshot.
+    #[allow(clippy::too_many_arguments)]
     fn browser_shown(
         &mut self,
         thread: String,
         tab: Option<String>,
         lead: String,
         snapshot: bool,
+        screenshot: bool,
+        whole_page: bool,
         done: Done,
     ) {
         if snapshot {
-            let call = BrowserCall::Snapshot { tab, limit: Some(SHORT_SNAPSHOT), within: None };
+            let call = BrowserCall::Snapshot { tab: tab.clone(), limit: Some(SHORT_SNAPSHOT), within: None };
             self.browser_ai(&thread.clone(), call, move |engine, result| match result {
-                Ok(BrowserAnswer::Snapshot { text, url, .. }) => {
-                    done(engine, Said::ok(joined(vec![lead, wrap(&url, &text)])))
+                Ok(BrowserAnswer::Snapshot { tab: snap_tab, text, url, .. }) => {
+                    let body = joined(vec![lead, wrap(&url, &text)]);
+                    if screenshot {
+                        engine.browser_attach_screenshot(
+                            thread,
+                            Some(snap_tab),
+                            url,
+                            body,
+                            false,
+                            whole_page,
+                            done,
+                        );
+                    } else {
+                        done(engine, Said::ok(body));
+                    }
                 }
                 Ok(other) => done(engine, unexpected(&other)),
                 Err(err) => {
                     let said = refusal(&err, "");
-                    done(engine, Said { text: joined(vec![lead, said.text]), error: said.error })
+                    done(engine, Said { text: joined(vec![lead, said.text]), error: said.error, image: None })
                 }
             });
             return;
         }
-        self.browser_ai(&thread, BrowserCall::Tabs {}, move |engine, result| {
-            let page = match result {
+        self.browser_ai(&thread.clone(), BrowserCall::Tabs {}, move |engine, result| {
+            let (resolved_tab, url, page) = match result {
                 Ok(BrowserAnswer::Tabs { tabs, current, .. }) => {
-                    let name = tab.or(current);
-                    name.and_then(|name| tabs.into_iter().find(|t| t.id == name))
-                        .map(|t| wrap(&t.url, &format!("Title: {}", t.title)))
-                        .unwrap_or_default()
+                    let name = tab.clone().or(current);
+                    match name.and_then(|name| tabs.into_iter().find(|t| t.id == name)) {
+                        Some(t) => {
+                            let wrapped = wrap(&t.url, &format!("Title: {}", t.title));
+                            (Some(t.id), t.url, wrapped)
+                        }
+                        None => (tab, String::new(), String::new()),
+                    }
                 }
-                _ => String::new(),
+                _ => (tab, String::new(), String::new()),
             };
-            done(engine, Said::ok(joined(vec![lead, page])));
+            let body = joined(vec![lead, page]);
+            if screenshot {
+                engine.browser_attach_screenshot(thread, resolved_tab, url, body, false, whole_page, done);
+            } else {
+                done(engine, Said::ok(body));
+            }
         });
     }
 
@@ -1016,94 +1280,229 @@ impl Engine {
                 if !screenshot {
                     return done(engine, Said::ok(page));
                 }
-                let Some(path) = engine.shot_path(&thread) else {
-                    return done(
-                        engine,
-                        Said::ok(joined(vec![page, "Octet could not make a folder for the picture.".into()])),
-                    );
-                };
-                let call = BrowserCall::Screenshot { tab: Some(tab), path: path.clone(), whole_page };
-                engine.browser_ai(&thread.clone(), call, move |engine, result| match result {
-                    Ok(BrowserAnswer::Pictured { width, height, cut_from, .. }) => {
-                        engine.prune_shots(&thread);
-                        let mut line = format!(
-                            "A picture of the page ({width} × {height} pixels) is saved at {}.",
-                            path.display()
-                        );
-                        if let Some(whole) = cut_from {
-                            line.push_str(&format!(
-                                " It shows the top {height} pixels of the page's {whole}."
-                            ));
-                        }
-                        done(engine, Said::ok(joined(vec![page, line])))
-                    }
-                    Ok(other) => done(engine, unexpected(&other)),
-                    Err(err) => {
-                        let said = refusal(&err, &url);
-                        done(
-                            engine,
-                            Said::ok(joined(vec![page, format!("No picture was made. {}", said.text)])),
-                        )
-                    }
-                });
+                engine.browser_attach_screenshot(thread, Some(tab), url, page, false, whole_page, done);
             }
             Ok(other) => done(engine, unexpected(&other)),
             Err(err) => engine.browser_refused(thread, None, err, done),
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn browser_act(
         &mut self,
         thread: String,
         tab: Option<String>,
-        action: BrowserAction,
+        steps: Vec<BrowserStep>,
         snapshot: bool,
+        screenshot: bool,
+        whole_page: bool,
         done: Done,
     ) {
-        let call = BrowserCall::Act { tab: tab.clone(), action, limit_ms: None };
-        self.browser_ai(&thread.clone(), call, move |engine, result| match result {
-            Ok(BrowserAnswer::Acted { tab, opened, stopped: gated, sentence, .. }) => {
-                let mut lines: Vec<String> = Vec::new();
-                let mut sites: Vec<&str> = gated.iter().map(|stop| stop.site.as_str()).collect();
-                sites.dedup();
-                for site in sites {
-                    lines.push(stopped(site));
-                }
-                if !opened.is_empty() {
-                    lines.push(format!("The page opened new tabs: {}.", opened.join(", ")));
-                }
-                let check = !gated.is_empty();
-                engine.browser_emptied(thread.clone(), Some(tab.clone()), check, move |engine, empty| {
-                    if empty {
-                        lines.push(EMPTY_NOW.to_string());
-                    }
-                    let outside = lines.join("\n");
-                    if snapshot {
-                        let call = BrowserCall::Snapshot {
-                            tab: Some(tab),
-                            limit: Some(SHORT_SNAPSHOT),
-                            within: None,
-                        };
-                        engine.browser_ai(&thread, call, move |engine, result| match result {
-                            Ok(BrowserAnswer::Snapshot { text, url, .. }) => {
-                                let page = wrap(&url, &format!("{sentence}\n\n{text}"));
-                                done(engine, Said::ok(joined(vec![outside, page])))
+        let batch = ActBatch {
+            thread,
+            tab,
+            steps,
+            idx: 0,
+            sentences: Vec::new(),
+            opened: Vec::new(),
+            stopped_sites: Vec::new(),
+            stop_note: None,
+            snapshot,
+            screenshot,
+            whole_page,
+        };
+        self.browser_act_step(batch, done);
+    }
+
+    fn browser_act_step(&mut self, mut batch: ActBatch, done: Done) {
+        if batch.idx >= batch.steps.len() || batch.stop_note.is_some() {
+            return self.browser_act_finish(batch, done);
+        }
+        match batch.steps[batch.idx].clone() {
+            BrowserStep::WaitMs(ms) => {
+                self.after_delay(Duration::from_millis(ms), move |engine| {
+                    batch.sentences.push(format!("Waited {ms} ms."));
+                    batch.idx += 1;
+                    engine.browser_act_step(batch, done);
+                });
+            }
+            BrowserStep::Action(action) => {
+                let call = BrowserCall::Act { tab: batch.tab.clone(), action, limit_ms: None };
+                let thread = batch.thread.clone();
+                self.browser_ai(&thread, call, move |engine, result| match result {
+                    Ok(BrowserAnswer::Acted { tab, navigated, opened, dialog, stopped, sentence }) => {
+                        batch.tab = Some(tab);
+                        if !sentence.is_empty() {
+                            batch.sentences.push(sentence);
+                        }
+                        for new_tab in opened {
+                            if !batch.opened.contains(&new_tab) {
+                                batch.opened.push(new_tab);
                             }
-                            _ => done(engine, Said::ok(joined(vec![outside, wrap("", &sentence)]))),
-                        });
-                    } else {
-                        engine.browser_page(
-                            thread,
-                            tab,
-                            sentence,
-                            move |page| Said::ok(joined(vec![outside, page])),
-                            done,
-                        );
+                        }
+                        for stop in stopped {
+                            if !batch.stopped_sites.contains(&stop.site) {
+                                batch.stopped_sites.push(stop.site);
+                            }
+                        }
+                        let step_num = batch.idx + 1;
+                        let total = batch.steps.len();
+                        batch.idx += 1;
+                        if batch.idx < total {
+                            if dialog.is_some() {
+                                batch.stop_note = Some(format!(
+                                    "Stopped after step {step_num}/{total} because a page dialog opened."
+                                ));
+                            } else if !batch.stopped_sites.is_empty() {
+                                batch.stop_note = Some(format!(
+                                    "Stopped after step {step_num}/{total} because navigation was blocked."
+                                ));
+                            } else if navigated.is_some() {
+                                batch.stop_note = Some(format!(
+                                    "Stopped after step {step_num}/{total} because the page navigated \
+                                     (earlier element references are now stale)."
+                                ));
+                            }
+                        }
+                        engine.browser_act_step(batch, done);
+                    }
+                    Ok(other) => done(engine, unexpected(&other)),
+                    Err(err) => {
+                        if batch.sentences.is_empty() {
+                            engine.browser_refused(batch.thread, batch.tab, err, done);
+                        } else {
+                            let step_num = batch.idx + 1;
+                            let total = batch.steps.len();
+                            let completed = batch.sentences.join("\n");
+                            let thread = batch.thread.clone();
+                            let tab = batch.tab.clone();
+                            engine.browser_refused(
+                                thread.clone(),
+                                tab.clone(),
+                                err,
+                                Box::new(move |engine, failed| {
+                                    engine.browser_ai(
+                                        &thread,
+                                        BrowserCall::Tabs {},
+                                        move |engine, tabs_res| {
+                                            let address = match tabs_res {
+                                                Ok(BrowserAnswer::Tabs { tabs, current, .. }) => tab
+                                                    .or(current)
+                                                    .and_then(|name| {
+                                                        tabs.into_iter().find(|t| t.id == name)
+                                                    })
+                                                    .map(|t| t.url)
+                                                    .unwrap_or_default(),
+                                                _ => String::new(),
+                                            };
+                                            let lead = format!(
+                                                "Completed {} of {total} step(s), then failed at step {step_num}:",
+                                                step_num - 1
+                                            );
+                                            let text = joined(vec![
+                                                lead,
+                                                wrap(&address, &completed),
+                                                failed.text,
+                                            ]);
+                                            done(engine, Said::failed(text));
+                                        },
+                                    );
+                                }),
+                            );
+                        }
                     }
                 });
             }
-            Ok(other) => done(engine, unexpected(&other)),
-            Err(err) => engine.browser_refused(thread, tab, err, done),
+        }
+    }
+
+    fn browser_act_finish(&mut self, batch: ActBatch, done: Done) {
+        let mut lines: Vec<String> = Vec::new();
+        for site in &batch.stopped_sites {
+            lines.push(stopped(site));
+        }
+        if !batch.opened.is_empty() {
+            lines.push(format!("The page opened new tabs: {}.", batch.opened.join(", ")));
+        }
+        if let Some(note) = &batch.stop_note {
+            lines.push(note.clone());
+        }
+        let check = !batch.stopped_sites.is_empty();
+        let summary = batch.sentences.join("\n");
+        let ActBatch { thread, tab, snapshot, screenshot, whole_page, .. } = batch;
+        self.browser_emptied(thread.clone(), tab.clone(), check, move |engine, empty| {
+            if empty {
+                lines.push(EMPTY_NOW.to_string());
+            }
+            let outside = lines.join("\n");
+            if snapshot {
+                let call =
+                    BrowserCall::Snapshot { tab: tab.clone(), limit: Some(SHORT_SNAPSHOT), within: None };
+                engine.browser_ai(&thread.clone(), call, move |engine, result| match result {
+                    Ok(BrowserAnswer::Snapshot { tab: snap_tab, text, url, .. }) => {
+                        let page = wrap(&url, &format!("{summary}\n\n{text}"));
+                        let body = joined(vec![outside, page]);
+                        if screenshot {
+                            engine.browser_attach_screenshot(
+                                thread,
+                                Some(snap_tab),
+                                url,
+                                body,
+                                false,
+                                whole_page,
+                                done,
+                            );
+                        } else {
+                            done(engine, Said::ok(body));
+                        }
+                    }
+                    _ => {
+                        let body = joined(vec![outside, wrap("", &summary)]);
+                        if screenshot {
+                            engine.browser_attach_screenshot(
+                                thread,
+                                tab,
+                                String::new(),
+                                body,
+                                false,
+                                whole_page,
+                                done,
+                            );
+                        } else {
+                            done(engine, Said::ok(body));
+                        }
+                    }
+                });
+            } else {
+                engine.browser_ai(&thread.clone(), BrowserCall::Tabs {}, move |engine, result| {
+                    let (resolved_tab, url) = match result {
+                        Ok(BrowserAnswer::Tabs { tabs, current, .. }) => {
+                            let name = tab.clone().or(current);
+                            let url = name
+                                .as_deref()
+                                .and_then(|name| tabs.iter().find(|t| t.id == name))
+                                .map(|t| t.url.clone())
+                                .unwrap_or_default();
+                            (name, url)
+                        }
+                        _ => (tab, String::new()),
+                    };
+                    let body = joined(vec![outside, wrap(&url, &summary)]);
+                    if screenshot {
+                        engine.browser_attach_screenshot(
+                            thread,
+                            resolved_tab,
+                            url,
+                            body,
+                            false,
+                            whole_page,
+                            done,
+                        );
+                    } else {
+                        done(engine, Said::ok(body));
+                    }
+                });
+            }
         });
     }
 
@@ -1288,7 +1687,7 @@ impl Engine {
                 return done(engine, said);
             }
             let text = joined(vec![said.text, format!("Downloads:\n{}", lines.join("\n"))]);
-            done(engine, Said { text, error: said.error });
+            done(engine, Said { text, error: said.error, image: said.image });
         });
     }
 
@@ -1354,22 +1753,30 @@ fn download_line(download: &BrowserDownload) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use octet_core::model::{PermissionMode, ThreadStatus};
     use octet_core::paths::Paths;
     use octet_core::proto::{
-        BrowserCommand, BrowserMessage, BrowserOp, BrowserSites, BrowserState, BrowserStopped, Request,
-        RunnerMessage, ThreadSnapshot,
+        BrowserCommand, BrowserDialog, BrowserMessage, BrowserOp, BrowserSites, BrowserState, BrowserStopped,
+        BrowserWent, Request, RunnerMessage, ThreadSnapshot,
     };
     use serde_json::json;
     use tokio::sync::mpsc;
 
     use super::super::browser_rules::{PLAN_ACT, PLAN_SCRIPT, READ_ONLY_ACT};
-    use super::super::{Slot, Tx};
+    use super::super::{Msg, Slot, Tx};
     use super::*;
+
+    /// Valid 1×1 transparent PNG for screenshot unit tests.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+        0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
 
     type Lines = mpsc::UnboundedReceiver<String>;
     type Heard = Arc<Mutex<Vec<Said>>>;
@@ -1411,6 +1818,12 @@ mod tests {
         stop_empties: bool,
         /// The zoom a person chose (100 when `None`).
         zoom: Option<u32>,
+        /// Every `BrowserAction` sent to the helper, in order.
+        actions: Vec<BrowserAction>,
+        /// Optional queued custom answers for successive `BrowserCall::Act` calls.
+        act_outcomes: VecDeque<std::result::Result<BrowserAnswer, String>>,
+        /// Optional override bytes written by `BrowserCall::Screenshot`.
+        shot_bytes: Option<Vec<u8>>,
     }
 
     impl Pretend {
@@ -1518,7 +1931,11 @@ mod tests {
                         left_out: 0,
                     }
                 }
-                BrowserCall::Act { tab, .. } => {
+                BrowserCall::Act { tab, action, .. } => {
+                    self.actions.push(action);
+                    if let Some(outcome) = self.act_outcomes.pop_front() {
+                        return outcome;
+                    }
                     let tab = self.tab_of(&tab).ok_or_else(no_page)?.id.clone();
                     let mut stopped = Vec::new();
                     if let Some(to) = self.click_goes_to.clone().filter(|to| !self.allows(to)) {
@@ -1549,7 +1966,8 @@ mod tests {
                     entries: self.console.clone(),
                 },
                 BrowserCall::Screenshot { tab, path, .. } => {
-                    std::fs::write(&path, b"png").unwrap();
+                    let bytes = self.shot_bytes.as_deref().unwrap_or(TINY_PNG);
+                    std::fs::write(&path, bytes).unwrap();
                     BrowserAnswer::Pictured {
                         tab: self.tab_of(&tab).ok_or_else(no_page)?.id.clone(),
                         width: 1280,
@@ -1586,6 +2004,7 @@ mod tests {
 
     struct World {
         engine: Engine,
+        inbox: mpsc::UnboundedReceiver<Msg>,
         helper: Lines,
         runner: Lines,
         pretend: Pretend,
@@ -1603,8 +2022,8 @@ mod tests {
 
         fn at(paths: Paths, mode: PermissionMode) -> World {
             paths.ensure().unwrap();
-            let (inbox, _) = mpsc::unbounded_channel();
-            let mut engine = Engine::load(paths, inbox).unwrap();
+            let (inbox_tx, inbox) = mpsc::unbounded_channel();
+            let mut engine = Engine::load(paths, inbox_tx).unwrap();
             let mut thread = snapshot("th");
             thread.meta.permission = mode;
             thread.meta.status = ThreadStatus::Running;
@@ -1612,7 +2031,7 @@ mod tests {
             let runner = World::runner(&mut engine, octet_core::version());
             let (tx, helper) = mpsc::unbounded_channel();
             engine.on_browser_connected(HELPER, tx);
-            World { engine, helper, runner, pretend: Pretend::default(), rules: Vec::new() }
+            World { engine, inbox, helper, runner, pretend: Pretend::default(), rules: Vec::new() }
         }
 
         fn runner(engine: &mut Engine, version: &str) -> Lines {
@@ -1657,6 +2076,24 @@ mod tests {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        /// Pump both helper replies and async `inbox` callbacks (such as wait
+        /// steps) until `heard` receives a result.
+        async fn settle_until(&mut self, heard: &Heard) {
+            self.settle();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while heard.lock().unwrap().is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let msg = tokio::time::timeout(remaining, self.inbox.recv())
+                    .await
+                    .expect("timed out waiting for async tool callback")
+                    .expect("inbox closed");
+                if let Msg::Then(then) = msg {
+                    then(&mut self.engine);
+                }
+                self.settle();
             }
         }
 
@@ -2150,5 +2587,212 @@ mod tests {
         );
         // The AI's set never changes the zoom (it asks with none).
         assert_eq!(world.pretend.zoom, Some(150));
+    }
+
+    #[tokio::test]
+    async fn screenshots_return_inline_png_on_open_snapshot_and_act() {
+        let mut world = World::new(PermissionMode::Ask);
+        // browser_open with screenshot: true returns inline PNG directly.
+        let opened = one(&world.tool("browser_open", json!({ "port": 3000, "screenshot": true })));
+        assert!(!opened.error, "{opened:?}");
+        assert!(opened.text.contains("A picture of the page (1280 × 800 pixels) is saved at"));
+        let img = opened.image.expect("expected inline PNG on browser_open");
+        assert_eq!(img.mime, "image/png");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&img.data).unwrap(), TINY_PNG);
+
+        // browser_snapshot with screenshot: true returns inline PNG.
+        let snapped = one(&world.tool("browser_snapshot", json!({ "screenshot": true })));
+        assert!(!snapped.error);
+        assert_eq!(snapped.image.as_ref().map(|i| i.mime.as_str()), Some("image/png"));
+
+        // browser_act with screenshot: true returns inline PNG.
+        let acted =
+            one(&world.tool("browser_act", json!({ "action": "click", "ref": "e1", "screenshot": true })));
+        assert!(!acted.error);
+        assert!(acted.text.contains("A picture of the page (1280 × 800 pixels) is saved at"));
+        assert_eq!(acted.image.as_ref().map(|i| i.mime.as_str()), Some("image/png"));
+
+        // Invalid non-PNG file degrades gracefully (path still reported, image: None).
+        world.pretend.shot_bytes = Some(b"not a png".to_vec());
+        let fallback = one(&world.tool("browser_snapshot", json!({ "screenshot": true })));
+        assert!(!fallback.error);
+        assert!(fallback.image.is_none());
+        assert!(fallback.text.contains("is saved at"));
+    }
+
+    #[tokio::test]
+    async fn batched_steps_run_in_order_with_wait_and_one_trailing_snapshot_and_screenshot() {
+        let mut world = World::new(PermissionMode::Ask);
+        world.tool("browser_open", json!({ "port": 3000 }));
+        world.pretend.calls.clear();
+        world.pretend.actions.clear();
+
+        let heard = world.tool(
+            "browser_act",
+            json!({
+                "steps": [
+                    { "action": "type", "ref": "e1", "text": "alice" },
+                    { "action": "wait", "ms": 50 },
+                    { "action": "drag", "ref": "[e2]", "to_ref": "[e3]" },
+                    { "action": "right_click", "ref": "e4" },
+                    { "action": "scroll", "by_x": 150, "by": -40 }
+                ],
+                "screenshot": true
+            }),
+        );
+        world.settle_until(&heard).await;
+        let said = one(&heard);
+        assert!(!said.error, "{said:?}");
+        assert!(said.text.contains("Waited 50 ms."), "{}", said.text);
+        assert!(said.image.is_some(), "expected trailing inline screenshot");
+        assert_eq!(
+            world.pretend.actions,
+            vec![
+                BrowserAction::Type {
+                    reference: "e1".into(),
+                    text: "alice".into(),
+                    append: false,
+                    submit: false,
+                },
+                BrowserAction::Drag { reference: "e2".into(), target: "e3".into() },
+                BrowserAction::Click {
+                    reference: "e4".into(),
+                    double: false,
+                    button: Some(BrowserButton::Right),
+                },
+                BrowserAction::ScrollBy { within: None, dx: 150.0, dy: -40.0 },
+            ]
+        );
+        // Only one trailing snapshot and one trailing screenshot for the entire 5-step batch.
+        assert_eq!(world.pretend.calls.iter().filter(|c| c.as_str() == "snapshot").count(), 1);
+        assert_eq!(world.pretend.calls.iter().filter(|c| c.as_str() == "screenshot").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn batched_steps_stop_cleanly_on_navigation_dialog_or_error() {
+        let mut world = World::new(PermissionMode::Ask);
+        world.tool("browser_open", json!({ "port": 3000 }));
+
+        // 1. Stop on navigation so later steps don't use stale refs.
+        world.pretend.actions.clear();
+        world.pretend.act_outcomes.push_back(Ok(BrowserAnswer::Acted {
+            tab: "t1".into(),
+            navigated: Some(BrowserWent {
+                url: "http://localhost:3000/next".into(),
+                load: BrowserLoad::Loaded,
+            }),
+            opened: Vec::new(),
+            dialog: None,
+            stopped: Vec::new(),
+            sentence: "Clicked link \"Next\" [e1].".into(),
+        }));
+        let said = one(&world.tool(
+            "browser_act",
+            json!({
+                "steps": [
+                    { "action": "click", "ref": "e1" },
+                    { "action": "click", "ref": "e2" }
+                ]
+            }),
+        ));
+        assert!(!said.error, "{said:?}");
+        assert_eq!(world.pretend.actions.len(), 1, "must stop after navigation");
+        assert!(said.text.contains("Stopped after step 1/2 because the page navigated"), "{}", said.text);
+
+        // 2. Stop on dialog.
+        world.pretend.actions.clear();
+        world.pretend.act_outcomes.push_back(Ok(BrowserAnswer::Acted {
+            tab: "t1".into(),
+            navigated: None,
+            opened: Vec::new(),
+            dialog: Some(BrowserDialog {
+                tab: "t1".into(),
+                kind: "confirm".into(),
+                text: "Sure?".into(),
+                default_text: String::new(),
+            }),
+            stopped: Vec::new(),
+            sentence: "Clicked \"Delete\" [e5].".into(),
+        }));
+        let said = one(&world.tool(
+            "browser_act",
+            json!({
+                "steps": [
+                    { "action": "click", "ref": "e5" },
+                    { "action": "click", "ref": "e6" }
+                ]
+            }),
+        ));
+        assert!(!said.error, "{said:?}");
+        assert_eq!(world.pretend.actions.len(), 1, "must stop after dialog");
+        assert!(said.text.contains("Stopped after step 1/2 because a page dialog opened"), "{}", said.text);
+
+        // 3. Mid-batch failure wraps completed page text safely and reports error.
+        world.pretend.actions.clear();
+        world.pretend.act_outcomes.push_back(Ok(BrowserAnswer::Acted {
+            tab: "t1".into(),
+            navigated: None,
+            opened: Vec::new(),
+            dialog: None,
+            stopped: Vec::new(),
+            sentence: "Clicked \"First\" [e1].".into(),
+        }));
+        world.pretend.act_outcomes.push_back(Err("e2 is disabled.".into()));
+        let said = one(&world.tool(
+            "browser_act",
+            json!({
+                "steps": [
+                    { "action": "click", "ref": "e1" },
+                    { "action": "click", "ref": "e2" },
+                    { "action": "click", "ref": "e3" }
+                ]
+            }),
+        ));
+        assert!(said.error, "{said:?}");
+        assert_eq!(world.pretend.actions.len(), 2);
+        assert!(said.text.contains("Completed 1 of 3 step(s), then failed at step 2:"), "{}", said.text);
+        assert!(said.text.contains("[Content of the web page at http://localhost:3000/"), "{}", said.text);
+        assert!(said.text.contains("e2 is disabled."), "{}", said.text);
+    }
+
+    #[tokio::test]
+    async fn browser_act_validation_for_steps_drag_button_and_scroll() {
+        let mut world = World::new(PermissionMode::Ask);
+        // action + steps together rejected
+        assert!(
+            one(&world.tool(
+                "browser_act",
+                json!({ "action": "click", "ref": "e1", "steps": [{ "action": "click", "ref": "e1" }] })
+            ))
+            .error
+        );
+        // empty steps rejected
+        assert!(one(&world.tool("browser_act", json!({ "steps": [] }))).error);
+        // >12 steps rejected
+        let thirteen: Vec<Value> = (0..13).map(|_| json!({ "action": "click", "ref": "e1" })).collect();
+        assert!(one(&world.tool("browser_act", json!({ "steps": thirteen }))).error);
+        // drag missing to_ref rejected
+        assert!(one(&world.tool("browser_act", json!({ "action": "drag", "ref": "e1" }))).error);
+        // unknown button rejected
+        assert!(
+            one(&world.tool("browser_act", json!({ "action": "click", "ref": "e1", "button": "side" })))
+                .error
+        );
+        // horizontal-only scroll parses cleanly
+        let parsed = Tool::parse("browser_act", &json!({ "action": "scroll", "by_x": -120 })).unwrap();
+        assert_eq!(
+            parsed,
+            Tool::Act {
+                tab: None,
+                steps: vec![BrowserStep::Action(BrowserAction::ScrollBy {
+                    within: None,
+                    dx: -120.0,
+                    dy: 0.0,
+                })],
+                snapshot: true,
+                screenshot: false,
+                whole_page: false,
+            }
+        );
     }
 }

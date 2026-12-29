@@ -4399,11 +4399,14 @@ pub enum Response {
         state: BrowserState,
     },
     /// What one of the AI's browser tools says (`Request::BrowserTool`):
-    /// the text for the AI, and whether the tool could not be done.
+    /// the text for the AI, whether the tool could not be done, and an
+    /// optional inline screenshot image.
     BrowserTool {
         text: String,
         #[serde(default)]
         error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<ToolImage>,
     },
     /// The servers a thread's own programs are running here, by port
     /// (`Request::BrowserServers`).
@@ -6019,6 +6022,13 @@ pub enum BrowserAction {
         reference: String,
         #[serde(default)]
         double: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<BrowserButton>,
+    },
+    /// Drag from `reference` to `target` with smooth mouse movement.
+    Drag {
+        reference: String,
+        target: String,
     },
     /// Type into a field: what it holds is replaced, unless `append`; with
     /// `submit`, Enter is pressed after.
@@ -9833,10 +9843,32 @@ mod tests {
             serde_json::from_value(json!({ "browser_tool": { "thread": "t1", "tool": "browser_tabs" } }))
                 .unwrap();
         assert!(matches!(bare, Request::BrowserTool { input: Value::Null, .. }));
-        let answer = Response::BrowserTool { text: "Opened.".into(), error: false };
+        let answer = Response::BrowserTool { text: "Opened.".into(), error: false, image: None };
         assert_eq!(written(&answer), json!({ "browser_tool": { "text": "Opened.", "error": false } }));
+        let with_image = Response::BrowserTool {
+            text: "Shot.".into(),
+            error: false,
+            image: Some(ToolImage { mime: "image/png".into(), data: "iVBORw0KGgo=".into() }),
+        };
+        let parsed: Response = serde_json::from_value(written(&with_image)).unwrap();
+        assert!(matches!(
+            parsed,
+            Response::BrowserTool {
+                ref text,
+                error: false,
+                image: Some(ToolImage { ref mime, ref data }),
+            } if text == "Shot." && mime == "image/png" && data == "iVBORw0KGgo="
+        ));
         let old: Response = serde_json::from_value(json!({ "browser_tool": { "text": "x" } })).unwrap();
-        assert!(matches!(old, Response::BrowserTool { error: false, .. }));
+        assert!(matches!(old, Response::BrowserTool { error: false, image: None, .. }));
+        let drag = BrowserAction::Drag { reference: "e1".into(), target: "e2".into() };
+        assert_eq!(serde_json::from_value::<BrowserAction>(written(&drag)).unwrap(), drag);
+        let rclick = BrowserAction::Click {
+            reference: "e3".into(),
+            double: false,
+            button: Some(BrowserButton::Right),
+        };
+        assert_eq!(serde_json::from_value::<BrowserAction>(written(&rclick)).unwrap(), rclick);
 
         // Between the engine and a runner.
         let ask = RunnerCommand::Ask {
